@@ -225,7 +225,11 @@ printf 'WAKE_MIN_GAP=6\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
 stop_in c q8; "$CCP" wake-scan C; runs_are 9
 stop_in c q9; "$CCP" wake-scan C
 check "T10: WAKE_MIN_GAP defers the next batch" runs_are 10 100
-check "T10: the next run starts at least WAKE_MIN_GAP after the last" test $(( $(cat "$WK/start.10" 2>/dev/null || echo 0) - $(cat "$WK/start.9" 2>/dev/null || echo 0) )) -ge 6
+# Measured on the relay's own record of each start (wake/fires, stamped just before WAKE_CMD is spawned), not on the
+# stub's start.N: the stub stamps after the spawn, and a second more of start-up lag on one run (likely under the BSD
+# shims, whose date is a bash wrapper) made a correct 6 s gap read as 5.
+FIRES="$XDG_STATE_HOME/cc-parallel/wake/fires"
+check "T10: the next run starts at least WAKE_MIN_GAP after the last" test $(( $(tail -n 1 "$FIRES" 2>/dev/null || echo 0) - $(tail -n 2 "$FIRES" 2>/dev/null | head -n 1 || echo 0) )) -ge 6
 check "T10: the wait is logged" grep -q 'WAKE waits .*WAKE_MIN_GAP 6 s' "$WL"
 printf 'WAKE_MIN_GAP=0\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
 "$CCP" wake-test >"$WORK/wake-test.out" 2>&1
