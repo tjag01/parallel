@@ -201,6 +201,10 @@ check "under HOLD a queued launch (ground) does not start" test ! -e "$HOME/clau
 check "under HOLD the relay logs the machine hold once" test "$(grep -c "HOLD C-.*machine hold" "$RL")" -eq 1
 check "under HOLD an --exit launch sends no /exit" bash -c "! grep -qx /exit '$HOME/claude-input-F'"
 check "under HOLD a relay line is still typed" grep -q "Read $HOME/Downloads/r1.md whole" "$HOME/claude-input-F"
+"$CCP" status >"$WORK/status-held.out" 2>&1
+check "status: the machine hold and why" grep -q "^hold:   HOLD, launches wait: machine hold ($WORK/hold says HOLD)" "$WORK/status-held.out"
+check "status: each held launch with the relay's reason" bash -c "grep -A1 '^  C-.*-launch.txt  t1.md opus ground' '$WORK/status-held.out' | grep -q 'held for [0-9]*[sm]: machine hold'"
+check "status: still one line per lane" test "$(grep -c '^[A-F] ' "$WORK/status-held.out")" -eq 6
 mv "$WORK/hold" "$WORK/hold.away"
 check "a missing hold file holds, and says so" wait_for "grep -q 'HOLD C-.*hold missing or unreadable' '$RL'"
 check "still no launch while the hold file is missing" test ! -e "$HOME/claude-args-C"
@@ -423,6 +427,43 @@ printf 'r1.md %s\n' "$R1" >"$IN/C-20260101T000004-relay.txt"
 check "a file whose name is taken in sent/ still leaves the inbox" wait_for "[ ! -e '$IN/C-20260101T000004-relay.txt' ] && ls '$SENT'/C-20260101T000004-relay.txt.* >/dev/null 2>&1"
 sleep 3
 check "and it is typed once, not on every poll" test "$(grep -c 'SENT C-20260101T000004-relay.txt' "$XDG_STATE_HOME/cc-parallel/relay/log/relay.log")" -eq 1
+
+# status and doctor: read-only views of everything above.
+"$CCP" status >"$WORK/status.out" 2>&1
+check "status: the relay, its version and its last poll" grep -q "^relay:  running, pid [0-9]*, version $("$CCP" version | cut -d' ' -f2), last poll [0-9]*s ago\$" "$WORK/status.out"
+check "status: recent rejects, with why" grep -q 'REJECT .*changed after it was queued' "$WORK/status.out"
+check "status: the wake and its last run" bash -c "grep -q '^wake:   on, [0-9]* event(s) queued' '$WORK/status.out' && grep -q '  last run: .*WAKE ran rc=' '$WORK/status.out'"
+check "status: a lane's task from its status line" grep -q '^A .*Opus 5.5 · T7' "$WORK/status.out"
+"$CCP" doctor >"$WORK/doctor.out" 2>&1; drc=$?
+check "doctor passes on a healthy setup" bash -c "[ $drc = 0 ] && grep -q '^doctor: [0-9]* ok, [0-9]* warning(s), 0 failure(s)' '$WORK/doctor.out'"
+check "doctor finds the lanes' hooks in their Claude Code processes" grep -q "^ok    [0-9]* lane(s) run Claude Code with cc-parallel's hooks" "$WORK/doctor.out"
+check "doctor checks the relay's version" grep -q '^ok    the relay runs this version' "$WORK/doctor.out"
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$WORK/config-doc"
+printf 'WAKE_CMD=%q
+STATE_DIR=%q
+' "NTFY_TOKEN=s3cret-tok $WORK/wake-stub --x" "$WORK/doc-state" >>"$WORK/config-doc"
+DS="$WORK/doc-state/relay"; mkdir -p "$DS/inbox" "$DS/sent" "$DS/rejected" "$DS/log" "$WORK/doc-state/status"
+echo 999999 >"$DS/log/relay.pid"                           # a relay that died
+: >"$DS/inbox/.new-A-1-2"; touch -t "$(ago 600)" "$DS/inbox/.new-A-1-2"   # a send interrupted half way
+: >"$DS/inbox/.armed-B-20260101T000000-00-launch.txt"      # a marker without its launch
+printf 'x.md opus task 12345678\n' >"$DS/inbox/C-20260101T000000-00-launch.txt"; touch -t "$(ago 7200)" "$DS/inbox/C-20260101T000000-00-launch.txt"
+printf '%s HOLD C-20260101T000000-00-launch.txt: lane C is at %s\n' "$(date -u +%FT%TZ)" "'vim'" >"$DS/log/relay.log"
+CC_PARALLEL_CONF="$WORK/config-doc" "$CCP" doctor >"$WORK/doctor-bad.out" 2>&1; drc=$?
+check "doctor fails, exit 1, when the relay died" bash -c "[ $drc = 1 ] && grep -q '^FAIL  relay.pid names pid 999999, which is not running' '$WORK/doctor-bad.out'"
+check "doctor spots a half-made inbox file and a stale marker" bash -c "grep -q '^warn  inbox: .new-A-1-2 was left half made' '$WORK/doctor-bad.out' && grep -q '^warn  inbox: marker .armed-B-.* has no launch file left' '$WORK/doctor-bad.out'"
+check "doctor names a launch waiting over an hour, and why" grep -q "^warn  inbox: C-20260101T000000-00-launch.txt has waited 2h: lane C is at 'vim'" "$WORK/doctor-bad.out"
+check "doctor names WAKE_CMD's command but never prints its words" bash -c "grep -q '^ok    WAKE_CMD runs wake-stub' '$WORK/doctor-bad.out' && ! grep -q 's3cret' '$WORK/doctor-bad.out'"
+CC_PARALLEL_CONF="$WORK/config-doc" "$CCP" status >"$WORK/status-bad.out" 2>&1
+check "status names a held launch and the relay's reason" bash -c "grep -A1 '^  C-20260101T000000-00-launch.txt  x.md opus task 12345678' '$WORK/status-bad.out' | grep -q \"held for [0-9]*s: lane C is at 'vim'\""
+check "status and doctor changed nothing in the state they read" bash -c "[ -e '$DS/inbox/.new-A-1-2' ] && [ -e '$DS/inbox/.armed-B-20260101T000000-00-launch.txt' ] && [ -z \"\$(find '$DS/sent' '$DS/rejected' -mindepth 1)\" ] && [ \"\$(cat '$DS/log/relay.pid')\" = 999999 ]"
+mkdir -p "$WORK/gone"; cp "$CCP" "$WORK/gone/cc-parallel"
+wait_for "[ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = bash ]"
+tmux send-keys -t parallel:D "'$WORK/gone/cc-parallel' launch D t1.md opus task" Enter
+wait_for "[ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = claude ]"
+rm -rf "$WORK/gone"
+"$CCP" doctor >"$WORK/doctor-gone.out" 2>&1; drc=$?
+check "doctor fails when a lane's hooks run a cc-parallel that is gone" bash -c "[ $drc = 1 ] && grep -q \"^FAIL  lane D's hooks run $WORK/gone/cc-parallel, which is gone\" '$WORK/doctor-gone.out'"
+tmux send-keys -t parallel:D /exit Enter
 
 check "nothing in the inbox was deleted: every file is in sent/ or rejected/" test "$(ls "$XDG_STATE_HOME/cc-parallel/relay/inbox"/*.txt 2>/dev/null | wc -l)" -eq 0
 

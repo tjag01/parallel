@@ -2,6 +2,26 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.13 (11 Dec 2026)
+
+- **`cc-parallel status` shows the whole machine.** After the lane table (now with each lane's task, `+STOP` when it
+  wrote a stop file), it shows the relay's pid, version and last poll (and says when the relay runs an older version
+  than the command, or has stopped polling), the hold file's state, every file waiting in the inbox with the relay's
+  last reason for holding it and for how long, the rejects of the last 24 hours with their full reason (so a launch
+  refused because its file changed while held is seen without reading the log), and the wake: queued events, a
+  running batch, retries where the wake has them, the last run. It only reads.
+- **`cc-parallel doctor`.** Checks this command and the one on PATH, its checkout (local changes, behind its
+  upstream as last fetched), bash, tmux, git and Claude Code, the config, REPO and each lane's worktree, PROMPT_DIR,
+  the kickoff templates, the state directories, the tmux session's windows, the relay (alive, same version, polling;
+  a `relay.pid` left by a dead relay fails), each running lane's hooks (read from its Claude Code process: hooks that
+  call a `cc-parallel` that is gone fail, hooks from another copy warn), the inbox (half-made files, `.armed-*` or
+  `.exit-sent-*` markers without their launch, launches waiting over an hour and why, recent rejects), the hold file,
+  `WAKE_CMD` and `ON_CHANGE` (by command name only: their words are never printed, as they may hold a token), the
+  wake's lock, token and last run, and free disk against `GC_MIN_FREE_GB`. It changes nothing, types into no
+  window, and exits 1 when a check fails.
+- tests/smoke.sh covers both, including a dead relay, a half-made inbox file, a stale marker, a long-held launch, a
+  lane whose hooks' `cc-parallel` was removed, and that neither command changes the state it reads.
+
 ## 0.2.12 (11 Dec 2026)
 
 - **Lane sessions come back after `up`.** The status hooks keep each lane's Claude Code session id and transcript
