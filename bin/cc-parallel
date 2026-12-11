@@ -939,14 +939,15 @@ wake_requeue() { # EVENTS-FILE: its lines go back to the head of pending (the ca
   mv -f "$WAKE/pending.new" "$WAKE/pending"
 }
 wake_failed() { # RC N: a failed run (the caller holds the lock, and has put its events back): set the next try, or give up
-  local f=1 g
+  local f=1 g i
   wake_retry_state; [ "$RETRY_N" = gaveup ] || f=$((RETRY_N + 1))
   if [ "$f" -gt "$WAKE_RETRIES" ]; then
     echo "gaveup $f" >"$WAKE/retry"
     wlog "WAKE gave up after $f failed runs; the events stay in $WAKE/pending and go with the next new event"
     return 1
   fi
-  g="$WAKE_RETRY_BACKOFF"; for _ in $(seq 2 "$f"); do g=$((g * 2)); [ "$g" -lt "$WAKE_RETRY_MAX_GAP" ] || break; done
+  g="$WAKE_RETRY_BACKOFF"; i=1   # not seq 2 "$f": BSD seq counts down when f is 1
+  while [ "$i" -lt "$f" ] && [ "$g" -lt "$WAKE_RETRY_MAX_GAP" ]; do g=$((g * 2)); i=$((i + 1)); done
   [ "$g" -le "$WAKE_RETRY_MAX_GAP" ] || g="$WAKE_RETRY_MAX_GAP"
   echo "$f $(( $(date +%s) + g ))" >"$WAKE/retry"
   wlog "WAKE run failed (rc=$1): its $2 events go back to pending; retry $f of $WAKE_RETRIES in ${g}s"
