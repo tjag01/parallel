@@ -450,7 +450,8 @@ cmd_hook() {
   case "$state" in working|waiting|idle|ended) ;; *) exit 0 ;; esac
   mkdir -p "$dir" 2>/dev/null || exit 0
   printf '%s %s hook\n' "$state" "$(date +%s)" >"$dir/.$lane.$$" && mv -f "$dir/.$lane.$$" "$dir/$lane"
-  local re_id='"session_id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]{1,100})"' re_t='"transcript_path"[[:space:]]*:[[:space:]]*"([^"\\]{1,1000})"'
+  local re_id='"session_id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]{1,100})"' re_t='"transcript_path"[[:space:]]*:[[:space:]]*"([^"\\]+)"'
+  # No bound over 255 in these: macOS's regex library refuses one (RE_DUP_MAX), so the whole match would fail.
   [[ $in =~ $re_id ]] && id="${BASH_REMATCH[1]}"
   [[ $in =~ $re_t ]] && t="${BASH_REMATCH[1]}"      # a path JSON had to escape is not kept: restore then finds no transcript
   if [ -n "$id" ]; then
