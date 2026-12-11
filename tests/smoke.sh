@@ -185,6 +185,23 @@ else
   check "a path with a space gives valid --settings JSON" grep -qF 'with\\ space/bin/cc-parallel hook idle' "$HOME/claude-args-F"
 fi
 
+# Remote Control: a lane reaches a supervisor on another device (claude.ai, the phone app, a cloud session or another
+# machine) only when the lane's own session is connected to Remote Control, so REMOTE_CONTROL=on asks each launch for it.
+check "by default a launch does not connect to Remote Control" bash -c "! grep -q -- '--remote-control' '$HOME/claude-args-E'"
+printf 'REMOTE_CONTROL=on\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
+RC_CLEAN=(env -u CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC -u CLAUDE_CODE_DISABLE_FEATURE_FLAGS -u CLAUDE_CODE_USE_BEDROCK -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY -u ANTHROPIC_BASE_URL -u ANTHROPIC_API_KEY)
+"${RC_CLEAN[@]}" "$CCP" launch E t1.md opus task </dev/null >"$WORK/rc.out" 2>&1
+check "REMOTE_CONTROL=on connects the lane's session to Remote Control" grep -qx -- '--remote-control' "$HOME/claude-args-E"
+check "the Remote Control session is named after the tmux session and the lane" bash -c "grep -A1 -x -- '--remote-control' '$HOME/claude-args-E' | tail -n1 | grep -qx parallel-E"
+check "the hooks stay in --settings beside Remote Control" grep -q '"Stop"' "$HOME/claude-args-E"
+check "with nothing blocking it, the launch gives no Remote Control warning" bash -c "! grep -q 'warning' '$WORK/rc.out'"
+"${RC_CLEAN[@]}" CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 "$CCP" launch E t1.md opus task </dev/null >"$WORK/rc.out" 2>&1
+check "a launch warns when the environment keeps Remote Control off" grep -q 'Remote Control.*CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC' "$WORK/rc.out"
+printf 'CLAUDE_FLAGS="--rc"\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
+"$CCP" launch E t1.md opus task </dev/null >/dev/null 2>&1
+check "a launch whose CLAUDE_FLAGS already ask for Remote Control does not ask twice" bash -c "[ \"\$(grep -cxE -- '--remote-control|--rc' '$HOME/claude-args-E')\" -eq 1 ]"
+sed_i '/^REMOTE_CONTROL=on$/d; /^CLAUDE_FLAGS="--rc"$/d' "$XDG_CONFIG_HOME/cc-parallel/config"
+
 # Systems: a native Windows shell is pointed to WSL2; WSL and macOS each get their own launcher.
 fake_uname() { mkdir -p "$WORK/uname-$1"; printf '#!/bin/sh\ncase "$1" in -r) echo "%s" ;; *) echo "%s" ;; esac\n' "$3" "$2" >"$WORK/uname-$1/uname"; chmod +x "$WORK/uname-$1/uname"; }
 fake_uname win MINGW64_NT-10.0-19045 3.4.10; fake_uname wsl Linux 5.15.167.4-microsoft-standard-WSL2; fake_uname mac Darwin 24.1.0
