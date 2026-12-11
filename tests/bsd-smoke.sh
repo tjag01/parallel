@@ -11,7 +11,7 @@ trap '[ -n "${KEEP:-}" ] && echo "kept $SHIM"' EXIT
 
 # Tools macOS has, linked as they are.
 for t in bash sh tmux git cat cut tr awk head tail mkdir mv cp ln chmod rm sleep env id ps df du basename dirname \
-         uname mktemp seq sort ls tee kill true false python3 cmp diff rmdir nohup; do
+         uname mktemp sort ls tee kill true false python3 cmp diff rmdir nohup; do
   p="$(command -v "$t")" && ln -s "$p" "$SHIM/$t"
 done
 
@@ -27,6 +27,9 @@ for a in "$@"; do case "$a" in -c*|--format*|--printf*) refuse c ;; esac; done
 if [ "${1:-}" = -f ]; then f="$2"; shift 2; [ "${1:-}" = -- ] && shift
   case "$f" in %m) exec "$R" -c %Y -- "$@" ;; %z) exec "$R" -c %s -- "$@" ;; esac; fi
 echo "stat (bsd shim): unsupported form: $*" >&2; exit 1'
+# seq: BSD's counts down when FIRST > LAST (GNU prints nothing), so "for _ in $(seq 2 1)" runs twice on a Mac.
+shim seq seq '[ $# = 2 ] && [ "$1" -gt "$2" ] 2>/dev/null && exec "$R" "$1" -1 "$2"
+exec "$R" "$@"'
 # readlink: no -f, -e or -m (macOS before 12.3).
 shim readlink readlink "$refuse"'
 for a in "$@"; do case "$a" in -f|-e|-m|-[a-z]*f*|--canon*) refuse f ;; esac; done

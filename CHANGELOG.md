@@ -2,6 +2,15 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## Unreleased
+
+- **A failed wake run is retried.** A `WAKE_CMD` run that exits non-zero puts its events back in `wake/pending`, and
+  the batch tries again with a doubling backoff (`WAKE_RETRIES` 6, `WAKE_RETRY_BACKOFF` 120 s, `WAKE_RETRY_MAX_GAP`
+  1800 s), under the rate limits, waiting while `HOLD_FILE` holds. Past the last retry the events stay pending for the
+  next new event. A run stopped by `WAKE_TIMEOUT` is not retried. The relay's start runs events left pending, a batch
+  stopped during a run gives its events back, and a relay that wakes from sleep (`RESUME` in its log) checks
+  `WAKE_GLOBAL_GLOBS` and pending events. tests/smoke.sh covers it (T12 to T16).
+
 ## 0.2.12 (11 Dec 2026)
 
 - **Lane sessions come back after `up`.** The status hooks keep each lane's Claude Code session id and transcript

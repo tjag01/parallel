@@ -164,9 +164,10 @@ d="$HOME/wakes"; mkdir -p "$d"
 [ -e "$d/running" ] && echo overlap >>"$d/overlap"
 : >"$d/running"
 n=$(( $(cat "$d/count" 2>/dev/null || echo 0) + 1 ))
-cp "$WAKE_EVENTS_FILE" "$d/run.$n"; date +%s >"$d/start.$n"; echo "lane=${CC_PARALLEL_LANE:-}" >"$d/env.$n"
+cp "$WAKE_EVENTS_FILE" "$d/run.$n"; date +%s >"$d/start.$n"; echo "lane=${CC_PARALLEL_LANE:-} attempt=${WAKE_ATTEMPT:-}" >"$d/env.$n"
 sleep "$(cat "$d/sleep" 2>/dev/null || echo 0)"
 echo "$n" >"$d/count"; rm -f "$d/running"
+[ -e "$d/rc-once" ] && { rc="$(cat "$d/rc-once")"; rm -f "$d/rc-once"; exit "$rc"; }   # fail this run only
 exit "$(cat "$d/rc" 2>/dev/null || echo 0)"
 EOF
 chmod +x "$WORK/wake-stub"
@@ -174,7 +175,7 @@ LE="$WORK/repo-lanes/e"; mkdir -p "$LE/target/q1-scratch/drafts"; : >"$LE/target
 { printf 'WAKE_CMD=%q\n' "$WORK/wake-stub"
   printf 'WAKE_LANE_GLOBS="STOP=target/q*-scratch/drafts/STOP_QUESTIONS.md PAUSED=target/q*-scratch/drafts/PAUSED.md"\n'
   printf 'WAKE_GLOBAL_GLOBS="REPORT=%s/Downloads/REPORT_*.md"\n' "$HOME"
-  printf 'WAKE_BATCH_SLEEP=2\nWAKE_MIN_GAP=0\nWAKE_TIMEOUT=30\n'; } >>"$XDG_CONFIG_HOME/cc-parallel/config"
+  printf 'WAKE_BATCH_SLEEP=2\nWAKE_MIN_GAP=0\nWAKE_TIMEOUT=30\nWAKE_RETRIES=0\n'; } >>"$XDG_CONFIG_HOME/cc-parallel/config"   # retries: T12 on
 kill "$(cat "$XDG_STATE_HOME/cc-parallel/relay/log/relay.pid")" 2>/dev/null; sleep 1
 "$CCP" up >/dev/null
 wait_for "grep -q 'START relay' '$XDG_STATE_HOME/cc-parallel/relay/log/relay.log'"
@@ -226,7 +227,7 @@ t="$( { TIMEFORMAT=%R; time CC_PARALLEL_LANE=C "$CCP" wake-scan C >"$WORK/scan.o
 check "T2: a stop is recorded in under a second, and nothing is printed" bash -c "awk -v t='$t' 'BEGIN { exit !(t < 1) }' && [ ! -s '$WORK/scan.out' ]"
 check "T2: it makes one run" runs_are 1
 check "T2: whose events file has one STOP line for lane C" bash -c "[ \"$(lines "$WK/run.1")\" = 1 ] && grep -q ' C STOP .*/c/target/q2-scratch/drafts/STOP_QUESTIONS.md\$' '$WK/run.1'"
-check "T2: a run is not a lane (CC_PARALLEL_LANE is unset)" grep -qx 'lane=' "$WK/env.1"
+check "T2: a run is not a lane (CC_PARALLEL_LANE is unset)" grep -qx 'lane= attempt=1' "$WK/env.1"
 check "T2: the run is logged in wake.log and relay.log" bash -c "grep -q 'WAKE ran rc=0 events=1 ' '$WL' && grep -q 'WAKE ran rc=0 events=1 ' '$RL'"
 "$CCP" "done" --lane C Q7 >/dev/null; : >"$HOME/Downloads/REPORT_Q7.md"; "$CCP" wake-scan C
 check "T4: DONE and a REPORT in one window make one run" runs_are 2
@@ -255,7 +256,8 @@ check "T8: of two lines" test "$(lines "$WK/run.7")" = 2
 echo 3 >"$WK/rc"; stop_in c q7; "$CCP" wake-scan C
 check "T9: a failing run is logged with its rc" wait_for "grep -q 'WAKE ran rc=3 ' '$WL'" 60
 sleep 4
-check "T9: and not retried" test "$(runs)" = 8
+check "T9: with WAKE_RETRIES=0 it is not retried" test "$(runs)" = 8
+check "T9: it gives up at once, and its event stays pending" bash -c "grep -q 'WAKE gave up after 1 failed runs' '$WL' && grep -q ' C STOP .*q7-scratch' '$PEND'"
 rm -f "$WK/rc"
 printf 'WAKE_MIN_GAP=6\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
 stop_in c q8; "$CCP" wake-scan C; runs_are 9
@@ -267,6 +269,7 @@ check "T10: WAKE_MIN_GAP defers the next batch" runs_are 10 100
 FIRES="$XDG_STATE_HOME/cc-parallel/wake/fires"
 check "T10: the next run starts at least WAKE_MIN_GAP after the last" test $(( $(tail -n 1 "$FIRES" 2>/dev/null || echo 0) - $(tail -n 2 "$FIRES" 2>/dev/null | head -n 1 || echo 0) )) -ge 6
 check "T10: the wait is logged" grep -q 'WAKE waits .*WAKE_MIN_GAP 6 s' "$WL"
+check "T9: the next new event carries the given-up event along" bash -c "grep -q 'q7-scratch' '$WK/run.9' && grep -q 'q8-scratch' '$WK/run.9'"
 printf 'WAKE_MIN_GAP=0\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
 "$CCP" wake-test >"$WORK/wake-test.out" 2>&1
 check "wake-test runs one batch now, with a TEST event" bash -c "grep -q 'WAKE ran rc=0 events=1' '$WORK/wake-test.out' && grep -q ' - TEST -\$' '$WK/run.11'"
@@ -274,6 +277,45 @@ cp "$XDG_CONFIG_HOME/cc-parallel/config" "$WORK/config-nowake"; printf 'WAKE_CMD
 check "T11: WAKE_CMD empty: wake-test says the wake is disabled" bash -c "CC_PARALLEL_CONF='$WORK/config-nowake' '$CCP' wake-test | grep -q 'wake disabled'"
 stop_in c q10; CC_PARALLEL_CONF="$WORK/config-nowake" "$CCP" wake-scan C; sleep 4
 check "T11: WAKE_CMD empty: no event and no run" bash -c "[ \"$(runs)\" = 11 ] && [ ! -s '$PEND' ]"
+# Retries (T12-T16): a failed run gives its events back and is tried again after a backoff.
+RETRY="$XDG_STATE_HOME/cc-parallel/wake/retry"
+printf 'WAKE_RETRIES=2\nWAKE_RETRY_BACKOFF=2\nWAKE_RETRY_MAX_GAP=3\nWAKE_MAX_PER_HOUR=100\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
+echo 7 >"$WK/rc-once"; stop_in c q11; "$CCP" wake-scan C
+check "T12: a failed run is retried by the same batch" runs_are 13 100
+check "T12: the retry has the failed run's event" bash -c "grep -q 'q11-scratch' '$WK/run.12' && grep -q 'q11-scratch' '$WK/run.13'"
+check "T12: the failure and the backoff are logged" grep -q -E 'WAKE run failed \(rc=7\): its [0-9]+ events go back to pending; retry 1 of 2 in 2s' "$WL"
+check "T12: the retry gets WAKE_ATTEMPT=2" grep -q 'attempt=2$' "$WK/env.13"
+check "T12: the retry starts after the backoff" test $(( $(cat "$WK/start.13" 2>/dev/null || echo 0) - $(cat "$WK/start.12" 2>/dev/null || echo 0) )) -ge 2
+check "T12: a run that then succeeds clears the retry state and the queue" bash -c "[ ! -e '$RETRY' ] && [ ! -s '$PEND' ]"
+echo 9 >"$WK/rc"; stop_in d q12; "$CCP" wake-scan D
+check "T13: a run that keeps failing is tried WAKE_RETRIES more times" runs_are 16 120
+check "T13: then it gives up, with the events kept in pending" bash -c "grep -q 'WAKE gave up after 3 failed runs' '$WL' && grep -q ' D STOP .*q12-scratch' '$PEND' && grep -q '^gaveup 3' '$RETRY'"
+check "T13: the second retry waits WAKE_RETRY_MAX_GAP, not twice the backoff" grep -q 'retry 2 of 2 in 3s' "$WL"
+sleep 5
+check "T13: after giving up, nothing runs on its own" test "$(runs)" = 16
+"$CCP" wake-scan D; sleep 4
+check "T13: a scan with no new event does not restart it" test "$(runs)" = 16
+rm -f "$WK/rc"; : >"$HOME/Downloads/REPORT_Q12.md"; "$CCP" wake-scan C
+check "T13: the next new event carries the kept events along" runs_are 17 60
+check "T13: both are in that run, and the retry state is gone" bash -c "grep -q 'q12-scratch' '$WK/run.17' && grep -q 'REPORT_Q12.md' '$WK/run.17' && [ ! -e '$RETRY' ]"
+echo 4 >"$WK/rc-once"; printf 'HOLD\n' >"$WORK/hold"; stop_in e q13; "$CCP" wake-scan E
+check "T14: while the hold file says HOLD, a retry waits" wait_for "grep -q 'WAKE retry 1 waits: machine hold' '$WL'" 80
+sleep 4
+check "T14: and does not run" test "$(runs)" = 18
+printf 'FREE\n' >"$WORK/hold"
+check "T14: on FREE it runs" runs_are 19 60
+check "T14: with the event" grep -q 'q13-scratch' "$WK/run.19"
+printf 'WAKE_TIMEOUT=2\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"; echo 6 >"$WK/sleep"
+stop_in c q14; "$CCP" wake-scan C
+check "T15: a run stopped by WAKE_TIMEOUT is not retried" wait_for "grep -q 'reached WAKE_TIMEOUT (2s): not retried' '$WL'" 80
+sleep 8
+check "T15: and its events are not put back" bash -c "[ ! -s '$PEND' ] && [ ! -e '$RETRY' ]"
+rm -f "$WK/sleep" "$WK/running"; printf 'WAKE_TIMEOUT=30\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
+wait_for "[ ! -d '$XDG_STATE_HOME/cc-parallel/wake/batch.d' ]" 60
+r="$(runs)"; printf '%s C STOP %s\n' "$(date -u +%FT%TZ)" "$WORK/left-behind" >>"$PEND"   # as a batch lost in a reboot leaves it
+kill "$(cat "$XDG_STATE_HOME/cc-parallel/relay/log/relay.pid")" 2>/dev/null; sleep 1; "$CCP" up >/dev/null
+check "T16: the relay's start runs events a lost batch left pending" runs_are $((r + 1)) 80
+check "T16: with that event" grep -q 'left-behind' "$WK/run.$((r + 1))"
 
 CC_PARALLEL_NO_ATTACH=1 "$CCP" wall >/dev/null 2>&1
 check "the wall tiles all six lanes" test "$(tmux -L parallel-wall-A_B_C_D_E_F list-panes -t wall:lanes | wc -l)" -eq 6
