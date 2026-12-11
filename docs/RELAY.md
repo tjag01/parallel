@@ -57,6 +57,9 @@ Every check runs before anything is typed. A file that fails one is moved to `re
 - The model is in `MODELS`, and the mode is `task`, `sprint`, `ground` or `resume`.
 - A relay line goes only to a lane whose pane is running Claude Code. Otherwise it is held and retried.
 - A launch goes only to a lane at its shell, or after `/exit` when asked.
+- With `HOLD_FILE` set, a launch, including its `/exit`, waits while that file's first line is not `FREE` (a
+  missing file or an empty or unknown first line holds too). Relay lines are not held. When the file says `FREE`
+  again, every held launch goes in the next poll, so several lanes can start at once.
 
 Before it types, the relay clears the lane's input line (Ctrl-U), so a half-typed draft or a ghost suggestion in the
 prompt never merges with the delivered sentence.
@@ -67,6 +70,8 @@ prompt never merges with the delivered sentence.
   `kill $(cat ~/.local/state/cc-parallel/relay/log/relay.pid)`.
 - Every start and exit is logged, so a supervisor can tell a stopped relay (a stale `heartbeat`) from a quiet one.
 - `cc-parallel up` starts it again if it is not running.
+- The log says `MACHINE HOLD` / `MACHINE FREE` each time the hold file changes, and the `START relay` line names the
+  hold file when one is set.
 
 ## Lane states
 
@@ -82,3 +87,61 @@ Each launch installs five hooks through `--settings`:
 
 The relay logs every change, and runs `ON_CHANGE` with `LANE`, `STATE` and `EVENT` set whenever a lane turns
 `idle` or `waiting`. That is the moment a supervisor should look at the lane, so it is the one worth a notification.
+
+## Waking an agent on lane events
+
+`ON_CHANGE` tells a person. `WAKE_CMD` starts a supervisor: a command the relay runs once per batch of lane events,
+so an agent can rule a stop, record a report or start the next task the moment it is needed, with nothing polling.
+
+**Events.** When a lane turns `idle` or `waiting`, the relay looks for files newer than their markers in
+`~/.local/state/cc-parallel/wake/mark/`:
+
+- each `NAME=glob` of `WAKE_LANE_GLOBS`, under that lane's directory;
+- `status/<lane>.done`, written by the lane's `cc-parallel done`, as the event `DONE`;
+- each `NAME=glob` of `WAKE_GLOBAL_GLOBS`, absolute.
+
+A marker moves to the newest file it has seen (`touch -r`). The relay's start sets every missing marker without an
+event, so turning the wake on never replays old files. A lane turning `working` starts nothing.
+
+**Batches.** Each event is one line in `wake/pending`. When a pending event is not quiet (`WAKE_QUIET_NAMES`, default
+`PAUSED`), the relay starts a detached batch and goes straight back to its loop. The batch:
+
+1. sleeps `WAKE_BATCH_SLEEP` seconds, so events that come together make one run;
+2. waits for `WAKE_MIN_GAP` and `WAKE_MAX_PER_HOUR`, at most `WAKE_MAX_DEFER` seconds (past that it logs
+   `WAKE deferred` and leaves the events for the next batch);
+3. moves `pending` to `wake/batches/<time>.events` and runs `sh -c "$WAKE_CMD"` with `WAKE_EVENTS_FILE` naming it,
+   under `WAKE_TIMEOUT`, with its output in `wake/runs/<time>.log`;
+4. logs `WAKE ran rc=<rc> events=<n> log=<path>` to `log/wake.log` and `log/relay.log`. A failed run is not retried.
+
+Only one batch runs at a time. Events that come in during a run form the next batch, which the same batch starts
+after the run. A run is not a lane: `CC_PARALLEL_LANE` is unset for it, so a Claude Code session it starts writes no
+lane state. A batch outlives a relay restart.
+
+`cc-parallel wake-test` queues one `TEST` event and runs one batch now, in the foreground. With `WAKE_CMD` empty it
+says the wake is disabled.
+
+**Example: a headless Claude Code round.** The config:
+
+```bash
+WAKE_CMD="$HOME/.local/bin/lanes-orchestrate"
+WAKE_LANE_GLOBS="STOP=target/*-scratch/drafts/STOP_QUESTIONS.md PAUSED=target/*-scratch/drafts/PAUSED.md"
+WAKE_GLOBAL_GLOBS="REPORT=$HOME/Downloads/*_REPORT_*.md"
+```
+
+and `~/.local/bin/lanes-orchestrate`:
+
+```bash
+#!/usr/bin/env bash
+# One headless round per batch of lane events. It reaches lanes only through the relay inbox.
+set -u
+cd "$HOME/projects/myapp-lanes" || exit 2
+exec claude -p --model opus "$(cat "$HOME/orchestrator-prompt.md")
+
+## Events
+$(cat "$WAKE_EVENTS_FILE")"
+```
+
+Write the prompt so that the round only reads, writes ruling files into `PROMPT_DIR`, and acts on lanes by writing
+relay records (`cc-parallel send` or `cc-parallel queue`), never by typing into a pane, then exits. The relay's checks
+then apply to everything it does. Give it the same hard limits you give lanes, and read "Permissions" in the README
+before you add `--dangerously-skip-permissions`.
