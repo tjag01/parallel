@@ -5,7 +5,8 @@ set -uo pipefail
 ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
 CCP="$ROOT/bin/cc-parallel"
 WORK="$(cd -P -- "$(mktemp -d "${TMPDIR:-/tmp}/ccp-smoke.XXXXXX")" && pwd)"  # physical: macOS TMPDIR is /var/..., a link to /private/var/..., and cc-parallel resolves its own path
-TMUX_TMPDIR="$(mktemp -d /tmp/ccpt.XXXX)"  # short: a socket path is capped at ~100 bytes
+T="${TMPDIR:-/tmp}"; [ "${#T}" -le 50 ] || T=/tmp   # a socket path is capped at ~100 bytes: a long TMPDIR (macOS's) uses /tmp
+TMUX_TMPDIR="$(mktemp -d "${T%/}/ccpt.XXXX")"
 export HOME="$WORK/home" TMUX_TMPDIR
 # 
 export XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"
@@ -118,6 +119,25 @@ check "done outside a lane is refused" bash -c "! env -u CC_PARALLEL_LANE '$CCP'
 check "done --lane marks a lane started some other way" bash -c "'$CCP' done --lane B Q9 >/dev/null && grep -q '^Q9 ' '$XDG_STATE_HOME/cc-parallel/status/B.done'"
 
 sed_i "s|^# ON_CHANGE=.*|ON_CHANGE='echo \"\$LANE \$STATE\" >>\"\$HOME/changes\"'|" "$XDG_CONFIG_HOME/cc-parallel/config"
+printf 'FREE\n' >"$WORK/hold"; printf 'HOLD_FILE=%q\n' "$WORK/hold" >>"$XDG_CONFIG_HOME/cc-parallel/config"
+# The wake on lane events: a stub WAKE_CMD keeps each run's events file and notes overlapping runs.
+cat >"$WORK/wake-stub" <<'EOF'
+#!/bin/sh
+d="$HOME/wakes"; mkdir -p "$d"
+[ -e "$d/running" ] && echo overlap >>"$d/overlap"
+: >"$d/running"
+n=$(( $(cat "$d/count" 2>/dev/null || echo 0) + 1 ))
+cp "$WAKE_EVENTS_FILE" "$d/run.$n"; date +%s >"$d/start.$n"; echo "lane=${CC_PARALLEL_LANE:-}" >"$d/env.$n"
+sleep "$(cat "$d/sleep" 2>/dev/null || echo 0)"
+echo "$n" >"$d/count"; rm -f "$d/running"
+exit "$(cat "$d/rc" 2>/dev/null || echo 0)"
+EOF
+chmod +x "$WORK/wake-stub"
+LE="$WORK/repo-lanes/e"; mkdir -p "$LE/target/q1-scratch/drafts"; : >"$LE/target/q1-scratch/drafts/STOP_QUESTIONS.md"   # an old stop
+{ printf 'WAKE_CMD=%q\n' "$WORK/wake-stub"
+  printf 'WAKE_LANE_GLOBS="STOP=target/q*-scratch/drafts/STOP_QUESTIONS.md PAUSED=target/q*-scratch/drafts/PAUSED.md"\n'
+  printf 'WAKE_GLOBAL_GLOBS="REPORT=%s/Downloads/REPORT_*.md"\n' "$HOME"
+  printf 'WAKE_BATCH_SLEEP=2\nWAKE_MIN_GAP=0\nWAKE_TIMEOUT=30\n'; } >>"$XDG_CONFIG_HOME/cc-parallel/config"
 kill "$(cat "$XDG_STATE_HOME/cc-parallel/relay/log/relay.pid")" 2>/dev/null; sleep 1
 "$CCP" up >/dev/null
 wait_for "grep -q 'START relay' '$XDG_STATE_HOME/cc-parallel/relay/log/relay.log'"
@@ -126,6 +146,93 @@ echo '{}' | CC_PARALLEL_LANE=B "$CCP" hook idle
 check "the hook records the lane's state" grep -q '^idle ' "$XDG_STATE_HOME/cc-parallel/status/B"
 check "ON_CHANGE runs when a lane turns idle" wait_for "grep -qx 'B idle' '$HOME/changes' 2>/dev/null" 40
 check "status lists every lane" test "$("$CCP" status | grep -c '^[A-F] ')" -eq 6
+
+# The machine-hold gate (HOLD_FILE): while its first line is not FREE, no launch starts (ground included, and no
+# /exit is sent), relay lines still go, a missing file holds, and the MACHINE lines are logged but never paged.
+RL="$XDG_STATE_HOME/cc-parallel/relay/log/relay.log"
+check "the relay's START line names the hold file" grep -q "START relay .*hold file: $WORK/hold" "$RL"
+check "the relay logs the machine as FREE" wait_for "grep -q 'MACHINE FREE' '$RL'"
+printf ' HOLD \r\nLuMaOS is building\r\n' >"$WORK/hold"
+check "the relay logs MACHINE HOLD when the file says HOLD" wait_for "grep -q 'MACHINE HOLD: machine hold ($WORK/hold says HOLD)' '$RL'"
+tmux send-keys -t parallel:F "CC_PARALLEL_LANE=F '$WORK/bin/claude'" Enter   # Claude Code running in lane F
+wait_for "[ \"\$(tmux display-message -p -t parallel:F '#{pane_current_command}')\" = claude ]"
+"$CCP" queue C t1.md opus ground >/dev/null
+"$CCP" queue F t1.md opus task --exit >/dev/null
+"$CCP" send F r1.md >/dev/null
+sleep 4
+check "under HOLD a queued launch (ground) does not start" test ! -e "$HOME/claude-args-C"
+check "under HOLD the relay logs the machine hold once" test "$(grep -c "HOLD C-.*machine hold" "$RL")" -eq 1
+check "under HOLD an --exit launch sends no /exit" bash -c "! grep -qx /exit '$HOME/claude-input-F'"
+check "under HOLD a relay line is still typed" grep -q "Read $HOME/Downloads/r1.md whole" "$HOME/claude-input-F"
+mv "$WORK/hold" "$WORK/hold.away"
+check "a missing hold file holds, and says so" wait_for "grep -q 'HOLD C-.*hold missing or unreadable' '$RL'"
+check "still no launch while the hold file is missing" test ! -e "$HOME/claude-args-C"
+printf 'FREE\r\n' >"$WORK/hold"
+check "on FREE the held launch starts" wait_for "[ -f '$HOME/claude-args-C' ]"
+check "on FREE the held --exit launch goes too: /exit, then the launch" wait_for "grep -qx /exit '$HOME/claude-input-F' && grep -q 'T1 · lane F' '$HOME/claude-args-F' 2>/dev/null" 80
+check "the relay logs MACHINE FREE again" test "$(grep -c 'MACHINE FREE' "$RL")" -eq 2
+check "MACHINE lines are logged, not paged through ON_CHANGE" bash -c "! grep -qi machine '$HOME/changes'"
+
+# The wake (WAKE_CMD): T1-T11 of the design, with the stub above.
+WL="$XDG_STATE_HOME/cc-parallel/relay/log/wake.log"; WK="$HOME/wakes"; PEND="$XDG_STATE_HOME/cc-parallel/wake/pending"
+runs() { cat "$WK/count" 2>/dev/null || echo 0; }
+runs_are() { wait_for "[ \"\$(cat '$WK/count' 2>/dev/null || echo 0)\" = $1 ] && [ ! -d '$XDG_STATE_HOME/cc-parallel/wake/batch.d' ]" "${2:-60}"; }   # and the batch has ended
+stop_in() { mkdir -p "$WORK/repo-lanes/$1/target/$2-scratch/drafts"; : >"$WORK/repo-lanes/$1/target/$2-scratch/drafts/${3:-STOP_QUESTIONS.md}"; }
+lines() { grep -c '' "$1" 2>/dev/null || echo 0; }
+sleep 1.1   # so new files are newer than the markers the relay set at its start
+"$CCP" wake-scan E; sleep 4
+check "T1: the relay's start sets the markers, so an old stop is no event" bash -c "[ \"$(runs)\" = 0 ] && [ ! -s '$PEND' ]"
+"$CCP" wake-scan C
+check "T3: no new file, no event" test ! -s "$PEND"
+stop_in c q2
+t="$( { TIMEFORMAT=%R; time CC_PARALLEL_LANE=C "$CCP" wake-scan C >"$WORK/scan.out" 2>&1; } 2>&1 )"
+check "T2: a stop is recorded in under a second, and nothing is printed" bash -c "awk -v t='$t' 'BEGIN { exit !(t < 1) }' && [ ! -s '$WORK/scan.out' ]"
+check "T2: it makes one run" runs_are 1
+check "T2: whose events file has one STOP line for lane C" bash -c "[ \"$(lines "$WK/run.1")\" = 1 ] && grep -q ' C STOP .*/c/target/q2-scratch/drafts/STOP_QUESTIONS.md\$' '$WK/run.1'"
+check "T2: a run is not a lane (CC_PARALLEL_LANE is unset)" grep -qx 'lane=' "$WK/env.1"
+check "T2: the run is logged in wake.log and relay.log" bash -c "grep -q 'WAKE ran rc=0 events=1 ' '$WL' && grep -q 'WAKE ran rc=0 events=1 ' '$RL'"
+"$CCP" "done" --lane C Q7 >/dev/null; : >"$HOME/Downloads/REPORT_Q7.md"; "$CCP" wake-scan C
+check "T4: DONE and a REPORT in one window make one run" runs_are 2
+check "T4: of two lines, the DONE and the REPORT" bash -c "grep -q ' C DONE ' '$WK/run.2' && grep -q ' - REPORT .*REPORT_Q7.md\$' '$WK/run.2' && [ \"$(lines "$WK/run.2")\" = 2 ]"
+stop_in d q3 PAUSED.md; "$CCP" wake-scan D; sleep 4
+check "T5: PAUSED alone does not run" test "$(runs)" = 2
+stop_in d q3; "$CCP" wake-scan D
+check "T5: PAUSED with a STOP runs" runs_are 3
+check "T5: and the run has both" bash -c "grep -q ' D PAUSED ' '$WK/run.3' && grep -q ' D STOP ' '$WK/run.3'"
+echo '{}' | CC_PARALLEL_LANE=E "$CCP" hook idle; sleep 2.5
+stop_in e q4; echo '{}' | CC_PARALLEL_LANE=E "$CCP" hook working; sleep 4
+check "T6: a lane turning working starts no wake" test "$(runs)" = 3
+echo '{}' | CC_PARALLEL_LANE=E "$CCP" hook idle
+check "T6: the same lane turning idle does, through the relay" runs_are 4 80
+check "T6: with its stop" grep -q ' E STOP .*q4-scratch' "$WK/run.4"
+echo 4 >"$WK/sleep"; stop_in c q5; "$CCP" wake-scan C
+wait_for "[ -e '$WK/running' ]" 60
+: >"$HOME/Downloads/REPORT_Q5.md"; "$CCP" wake-scan C
+check "T7: an event during a run waits and runs as the next batch" runs_are 6 100
+check "T7: never two runs at once" test ! -e "$WK/overlap"
+check "T7: the second batch holds the event that came during the first run" grep -q 'REPORT_Q5.md' "$WK/run.6"
+rm -f "$WK/sleep"
+stop_in d q6; "$CCP" wake-scan D; : >"$HOME/Downloads/REPORT_Q6.md"; "$CCP" wake-scan C
+check "T8: two events during one batch's sleep make one run" runs_are 7
+check "T8: of two lines" test "$(lines "$WK/run.7")" = 2
+echo 3 >"$WK/rc"; stop_in c q7; "$CCP" wake-scan C
+check "T9: a failing run is logged with its rc" wait_for "grep -q 'WAKE ran rc=3 ' '$WL'" 60
+sleep 4
+check "T9: and not retried" test "$(runs)" = 8
+rm -f "$WK/rc"
+printf 'WAKE_MIN_GAP=6\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
+stop_in c q8; "$CCP" wake-scan C; runs_are 9
+stop_in c q9; "$CCP" wake-scan C
+check "T10: WAKE_MIN_GAP defers the next batch" runs_are 10 100
+check "T10: the next run starts at least WAKE_MIN_GAP after the last" test $(( $(cat "$WK/start.10" 2>/dev/null || echo 0) - $(cat "$WK/start.9" 2>/dev/null || echo 0) )) -ge 6
+check "T10: the wait is logged" grep -q 'WAKE waits .*WAKE_MIN_GAP 6 s' "$WL"
+printf 'WAKE_MIN_GAP=0\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
+"$CCP" wake-test >"$WORK/wake-test.out" 2>&1
+check "wake-test runs one batch now, with a TEST event" bash -c "grep -q 'WAKE ran rc=0 events=1' '$WORK/wake-test.out' && grep -q ' - TEST -\$' '$WK/run.11'"
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$WORK/config-nowake"; printf 'WAKE_CMD=""\n' >>"$WORK/config-nowake"
+check "T11: WAKE_CMD empty: wake-test says the wake is disabled" bash -c "CC_PARALLEL_CONF='$WORK/config-nowake' '$CCP' wake-test | grep -q 'wake disabled'"
+stop_in c q10; CC_PARALLEL_CONF="$WORK/config-nowake" "$CCP" wake-scan C; sleep 4
+check "T11: WAKE_CMD empty: no event and no run" bash -c "[ \"$(runs)\" = 11 ] && [ ! -s '$PEND' ]"
 
 CC_PARALLEL_NO_ATTACH=1 "$CCP" wall >/dev/null 2>&1
 check "the wall tiles all six lanes" test "$(tmux -L parallel-wall-A_B_C_D_E_F list-panes -t wall:lanes | wc -l)" -eq 6
