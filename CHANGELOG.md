@@ -11,6 +11,15 @@ Earlier versions are described in their commit messages (`git log`).
   no recorded session, its transcript is gone, its task ran `done`, its session ended with `/exit` or a logout, or
   `HOLD_FILE` does not say `FREE`. `up --no-restore` or `RESTORE_SESSIONS="off"` turns it off; `cc-parallel restore
   LANE` resumes one lane by hand.
+  With `REMOTE_CONTROL=on` a resumed session joins Remote Control as a launched one does.
+- **A clearer REJECT when a held launch's file changed.** The relay still refuses a file rewritten or removed after it
+  was queued, and now says which, with both shas and the exact `cc-parallel queue` (or `send`) command to re-queue it.
+- **Fix: a launch refused after it was armed no longer jams its lane.** Its `.armed-*` and `.exit-sent-*` markers move
+  to `rejected/` with it, and the `done` it consumed is restored, so the re-queue starts without a second `done`.
+- **A nicer wall.** Each lane bar is a chip in its state's colour with the state written out (`● working`,
+  `● waiting`, `■ STOP`, `✓ done`, `○ ended`; ASCII without a UTF-8 locale). Wall panes are titled by their lane's
+  live bar, and the wall's bottom line shows a chip per lane, the counts and the keys. `statusbar` restyles walls
+  that are already open.
 
 ## 0.2.11 (11 Dec 2026)
 

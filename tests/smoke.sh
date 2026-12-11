@@ -377,7 +377,7 @@ check "up resumes lane B's session by its id" wait_for "grep -qx -- '--resume' '
 check "the resumed session keeps its launch model" bash -c "grep -A1 -x -- '--model' '$HOME/claude-args-B' | grep -qx opus"
 check "the resumed session keeps the status hooks" grep -q '"Stop"' "$HOME/claude-args-B"
 check "the resumed session gets no prompt: it waits as it was" bash -c "! grep -q 'lane B' '$HOME/claude-args-B'"
-check "a lane launched before 0.2.9 resumes with the model its status line names" wait_for "grep -A1 -x -- '--model' '$HOME/claude-args-F' 2>/dev/null | grep -qx sonnet"
+check "a lane launched before 0.2.12 resumes with the model its status line names" wait_for "grep -A1 -x -- '--model' '$HOME/claude-args-F' 2>/dev/null | grep -qx sonnet"
 check "the restored lane's state says so" grep -q '^starting [0-9]* restore sess-B' "$SD/B"
 check "up says which lanes it resumed and why others are at a shell" bash -c "grep -q 'created window B, resuming its session sess-B' '$WORK/up-restore.out' && grep -q 'created window C (at a shell: session sess-C has no transcript on disk)' '$WORK/up-restore.out' && grep -q 'created window D (at a shell: its session was exited)' '$WORK/up-restore.out'"
 check "lanes with no transcript, or exited with /exit, are left at a shell" bash -c "[ ! -e '$HOME/claude-args-C' ] && [ ! -e '$HOME/claude-args-D' ]"
