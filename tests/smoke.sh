@@ -191,7 +191,7 @@ check "T2: it makes one run" runs_are 1
 check "T2: whose events file has one STOP line for lane C" bash -c "[ \"$(lines "$WK/run.1")\" = 1 ] && grep -q ' C STOP .*/c/target/q2-scratch/drafts/STOP_QUESTIONS.md\$' '$WK/run.1'"
 check "T2: a run is not a lane (CC_PARALLEL_LANE is unset)" grep -qx 'lane=' "$WK/env.1"
 check "T2: the run is logged in wake.log and relay.log" bash -c "grep -q 'WAKE ran rc=0 events=1 ' '$WL' && grep -q 'WAKE ran rc=0 events=1 ' '$RL'"
-"$CCP" done --lane C Q7 >/dev/null; : >"$HOME/Downloads/REPORT_Q7.md"; "$CCP" wake-scan C
+"$CCP" "done" --lane C Q7 >/dev/null; : >"$HOME/Downloads/REPORT_Q7.md"; "$CCP" wake-scan C
 check "T4: DONE and a REPORT in one window make one run" runs_are 2
 check "T4: of two lines, the DONE and the REPORT" bash -c "grep -q ' C DONE ' '$WK/run.2' && grep -q ' - REPORT .*REPORT_Q7.md\$' '$WK/run.2' && [ \"$(lines "$WK/run.2")\" = 2 ]"
 stop_in d q3 PAUSED.md; "$CCP" wake-scan D; sleep 4
