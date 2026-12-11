@@ -18,7 +18,13 @@ log/        relay.log, heartbeat (written every poll), relay.pid
 
 You rarely write inbox files by hand. `cc-parallel send` and `cc-parallel queue` write them for you.
 
-### `<LANE>-<YYYYMMDDTHHMMSS>-relay.txt`
+Each name is `<LANE>-<YYYYMMDDTHHMMSS>-<NN>-<kind>.txt`, the time in UTC. `NN` (00 to 99) counts up within the second,
+across both kinds, so several sends or queues in one second each get their own file and the relay takes them in the
+order they were made. The file is written whole before it appears under that name. A hand-written name may leave out
+`-<NN>`, as before 0.2.10. If a name is already taken in `sent/` or `rejected/`, the relay files it there with a suffix
+rather than leave it in the inbox.
+
+### `<LANE>-<YYYYMMDDTHHMMSS>-<NN>-relay.txt`
 ```
 review-notes.md 3fa9c2e1
 ```
@@ -29,7 +35,7 @@ into the lane's running Claude Code session, with the file's full path filled in
 
 The file itself is never typed and never executed. The agent reads it, so the agent knows which version it was sent.
 
-### `<LANE>-<YYYYMMDDTHHMMSS>-launch.txt`
+### `<LANE>-<YYYYMMDDTHHMMSS>-<NN>-launch.txt`
 ```
 fix-login-redirect.md opus task 9b01d4aa exit
 ```

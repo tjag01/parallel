@@ -118,6 +118,7 @@ check "the done marker is used once" test ! -e "$XDG_STATE_HOME/cc-parallel/stat
 check "done outside a lane is refused" bash -c "! env -u CC_PARALLEL_LANE '$CCP' done 2>/dev/null"
 check "done --lane marks a lane started some other way" bash -c "'$CCP' done --lane B Q9 >/dev/null && grep -q '^Q9 ' '$XDG_STATE_HOME/cc-parallel/status/B.done'"
 
+
 sed_i "s|^# ON_CHANGE=.*|ON_CHANGE='echo \"\$LANE \$STATE\" >>\"\$HOME/changes\"'|" "$XDG_CONFIG_HOME/cc-parallel/config"
 printf 'FREE\n' >"$WORK/hold"; printf 'HOLD_FILE=%q\n' "$WORK/hold" >>"$XDG_CONFIG_HOME/cc-parallel/config"
 # The wake on lane events: a stub WAKE_CMD keeps each run's events file and notes overlapping runs.
@@ -224,7 +225,11 @@ printf 'WAKE_MIN_GAP=6\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
 stop_in c q8; "$CCP" wake-scan C; runs_are 9
 stop_in c q9; "$CCP" wake-scan C
 check "T10: WAKE_MIN_GAP defers the next batch" runs_are 10 100
-check "T10: the next run starts at least WAKE_MIN_GAP after the last" test $(( $(cat "$WK/start.10" 2>/dev/null || echo 0) - $(cat "$WK/start.9" 2>/dev/null || echo 0) )) -ge 6
+# Measured on the relay's own record of each start (wake/fires, stamped just before WAKE_CMD is spawned), not on the
+# stub's start.N: the stub stamps after the spawn, and a second more of start-up lag on one run (likely under the BSD
+# shims, whose date is a bash wrapper) made a correct 6 s gap read as 5.
+FIRES="$XDG_STATE_HOME/cc-parallel/wake/fires"
+check "T10: the next run starts at least WAKE_MIN_GAP after the last" test $(( $(tail -n 1 "$FIRES" 2>/dev/null || echo 0) - $(tail -n 2 "$FIRES" 2>/dev/null | head -n 1 || echo 0) )) -ge 6
 check "T10: the wait is logged" grep -q 'WAKE waits .*WAKE_MIN_GAP 6 s' "$WL"
 printf 'WAKE_MIN_GAP=0\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
 "$CCP" wake-test >"$WORK/wake-test.out" 2>&1
@@ -298,6 +303,28 @@ fake_uname win MINGW64_NT-10.0-19045 3.4.10; fake_uname wsl Linux 5.15.167.4-mic
 check "on a native Windows shell, cc-parallel points to WSL2" bash -c "! PATH='$WORK/uname-win:$PATH' '$CCP' status >/dev/null 2>'$WORK/win.err' && grep -q 'inside WSL2' '$WORK/win.err'"
 check "on WSL, install-app gives a Windows Terminal command line" bash -c "PATH='$WORK/uname-wsl:$PATH' '$CCP' install-app | grep -q 'wsl.exe -d'"
 check "on macOS, install-app makes a double-clickable .command" bash -c "PATH='$WORK/uname-mac:$PATH' '$CCP' install-app >/dev/null && [ -x '$HOME/Applications/Parallel Wall.command' ] && grep -q ' wall\$' '$HOME/Applications/Parallel Wall.command'"
+
+# The inbox: two queues in the same second must not overwrite each other, and a chain runs in the order it was queued.
+IN="$XDG_STATE_HOME/cc-parallel/relay/inbox"; SENT="$XDG_STATE_HOME/cc-parallel/relay/sent"
+printf '# T6 · chained first\n' >"$HOME/Downloads/t6.md"; printf '# T7 · chained second\n' >"$HOME/Downloads/t7.md"
+"$CCP" queue C t6.md opus task --after-done >/dev/null; "$CCP" queue C t7.md opus task --after-done >/dev/null
+check "two queues back to back both reach the inbox" test "$(ls "$IN"/C-*-launch.txt 2>/dev/null | wc -l)" -eq 2
+check "an inbox name carries a two-digit number within its second" bash -c "ls '$IN' | grep -Eq '^C-[0-9]{8}T[0-9]{6}-[0-9]{2}-launch\.txt\$'"
+"$CCP" "done" --lane C T0 >/dev/null   # lane C's earlier task is done
+check "the first of a chain launches after done" wait_for "grep -q 'T6 · lane C' '$HOME/claude-args-C' 2>/dev/null" 80
+sleep 3
+check "the second waits for the first to run done" grep -q 'T6 · lane C' "$HOME/claude-args-C"
+CC_PARALLEL_LANE=C CC_PARALLEL_STATUS="$XDG_STATE_HOME/cc-parallel/status" "$CCP" "done" T6 >/dev/null
+check "the second of a chain launches after the first runs done" wait_for "grep -q 'T7 · lane C' '$HOME/claude-args-C' 2>/dev/null" 80
+wait_for "[ \"\$(tmux display-message -p -t parallel:C '#{pane_current_command}')\" = claude ]"
+R1="$(sha256 "$HOME/Downloads/r1.md" | cut -c1-8)"
+printf 'r1.md %s\n' "$R1" >"$IN/C-20260101T000003-relay.txt"
+check "a hand-written inbox name without the number is still delivered" wait_for "[ -f '$SENT/C-20260101T000003-relay.txt' ]"
+: >"$SENT/C-20260101T000004-relay.txt"   # a name already taken in sent/
+printf 'r1.md %s\n' "$R1" >"$IN/C-20260101T000004-relay.txt"
+check "a file whose name is taken in sent/ still leaves the inbox" wait_for "[ ! -e '$IN/C-20260101T000004-relay.txt' ] && ls '$SENT'/C-20260101T000004-relay.txt.* >/dev/null 2>&1"
+sleep 3
+check "and it is typed once, not on every poll" test "$(grep -c 'SENT C-20260101T000004-relay.txt' "$XDG_STATE_HOME/cc-parallel/relay/log/relay.log")" -eq 1
 
 check "nothing in the inbox was deleted: every file is in sent/ or rejected/" test "$(ls "$XDG_STATE_HOME/cc-parallel/relay/inbox"/*.txt 2>/dev/null | wc -l)" -eq 0
 

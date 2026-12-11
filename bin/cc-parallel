@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.9"
+VERSION="0.2.10"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -459,10 +459,29 @@ cmd_status() {
 #         launch the file in the lane once it is at a shell. --exit: send /exit to a lane still running Claude
 #         Code first. --after-done: wait until the lane's current task runs `cc-parallel done`, then /exit and launch.
 # ---------------------------------------------------------------------------------------------------------------
+# inbox_put LANE KIND LINE: write one inbox file, <LANE>-<YYYYMMDDTHHMMSS>-<NN>-<KIND>.txt, and print its name. NN counts
+# up within the second, so two sends or queues in one second never overwrite each other and the relay takes them in
+# the order they were made. The file is written whole under a dot-name and then hard-linked into place: the relay never
+# reads it half written, and ln refuses a name that exists, so two writers at once cannot take the same one. A number
+# already used (by either kind) in inbox/, sent/ or rejected/ is skipped, so the order holds and no name repeats.
+inbox_put() {
+  local lane="$1" kind="$2" ts n name tmp
+  mkdir -p "$RELAY"/{inbox,sent,rejected} || return 1
+  tmp="$RELAY/inbox/.new-$lane-$$-$RANDOM"
+  printf '%s\n' "$3" >"$tmp" || { rm -f -- "$tmp"; return 1; }
+  ts="$(date -u +%Y%m%dT%H%M%S)"
+  for ((n = 0; n < 100; n++)); do
+    name="$lane-$ts-$(printf '%02d' "$n")"
+    compgen -G "$RELAY/inbox/$name-*.txt" >/dev/null || compgen -G "$RELAY/sent/$name-*.txt*" >/dev/null \
+      || compgen -G "$RELAY/rejected/$name-*.txt*" >/dev/null && continue
+    name="$name-$kind.txt"
+    if ln -- "$tmp" "$RELAY/inbox/$name" 2>/dev/null; then rm -f -- "$tmp"; printf '%s\n' "$name"; return 0; fi
+  done
+  rm -f -- "$tmp"; return 1
+}
 cmd_send() {
   local lane="${1:-}" file="${2:-}"; is_lane "$lane" && [ -f "$PROMPT_DIR/$file" ] || die "send: usage: cc-parallel send <lane> <file in $PROMPT_DIR>"
-  mkdir -p "$RELAY/inbox"
-  printf '%s %s\n' "$file" "$(sha8 "$PROMPT_DIR/$file")" >"$RELAY/inbox/$lane-$(date -u +%Y%m%dT%H%M%S)-relay.txt"
+  inbox_put "$lane" relay "$file $(sha8 "$PROMPT_DIR/$file")" >/dev/null || die "send: could not write to $RELAY/inbox"
   echo "queued for lane $lane: $file"
 }
 cmd_queue() {
@@ -470,9 +489,8 @@ cmd_queue() {
   local a; for a in "$@"; do case "$a" in --exit) ex="exit" ;; --after-done) ex="next" ;; esac; done
   case "$model" in --exit|--after-done) model="$DEFAULT_MODEL" ;; esac; case "$mode" in --exit|--after-done) mode="$DEFAULT_MODE" ;; esac
   is_lane "$lane" && [ -f "$PROMPT_DIR/$file" ] || die "queue: usage: cc-parallel queue <lane> <file in $PROMPT_DIR> [model] [mode] [--exit | --after-done]"
-  mkdir -p "$RELAY/inbox"
-  printf '%s %s %s %s %s\n' "$file" "$model" "$mode" "$(sha8 "$PROMPT_DIR/$file")" "$ex" | sed 's/ *$//' \
-    >"$RELAY/inbox/$lane-$(date -u +%Y%m%dT%H%M%S)-launch.txt"
+  local line; line="$file $model $mode $(sha8 "$PROMPT_DIR/$file") $ex"
+  inbox_put "$lane" launch "${line% }" >/dev/null || die "queue: could not write to $RELAY/inbox"
   case "$ex" in exit) ex=", exit first" ;; next) ex=", after the lane's current task runs cc-parallel done" ;; esac
   echo "queued launch for lane $lane: $file ($model, $mode$ex)"
 }
@@ -492,8 +510,11 @@ cmd_relay() {
     for p in "${pats[@]}"; do case "$c" in $p) return 0 ;; esac; done; return 1; }
   is_shell() { case "$(pane_cmd "$1")" in bash|zsh|sh|fish) return 0 ;; *) return 1 ;; esac; }
   has_win() { [ -n "$(win "$1")" ]; }
-  reject() { log "REJECT $1: $2"; mv -n -- "$RELAY/inbox/$1" "$RELAY/rejected/$1"; }
-  sent() { log "SENT $1: $2"; mv -n -- "$RELAY/inbox/$1" "$RELAY/sent/$1"; }
+  # Out of the inbox for good: a name already taken in sent/ or rejected/ gets a suffix rather than leaving the file
+  # in the inbox, where it would be handled (and typed) again on every poll.
+  file_away() { local to="$RELAY/$2/$1"; [ -e "$to" ] && to="$to.$(date +%s).$$.$RANDOM"; mv -n -- "$RELAY/inbox/$1" "$to"; }
+  reject() { log "REJECT $1: $2"; file_away "$1" rejected; }
+  sent() { log "SENT $1: $2"; file_away "$1" sent; }
   declare -A HELD=()
   hold() { [ "${HELD[$1]:-}" = "$2" ] && return; HELD[$1]="$2"; log "HOLD $1: $2"; }  # once per file and reason, not every poll
   unmode() { # a pane in copy mode (scrolled back in the wall) would read typed keys as scroll commands; leave it first
@@ -537,8 +558,8 @@ cmd_relay() {
 
   handle() {
     local f="$1" path="$RELAY/inbox/$1" lane kind line
-    [[ "$f" =~ ^([A-Za-z0-9]+)-[0-9]{8}T[0-9]{6}-(relay|launch)\.txt$ ]] || { reject "$f" "bad name"; return; }
-    lane="${BASH_REMATCH[1]}"; kind="${BASH_REMATCH[2]}"
+    [[ "$f" =~ ^([A-Za-z0-9]+)-[0-9]{8}T[0-9]{6}(-[0-9]{2})?-(relay|launch)\.txt$ ]] || { reject "$f" "bad name"; return; }
+    lane="${BASH_REMATCH[1]}"; kind="${BASH_REMATCH[3]}"
     is_lane "$lane" || { reject "$f" "no lane $lane"; return; }
     [ -f "$path" ] && [ ! -L "$path" ] || { reject "$f" "not a regular file"; return; }
     [ "$(fsize "$path")" -lt 1024 ] || { reject "$f" "too large"; return; }

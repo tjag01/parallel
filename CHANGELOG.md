@@ -2,6 +2,17 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.10 (11 Dec 2026)
+
+- **No inbox file is lost when two arrive in one second.** `send` and `queue` named inbox files to the second, so a
+  second call for the same lane in the same second overwrote the first (both said "queued"; the first never ran).
+  Names are now `<LANE>-<YYYYMMDDTHHMMSS>-<NN>-<kind>.txt`, `NN` counting up within the second across both kinds, so
+  the relay takes them in the order they were made. Each file is written whole and hard-linked into place, so the
+  relay never reads one half written and two writers never share a name. Hand-written names without `-NN` still work.
+- The relay files an inbox file whose name is already taken in `sent/` or `rejected/` with a suffix. Before, it stayed
+  in the inbox and a relay line was typed into the lane again on every poll.
+- tests/smoke.sh covers two back-to-back queues, a two-task `--after-done` chain, old-style names and a taken name.
+
 ## 0.2.9 (11 Dec 2026)
 
 - **The hold file (`HOLD_FILE`).** While its first line is not `FREE`, the relay starts no launch and sends no
