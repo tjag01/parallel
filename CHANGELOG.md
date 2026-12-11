@@ -2,6 +2,16 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.12 (11 Dec 2026)
+
+- **Lane sessions come back after `up`.** The status hooks keep each lane's Claude Code session id and transcript
+  (`status/<lane>.session`), and `launch` keeps its model (`status/<lane>.model`). When `cc-parallel up` recreates a
+  lost lane window, it runs `claude --resume <id>` there with the launch model, the same hooks and `CLAUDE_FLAGS`, and
+  no prompt; when that session ends the window keeps a shell. A lane stays at a shell, and `up` says why, when it has
+  no recorded session, its transcript is gone, its task ran `done`, its session ended with `/exit` or a logout, or
+  `HOLD_FILE` does not say `FREE`. `up --no-restore` or `RESTORE_SESSIONS="off"` turns it off; `cc-parallel restore
+  LANE` resumes one lane by hand.
+
 ## 0.2.11 (11 Dec 2026)
 
 - **Lanes can reach a supervisor on another device (`REMOTE_CONTROL`).** A lane's `ListAgents` and `SendMessage` see

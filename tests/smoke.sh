@@ -350,6 +350,47 @@ printf 'CLAUDE_FLAGS="--rc"\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
 check "a launch whose CLAUDE_FLAGS already ask for Remote Control does not ask twice" bash -c "[ \"\$(grep -cxE -- '--remote-control|--rc' '$HOME/claude-args-E')\" -eq 1 ]"
 sed_i '/^REMOTE_CONTROL=on$/d; /^CLAUDE_FLAGS="--rc"$/d' "$XDG_CONFIG_HOME/cc-parallel/config"
 
+# Restore: when up recreates a lost lane window, it resumes that lane's last session (claude --resume <id>) with its
+# model and hooks; a lane with nothing to resume, one that ran done, or one exited with /exit comes back at a shell.
+SD="$XDG_STATE_HOME/cc-parallel/status"
+hook_json() { printf '{"session_id":"%s","transcript_path":"%s","cwd":"/x","hook_event_name":"Stop"%s}' "$2" "$3" "${4:+,\"reason\":\"$4\"}" | CC_PARALLEL_LANE="$1" CC_PARALLEL_STATUS="$SD" "$CCP" hook "${5:-idle}"; }
+mkdir -p "$WORK/transcripts"; for l in B D E F; do : >"$WORK/transcripts/s-$l.jsonl"; done
+rm -f "$SD/B.done" "$SD/C.done" "$SD/F.model"; printf 'opus\n' >"$SD/B.model"; printf 'Sonnet · T1 first task\n' >"$SD/F.label"
+for l in B C D E F; do hook_json "$l" "sess-$l" "$WORK/transcripts/s-$l.jsonl"; done
+check "the hooks record each lane's session id and transcript" bash -c "[ \"\$(cat '$SD/B.session')\" = \"sess-B
+$WORK/transcripts/s-B.jsonl\" ]"
+hook_json D sess-D "$WORK/transcripts/s-D.jsonl" prompt_input_exit ended
+check "a session ended with /exit is marked as exited" test -e "$SD/D.exited"
+check "restore refuses a lane whose session left no transcript" bash -c "'$CCP' restore C 2>&1 | grep -q 'lane C has nothing to resume: session sess-C has no transcript on disk'"
+rm -f "$HOME"/claude-args-[BCDEF]
+tmux kill-window -t parallel:E
+"$CCP" up --no-restore >/dev/null
+sleep 1
+check "up --no-restore brings a lost lane back at a shell" bash -c "[ ! -e '$HOME/claude-args-E' ] && [ \"\$(tmux display-message -p -t parallel:E '#{pane_current_command}')\" = bash ]"
+for l in B C D F; do tmux kill-window -t "parallel:$l"; done
+"$CCP" up >"$WORK/up-restore.out" 2>&1
+check "up resumes lane B's session by its id" wait_for "grep -qx -- '--resume' '$HOME/claude-args-B' 2>/dev/null && grep -qx sess-B '$HOME/claude-args-B'"
+check "the resumed session keeps its launch model" bash -c "grep -A1 -x -- '--model' '$HOME/claude-args-B' | grep -qx opus"
+check "the resumed session keeps the status hooks" grep -q '"Stop"' "$HOME/claude-args-B"
+check "the resumed session gets no prompt: it waits as it was" bash -c "! grep -q 'lane B' '$HOME/claude-args-B'"
+check "a lane launched before 0.2.9 resumes with the model its status line names" wait_for "grep -A1 -x -- '--model' '$HOME/claude-args-F' 2>/dev/null | grep -qx sonnet"
+check "the restored lane's state says so" grep -q '^starting [0-9]* restore sess-B' "$SD/B"
+check "up says which lanes it resumed and why others are at a shell" bash -c "grep -q 'created window B, resuming its session sess-B' '$WORK/up-restore.out' && grep -q 'created window C (at a shell: session sess-C has no transcript on disk)' '$WORK/up-restore.out' && grep -q 'created window D (at a shell: its session was exited)' '$WORK/up-restore.out'"
+check "lanes with no transcript, or exited with /exit, are left at a shell" bash -c "[ ! -e '$HOME/claude-args-C' ] && [ ! -e '$HOME/claude-args-D' ]"
+wait_for "[ \"\$(tmux display-message -p -t parallel:B '#{pane_current_command}')\" = claude ]"
+tmux send-keys -t parallel:B /exit Enter
+check "when a resumed session ends, its window keeps a shell for the relay" wait_for "[ \"\$(tmux display-message -p -t parallel:B '#{pane_current_command}')\" = bash ]"
+"$CCP" "done" --lane F T1 >/dev/null
+check "a lane that ran done is not resumed" bash -c "'$CCP' restore F 2>&1 | grep -q 'ran cc-parallel done'"
+check "a later hook in the lane clears the exited mark" bash -c "CC_PARALLEL_LANE=D CC_PARALLEL_STATUS='$SD' '$CCP' hook working </dev/null; [ ! -e '$SD/D.exited' ]"
+printf 'HOLD\n' >"$WORK/hold"; tmux kill-window -t parallel:E; rm -f "$HOME/claude-args-E"
+"$CCP" up >"$WORK/up-held.out" 2>&1
+check "under a machine hold up resumes nothing, and says how to resume later" bash -c "grep -q 'created window E (at a shell: machine hold .* cc-parallel restore E once FREE)' '$WORK/up-held.out' && sleep 1 && [ ! -e '$HOME/claude-args-E' ]"
+check "under a machine hold restore refuses" bash -c "'$CCP' restore E 2>&1 | grep -q 'not resuming lane E until it says FREE'"
+printf 'FREE\n' >"$WORK/hold"
+"$CCP" launch E t1.md opus task </dev/null >/dev/null 2>&1
+check "a fresh launch forgets the lane's previous session" test ! -e "$SD/E.session"
+
 # Systems: a native Windows shell is pointed to WSL2; WSL and macOS each get their own launcher.
 fake_uname() { mkdir -p "$WORK/uname-$1"; printf '#!/bin/sh\ncase "$1" in -r) echo "%s" ;; *) echo "%s" ;; esac\n' "$3" "$2" >"$WORK/uname-$1/uname"; chmod +x "$WORK/uname-$1/uname"; }
 fake_uname win MINGW64_NT-10.0-19045 3.4.10; fake_uname wsl Linux 5.15.167.4-microsoft-standard-WSL2; fake_uname mac Darwin 24.1.0

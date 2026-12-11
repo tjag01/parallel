@@ -104,6 +104,7 @@ WAKE_MIN_GAP=180                   # seconds between the starts of two runs
 WAKE_MAX_PER_HOUR=20               # runs in any rolling hour
 WAKE_MAX_DEFER=900                 # a batch waits at most this long for the two limits above, then leaves its events for the next
 WAKE_TIMEOUT=2700                  # a run is stopped after this many seconds
+RESTORE_SESSIONS="on"              # on: when `up` recreates a lost lane window, resume that lane's Claude Code session in it
 
 # shellcheck source=/dev/null
 [ -f "$CONF" ] && . "$CONF"
@@ -224,6 +225,8 @@ claude_node_hint() { # macOS names a pane by its executable, so an npm-installed
   return 0
 }
 cmd_up() {
+  local restore="$RESTORE_SESSIONS"
+  while [ $# -gt 0 ]; do case "$1" in --no-restore) restore=off ;; *) die "up: unknown argument $1 (cc-parallel up [--no-restore])" ;; esac; shift; done
   need_repo
   command -v tmux >/dev/null || die "tmux is not installed$([ "$OS" = Darwin ] && echo " (brew install tmux)")"
   [ "$OS" = Darwin ] && claude_node_hint
@@ -239,10 +242,28 @@ cmd_up() {
     local w; for w in 1 2 3 4 5 6 7 8 9 10; do relay_running && break; sleep 0.3; done
     echo "created session $SESSION"
   fi
-  local l d
+  local l d why sid held=""
+  # Under a machine hold no session is resumed (a resumed session can start work, as a launch does): the lanes come
+  # back at a shell, and `cc-parallel restore LANE` brings each back once HOLD_FILE says FREE.
+  [ "$restore" = on ] && machine_hold && held="$HOLD_WHY"
   for l in $LANES; do
     d="$(lane_dir "$l")"; [ -d "$d" ] || { echo "lane $l: $d does not exist (run cc-parallel init)" >&2; continue; }
-    [ -n "$(win "$l")" ] || { tmux new-window -d -t "$SESSION" -n "$l" -c "$d"; echo "created window $l"; }
+    [ -n "$(win "$l")" ] && continue
+    why="off"
+    if [ "$restore" = on ] && why="$(restorable "$l")"; then
+      [ -z "$held" ] || why="$held; cc-parallel restore $l once FREE"
+    fi
+    if [ -z "$why" ]; then
+      # The session runs as the window's own command, never typed into a pane; when it ends the window keeps a shell,
+      # as a fresh window has, so the relay can launch there again.
+      sid="$(session_id "$l")"
+      tmux new-window -d -t "$SESSION" -n "$l" -c "$d" "$(printf '%q' "$SELF") restore $l; exec \"\${SHELL:-bash}\""
+      echo "created window $l, resuming its session ${sid:0:8}"
+    else
+      tmux new-window -d -t "$SESSION" -n "$l" -c "$d"
+      [ "$why" = off ] && why=""
+      echo "created window $l${why:+ (at a shell: $why)}"
+    fi
   done
   tmux set-option -t "=$SESSION:" history-limit 20000 >/dev/null
   if relay_running; then echo "relay already running"
@@ -389,15 +410,12 @@ cmd_launch() {
   prompt="${prompt//\{path\}/$path}"; prompt="${prompt//\{file\}/$file}"
   prompt="${prompt//\{lane\}/$lane}"; prompt="${prompt//\{code\}/$code}"
   prompt="${prompt//\{done\}/$SELF done $code}"
-  local q; q="$(printf '%q' "$SELF")"
-  q="${q//\\/\\\\}"; q="${q//\"/\\\"}"        # as a JSON string: a path with a space is quoted with a backslash
-  local settings
-  settings=$(printf '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"PreToolUse":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"Notification":[{"hooks":[{"type":"command","command":"%s hook waiting"}]}],"Stop":[{"hooks":[{"type":"command","command":"%s hook idle"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"%s hook ended"}]}]}}' "$q" "$q" "$q" "$q" "$q")
-  [ -z "$LAUNCH_SETTINGS_EXTRA" ] || settings="{$LAUNCH_SETTINGS_EXTRA,${settings:1}"   # the config's members first
   mkdir -p "$STATUS"
   printf 'starting %s launch %s %s\n' "$(date +%s)" "$code" "$mode" >"$STATUS/$lane"
   [ -e "$STATUS/$lane.done" ] && mv -f -- "$STATUS/$lane.done" "$STATUS/$lane.done.prev"   # a new task starts undone
   printf '%s\n' "$code" >"$STATUS/$lane.code"                                              # what gc must not touch
+  printf '%s\n' "$model" >"$STATUS/$lane.model"                                            # what restore resumes with
+  rm -f -- "$STATUS/$lane.session" "$STATUS/$lane.exited"                                  # the new session's hooks record it
   printf '%s · %s\n' "$(label_model "$model")" "$(sprint_name "$path")" >"$STATUS/$lane.label"  # the status line's
   { local w; w="$(win "$lane")"; [ -n "$w" ] && tmux set-option -w -t "$w" @cc_label "$(<"$STATUS/$lane.label")"; } >/dev/null 2>&1
   local rc=()
@@ -409,7 +427,7 @@ cmd_launch() {
   cd "$dir" || die "launch: cannot cd to $dir"
   export CC_PARALLEL_LANE="$lane" CC_PARALLEL_STATUS="$STATUS" CC_PARALLEL_BIN="$SELF"
   # shellcheck disable=SC2086
-  exec "$CLAUDE_BIN" --model "$model" --settings "$settings" ${rc[@]+"${rc[@]}"} $CLAUDE_FLAGS "$prompt"
+  exec "$CLAUDE_BIN" --model "$model" --settings "$(launch_settings)" ${rc[@]+"${rc[@]}"} $CLAUDE_FLAGS "$prompt"
 }
 
 # Remote Control. A lane's ListAgents and SendMessage see sessions beyond this machine (claude.ai, the Claude app, cloud
@@ -429,17 +447,81 @@ remote_control_warnings() { # what keeps Remote Control off whatever the flag sa
     echo "cc-parallel: warning: Remote Control will likely stay off in this lane: $w. The lane will then see only sessions on this machine." >&2
   done
 }
+launch_settings() { # the --settings every lane session gets: the status hooks, after LAUNCH_SETTINGS_EXTRA's members
+  local q settings; q="$(printf '%q' "$SELF")"
+  q="${q//\\/\\\\}"; q="${q//\"/\\\"}"        # as a JSON string: a path with a space is quoted with a backslash
+  settings=$(printf '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"PreToolUse":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"Notification":[{"hooks":[{"type":"command","command":"%s hook waiting"}]}],"Stop":[{"hooks":[{"type":"command","command":"%s hook idle"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"%s hook ended"}]}]}}' "$q" "$q" "$q" "$q" "$q")
+  [ -z "$LAUNCH_SETTINGS_EXTRA" ] || settings="{$LAUNCH_SETTINGS_EXTRA,${settings:1}"   # the config's members first
+  printf '%s' "$settings"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# restore: resume a lane's last Claude Code session (claude --resume <its id>) with the model it was launched with and
+# the same hooks and flags. `up` runs it in a lane window it has to recreate (after a reboot or a killed tmux server),
+# so a paused sprint comes back as it was instead of at a bare shell. It sends no prompt: the session waits, as it was.
+# The hooks record each lane's session id and transcript in status/<lane>.session; a lane is restorable only while
+# that transcript still exists, the lane has not run `done`, and its session did not end with /exit or a logout.
+# ---------------------------------------------------------------------------------------------------------------
+session_id() { local id=""; [ -f "$STATUS/$1.session" ] && IFS= read -r id <"$STATUS/$1.session"; printf '%s' "$id"; }
+session_transcript() { local id="" t=""; [ -f "$STATUS/$1.session" ] && { IFS= read -r id; IFS= read -r t; } <"$STATUS/$1.session"; printf '%s' "$t"; }
+lane_model() { # the model a lane was launched with; for a launch before 0.2.9, read back from its status-line label
+  local m="" lab="" x
+  [ -f "$STATUS/$1.model" ] && IFS= read -r m <"$STATUS/$1.model"
+  if [ -z "$m" ] && [ -f "$STATUS/$1.label" ]; then
+    IFS= read -r lab <"$STATUS/$1.label"
+    for x in $MODELS; do case "$lab" in "$(label_model "$x") · "*) m="$x"; break ;; esac; done
+  fi
+  case " $MODELS " in *" ${m:-$DEFAULT_MODEL} "*) printf '%s' "${m:-$DEFAULT_MODEL}" ;; *) printf '%s' "$DEFAULT_MODEL" ;; esac
+}
+restorable() { # lane -> 0 when its last session can be resumed; otherwise 1, and the reason on stdout
+  local id t; id="$(session_id "$1")"; t="$(session_transcript "$1")"
+  [ -n "$id" ] || { echo "no recorded session"; return 1; }
+  [ -e "$STATUS/$1.done" ] && { echo "its task ran cc-parallel done"; return 1; }
+  [ -f "$STATUS/$1.exited" ] && { echo "its session was exited"; return 1; }
+  [ -n "$t" ] && [ -f "$t" ] || { echo "session ${id:0:8} has no transcript on disk"; return 1; }
+  return 0
+}
+cmd_restore() {
+  local lane="${1:-}" dir id why
+  is_lane "$lane" || die "restore: usage: cc-parallel restore <lane>"
+  dir="$(lane_dir "$lane")"; [ -d "$dir" ] || die "restore: lane directory not found: $dir"
+  why="$(restorable "$lane")" || die "restore: lane $lane has nothing to resume: $why"
+  machine_hold && die "restore: $HOLD_WHY; not resuming lane $lane until it says FREE"
+  id="$(session_id "$lane")"
+  local model; model="$(lane_model "$lane")"
+  printf 'starting %s restore %s\n' "$(date +%s)" "${id:0:8}" >"$STATUS/$lane"
+  echo "lane $lane · $dir · resuming session $id · $model"
+  cd "$dir" || die "restore: cannot cd to $dir"
+  export CC_PARALLEL_LANE="$lane" CC_PARALLEL_STATUS="$STATUS" CC_PARALLEL_BIN="$SELF"
+  local rc=()
+  # shellcheck disable=SC2086  # CLAUDE_FLAGS is a list of words
+  if remote_control_on && ! has_rc_flag $CLAUDE_FLAGS; then rc=(--remote-control "$SESSION-$lane"); remote_control_warnings; fi
+  # shellcheck disable=SC2086
+  exec "$CLAUDE_BIN" --resume "$id" --model "$model" --settings "$(launch_settings)" ${rc[@]+"${rc[@]}"} $CLAUDE_FLAGS
+}
 
 # ---------------------------------------------------------------------------------------------------------------
 # hook: called by Claude Code's hooks (installed per launch with --settings); records the lane's state.
 # ---------------------------------------------------------------------------------------------------------------
 cmd_hook() {
-  local state="${1:-}" lane="${CC_PARALLEL_LANE:-}" dir="${CC_PARALLEL_STATUS:-$STATUS}"
-  cat >/dev/null 2>&1 || true            # the hook's JSON on stdin; not needed
+  local state="${1:-}" lane="${CC_PARALLEL_LANE:-}" dir="${CC_PARALLEL_STATUS:-$STATUS}" in="" id="" t="" old=""
+  in="$(cat 2>/dev/null)" || true        # the hook's JSON on stdin: its session id and transcript are kept for restore
   [ -n "$lane" ] || exit 0
   case "$state" in working|waiting|idle|ended) ;; *) exit 0 ;; esac
   mkdir -p "$dir" 2>/dev/null || exit 0
   printf '%s %s hook\n' "$state" "$(date +%s)" >"$dir/.$lane.$$" && mv -f "$dir/.$lane.$$" "$dir/$lane"
+  local re_id='"session_id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]{1,100})"' re_t='"transcript_path"[[:space:]]*:[[:space:]]*"([^"\\]+)"'
+  # No bound over 255 in these: macOS's regex library refuses one (RE_DUP_MAX), so the whole match would fail.
+  [[ $in =~ $re_id ]] && id="${BASH_REMATCH[1]}"
+  [[ $in =~ $re_t ]] && t="${BASH_REMATCH[1]}"      # a path JSON had to escape is not kept: restore then finds no transcript
+  if [ -n "$id" ]; then
+    [ -f "$dir/$lane.session" ] && IFS= read -r old <"$dir/$lane.session"
+    [ "$old" = "$id" ] || { printf '%s\n%s\n' "$id" "$t" >"$dir/.$lane.session.$$" && mv -f "$dir/.$lane.session.$$" "$dir/$lane.session"; }
+  fi
+  if [ "$state" = ended ]; then         # /exit or a logout: the lane was left at a shell on purpose, so up keeps it there
+    case "$in" in *'"reason"'*'"prompt_input_exit"'*|*'"reason"'*'"logout"'*) : >"$dir/$lane.exited" ;; esac
+  elif [ -f "$dir/$lane.exited" ]; then rm -f -- "$dir/$lane.exited"
+  fi
   exit 0
 }
 
@@ -906,7 +988,9 @@ cmd_help() {
 cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktree, in tmux.
 
   cc-parallel init --repo PATH [--lanes N | --names "a b c"]   config, kickoff templates, one worktree per lane
-  cc-parallel up                         the tmux session ($SESSION) and the relay watcher
+  cc-parallel up [--no-restore]          the tmux session ($SESSION) and the relay watcher; a lane window it has to
+                                         recreate resumes that lane's last Claude Code session (RESTORE_SESSIONS)
+  cc-parallel restore LANE               resume a lane's last Claude Code session (claude --resume) in this terminal
   cc-parallel wall [LANE...] [--rebuild] every lane (or the ones named) tiled on one screen
   cc-parallel launch LANE FILE [MODEL] [MODE]   start Claude Code in a lane on a file from PROMPT_DIR
   cc-parallel status                     each lane's state (working, waiting, idle, ended) and the relay
@@ -933,6 +1017,7 @@ case "$sub" in
   up) cmd_up "$@" ;;
   wall) cmd_wall "$@" ;;
   launch) cmd_launch "$@" ;;
+  restore) cmd_restore "$@" ;;
   hook) cmd_hook "$@" ;;
   status) cmd_status "$@" ;;
   done) cmd_done "$@" ;;
