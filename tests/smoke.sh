@@ -118,6 +118,7 @@ check "done outside a lane is refused" bash -c "! env -u CC_PARALLEL_LANE '$CCP'
 check "done --lane marks a lane started some other way" bash -c "'$CCP' done --lane B Q9 >/dev/null && grep -q '^Q9 ' '$XDG_STATE_HOME/cc-parallel/status/B.done'"
 
 sed_i "s|^# ON_CHANGE=.*|ON_CHANGE='echo \"\$LANE \$STATE\" >>\"\$HOME/changes\"'|" "$XDG_CONFIG_HOME/cc-parallel/config"
+printf 'FREE\n' >"$WORK/hold"; printf 'HOLD_FILE=%q\n' "$WORK/hold" >>"$XDG_CONFIG_HOME/cc-parallel/config"
 kill "$(cat "$XDG_STATE_HOME/cc-parallel/relay/log/relay.pid")" 2>/dev/null; sleep 1
 "$CCP" up >/dev/null
 wait_for "grep -q 'START relay' '$XDG_STATE_HOME/cc-parallel/relay/log/relay.log'"
@@ -126,6 +127,32 @@ echo '{}' | CC_PARALLEL_LANE=B "$CCP" hook idle
 check "the hook records the lane's state" grep -q '^idle ' "$XDG_STATE_HOME/cc-parallel/status/B"
 check "ON_CHANGE runs when a lane turns idle" wait_for "grep -qx 'B idle' '$HOME/changes' 2>/dev/null" 40
 check "status lists every lane" test "$("$CCP" status | grep -c '^[A-F] ')" -eq 6
+
+# The machine-hold gate (HOLD_FILE): while its first line is not FREE, no launch starts (ground included, and no
+# /exit is sent), relay lines still go, a missing file holds, and the MACHINE lines are logged but never paged.
+RL="$XDG_STATE_HOME/cc-parallel/relay/log/relay.log"
+check "the relay's START line names the hold file" grep -q "START relay .*hold file: $WORK/hold" "$RL"
+check "the relay logs the machine as FREE" wait_for "grep -q 'MACHINE FREE' '$RL'"
+printf ' HOLD \r\nLuMaOS is building\r\n' >"$WORK/hold"
+check "the relay logs MACHINE HOLD when the file says HOLD" wait_for "grep -q 'MACHINE HOLD: machine hold ($WORK/hold says HOLD)' '$RL'"
+tmux send-keys -t parallel:F "CC_PARALLEL_LANE=F '$WORK/bin/claude'" Enter   # Claude Code running in lane F
+wait_for "[ \"\$(tmux display-message -p -t parallel:F '#{pane_current_command}')\" = claude ]"
+"$CCP" queue C t1.md opus ground >/dev/null
+"$CCP" queue F t1.md opus task --exit >/dev/null
+"$CCP" send F r1.md >/dev/null
+sleep 4
+check "under HOLD a queued launch (ground) does not start" test ! -e "$HOME/claude-args-C"
+check "under HOLD the relay logs the machine hold once" test "$(grep -c "HOLD C-.*machine hold" "$RL")" -eq 1
+check "under HOLD an --exit launch sends no /exit" bash -c "! grep -qx /exit '$HOME/claude-input-F'"
+check "under HOLD a relay line is still typed" grep -q "Read $HOME/Downloads/r1.md whole" "$HOME/claude-input-F"
+mv "$WORK/hold" "$WORK/hold.away"
+check "a missing hold file holds, and says so" wait_for "grep -q 'HOLD C-.*hold missing or unreadable' '$RL'"
+check "still no launch while the hold file is missing" test ! -e "$HOME/claude-args-C"
+printf 'FREE\r\n' >"$WORK/hold"
+check "on FREE the held launch starts" wait_for "[ -f '$HOME/claude-args-C' ]"
+check "on FREE the held --exit launch goes too: /exit, then the launch" wait_for "grep -qx /exit '$HOME/claude-input-F' && grep -q 'T1 · lane F' '$HOME/claude-args-F' 2>/dev/null" 80
+check "the relay logs MACHINE FREE again" test "$(grep -c 'MACHINE FREE' "$RL")" -eq 2
+check "MACHINE lines are logged, not paged through ON_CHANGE" bash -c "! grep -qi machine '$HOME/changes'"
 
 CC_PARALLEL_NO_ATTACH=1 "$CCP" wall >/dev/null 2>&1
 check "the wall tiles all six lanes" test "$(tmux -L parallel-wall-A_B_C_D_E_F list-panes -t wall:lanes | wc -l)" -eq 6
