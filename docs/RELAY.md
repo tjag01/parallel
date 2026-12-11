@@ -53,7 +53,13 @@ Every check runs before anything is typed. A file that fails one is moved to `re
 - The name matches the patterns above, and the lane is one of `LANES`.
 - It is a regular file (not a symlink), under 1 KB, with exactly one line.
 - It holds only letters, digits, spaces and `. _ -`: no quotes, no `$`, `;`, `|`, `&`, `>`, `<` or backticks.
-- The named file exists in `PROMPT_DIR`, and its sha256 starts with the given 8 characters.
+- The named file exists in `PROMPT_DIR`, and its sha256 starts with the given 8 characters. This is checked again
+  before every attempt, so a file rewritten or removed while its launch is held is refused, never sent as a text
+  nobody queued. The log says which, with both sha prefixes and the exact command to re-queue, for example:
+  `REJECT A-…-launch.txt: t6.md changed after it was queued (queued sha 40e33262, now 506f1496); nothing was sent.
+  To send the new text, re-queue: cc-parallel queue A t6.md opus task --after-done`. If the launch had already been
+  armed (its lane's `done` consumed, `/exit` sent), its markers move to `rejected/` too and the `done` marker is put
+  back, so the re-queued `--after-done` starts without a second `done`.
 - The model is in `MODELS`, and the mode is `task`, `sprint`, `ground` or `resume`.
 - A relay line goes only to a lane whose pane is running Claude Code. Otherwise it is held and retried.
 - A launch goes only to a lane at its shell, or after `/exit` when asked.
