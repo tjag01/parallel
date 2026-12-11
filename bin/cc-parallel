@@ -538,7 +538,22 @@ cmd_relay() {
   # Out of the inbox for good: a name already taken in sent/ or rejected/ gets a suffix rather than leaving the file
   # in the inbox, where it would be handled (and typed) again on every poll.
   file_away() { local to="$RELAY/$2/$1"; [ -e "$to" ] && to="$to.$(date +%s).$$.$RANDOM"; mv -n -- "$RELAY/inbox/$1" "$to"; }
-  reject() { log "REJECT $1: $2"; file_away "$1" rejected; }
+  reject() { log "REJECT $1: $2"; file_away "$1" rejected
+    # A launch rejected after it was armed or sent /exit leaves its markers behind. Move them too, or a stale
+    # .armed-* would hold every later follow-on for the lane ("another follow-on is starting") for good. The
+    # done marker it consumed goes back, so a re-queued --after-done can start without a second `done`.
+    local m l="${1%%-*}"
+    for m in exit-sent armed; do [ -e "$RELAY/inbox/.$m-$1" ] && mv -f -- "$RELAY/inbox/.$m-$1" "$RELAY/rejected/.$m-$1"; done
+    if [ -e "$RELAY/rejected/.armed-$1" ] && [ -e "$STATUS/$l.done.used" ] && [ ! -e "$STATUS/$l.done" ]; then
+      mv -f -- "$STATUS/$l.done.used" "$STATUS/$l.done"; log "DONE $l: restored, $1 was rejected after it was armed"
+    fi
+    return 0; }
+  # The file was checked at queue time; the relay checks it again before every attempt, so a file rewritten or
+  # removed while its launch is held is refused, never run as a text nobody queued. Say which, and how to re-queue.
+  stale() { # inbox-file prompt-file queued-sha8 re-queue-command
+    local cur; cur="$(sha8 "$PROMPT_DIR/$2")"
+    if [ -z "$cur" ]; then reject "$1" "$2 is gone from $PROMPT_DIR (queued at sha $3); nothing was sent. Put it back, then re-queue: $4"
+    else reject "$1" "$2 changed after it was queued (queued sha $3, now $cur); nothing was sent. To send the new text, re-queue: $4"; fi; }
   sent() { log "SENT $1: $2"; file_away "$1" sent; }
   declare -A HELD=()
   hold() { [ "${HELD[$1]:-}" = "$2" ] && return; HELD[$1]="$2"; log "HOLD $1: $2"; }  # once per file and reason, not every poll
@@ -597,7 +612,7 @@ cmd_relay() {
       local file s8 extra
       read -r file s8 extra <<<"$line"
       [[ "$file" =~ ^[A-Za-z0-9_.-]+$ ]] && [[ "$s8" =~ ^[0-9a-f]{8}$ ]] && [ -z "$extra" ] || { reject "$f" "want: <file> <sha8>"; return; }
-      [ "$(sha8 "$PROMPT_DIR/$file")" = "$s8" ] || { reject "$f" "$file missing or its sha256 is not $s8"; return; }
+      [ "$(sha8 "$PROMPT_DIR/$file")" = "$s8" ] || { stale "$f" "$file" "$s8" "cc-parallel send $lane $file"; return; }
       is_cc "$lane" || { hold "$f" "lane $lane is at '$(pane_cmd "$lane")', not Claude Code"; return; }
       feedback_prompt "$lane" && { hold "$f" "lane $lane is at Claude Code's feedback-draft prompt: not typed (Enter there would send the draft)"; return; }
       local text="$RELAY_TEXT"; text="${text//\{path\}/$PROMPT_DIR/$file}"; text="${text//\{file\}/$file}"; text="${text//\{sha8\}/$s8}"
@@ -611,8 +626,12 @@ cmd_relay() {
     [[ "$file" =~ ^[A-Za-z0-9_.-]+$ ]] || { reject "$f" "bad file name"; return; }
     case " $MODELS " in *" $model "*) ;; *) reject "$f" "model must be one of: $MODELS"; return ;; esac
     [[ "$mode" =~ ^(task|sprint|ground|resume)$ ]] || { reject "$f" "bad mode"; return; }
-    [[ "$s8" =~ ^[0-9a-f]{8}$ ]] && [ "$(sha8 "$PROMPT_DIR/$file")" = "$s8" ] || { reject "$f" "$file missing or its sha256 is not $s8"; return; }
+    [[ "$s8" =~ ^[0-9a-f]{8}$ ]] || { reject "$f" "4th field must be the file's sha8"; return; }
     { [ -z "$ex" ] || [ "$ex" = exit ] || [ "$ex" = next ]; } && [ -z "$extra" ] || { reject "$f" "5th field must be empty, exit or next"; return; }
+    if [ "$(sha8 "$PROMPT_DIR/$file")" != "$s8" ]; then
+      local flag=""; case "$ex" in exit) flag=" --exit" ;; next) flag=" --after-done" ;; esac
+      stale "$f" "$file" "$s8" "cc-parallel queue $lane $file $model $mode$flag"; return
+    fi
     machine_hold && { hold "$f" "$HOLD_WHY"; return; }   # before arming and /exit: under a hold, a lane is not ended either
     if [ "$ex" = next ] && [ ! -e "$RELAY/inbox/.armed-$f" ]; then
       # One armed follow-on per lane at a time, and only once the current task has said it is done.

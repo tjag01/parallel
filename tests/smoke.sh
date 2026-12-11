@@ -31,8 +31,10 @@ mkdir -p "$WORK/stub"; cp "$(command -v bash)" "$WORK/stub/claude"
 printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$WORK/stub/claude" "$WORK/stub/claude.sh" >"$WORK/bin/claude"
 cat >"$WORK/stub/claude.sh" <<'EOF'
 printf '%s\n' "$@" >"$HOME/claude-args-$CC_PARALLEL_LANE"
+for _ in $(seq 1 80); do echo; done   # a session's own output scrolls the last one's prompts out of the relay's view
 while IFS= read -r line; do
   printf '%s\n' "$line" >>"$HOME/claude-input-$CC_PARALLEL_LANE"
+  if [ "$line" = "/exit" ] && [ -e "$HOME/stuck-$CC_PARALLEL_LANE" ]; then continue; fi   # a session slow to exit
   if [ "$line" = "/exit" ]; then
     if [ -e "$HOME/dialog-$CC_PARALLEL_LANE" ]; then   # as Claude Code does when background work is still running
       printf 'Background work is running\n  1. Exit and stop tasks\n  2. Move to background and exit\n  3. Stay\n Enter to confirm\n'
@@ -114,6 +116,40 @@ printf '# T5 · after a feedback-draft prompt\n' >"$HOME/Downloads/t5.md"
 check "the relay answers Claude Code's feedback-draft prompt with Esc, then launches" wait_for "grep -q 'T5 · lane A' '$HOME/claude-args-A' 2>/dev/null" 80
 check "the feedback-draft prompt got Esc, never Enter" bash -c "grep -qx 'feedback-key ESC' '$HOME/claude-input-A' && ! grep -q 'feedback-key ENTER' '$HOME/claude-input-A'"
 rm -f "$HOME/feedback-A"
+
+# A launch file rewritten while its launch is held is refused, and the log says what changed and how to re-queue.
+RL="$XDG_STATE_HOME/cc-parallel/relay/log/relay.log"
+printf '# T6 · rewritten while held\n' >"$HOME/Downloads/t6.md"; s6a="$(sha256 "$HOME/Downloads/t6.md" | cut -c1-8)"
+"$CCP" queue A t6.md opus task --after-done >/dev/null
+wait_for "grep -q 'HOLD A-.*t6\|HOLD A-.*has not run cc-parallel done' '$RL'"; sleep 2
+printf '# T6 · rewritten while held, v2\n' >"$HOME/Downloads/t6.md"; s6b="$(sha256 "$HOME/Downloads/t6.md" | cut -c1-8)"
+check "a held launch whose file was rewritten is rejected" wait_for "grep -q 'REJECT A-.*t6.md changed after it was queued' '$RL'"
+check "the rejection shows both sha prefixes" grep -q "queued sha $s6a, now $s6b" "$RL"
+check "the rejection gives the exact re-queue command" grep -q "re-queue: cc-parallel queue A t6.md opus task --after-done\$" "$RL"
+check "nothing of the rewritten file was launched" bash -c "! grep -q 'T6' '$HOME/claude-args-A'"
+"$CCP" queue A t6.md opus task --after-done >/dev/null
+CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$XDG_STATE_HOME/cc-parallel/status" "$CCP" "done" T5 >/dev/null
+check "the re-queued launch starts with the new text" wait_for "grep -q 'T6 · lane A' '$HOME/claude-args-A' 2>/dev/null" 80
+
+# Rewritten after it was armed (done consumed, /exit sent): its markers go too and the done marker comes back.
+touch "$HOME/stuck-A"
+printf '# T7 · rewritten once armed\n' >"$HOME/Downloads/t7.md"
+"$CCP" queue A t7.md opus task --after-done >/dev/null
+CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$XDG_STATE_HOME/cc-parallel/status" "$CCP" "done" T6 >/dev/null
+wait_for "grep -q 'EXIT sent to A for A-.*t7\|EXIT sent to A' '$RL' && ls '$XDG_STATE_HOME/cc-parallel/relay/inbox'/.exit-sent-* >/dev/null 2>&1" 40
+printf '# T7 · rewritten once armed, v2\n' >"$HOME/Downloads/t7.md"
+check "an armed launch whose file was rewritten is rejected" wait_for "grep -q 'REJECT A-.*t7.md changed after it was queued' '$RL'"
+check "its armed and exit-sent markers leave the inbox" bash -c "! ls '$XDG_STATE_HOME/cc-parallel/relay/inbox'/.armed-* '$XDG_STATE_HOME/cc-parallel/relay/inbox'/.exit-sent-* 2>/dev/null"
+check "the done marker it consumed is restored" test -e "$XDG_STATE_HOME/cc-parallel/status/A.done"
+rm -f "$HOME/stuck-A"
+"$CCP" queue A t7.md opus task --after-done >/dev/null
+check "the re-queued follow-on starts without a second done" wait_for "grep -q 'T7 · lane A' '$HOME/claude-args-A' 2>/dev/null" 80
+
+# A relay line whose file is gone says so, and names the send command.
+printf 'gone\n' >"$HOME/Downloads/r2.md"; s2="$(sha256 "$HOME/Downloads/r2.md" | cut -c1-8)"; rm -f "$HOME/Downloads/r2.md"
+printf 'r2.md %s\n' "$s2" >"$XDG_STATE_HOME/cc-parallel/relay/inbox/A-20260101T000003-relay.txt"   # as if sent just before
+check "a relay line for a removed file says the file is gone" wait_for "grep -q 'REJECT A-.*r2.md is gone from .*re-queue: cc-parallel send A r2.md\$' '$RL'"
+
 check "the done marker is used once" test ! -e "$XDG_STATE_HOME/cc-parallel/status/A.done"
 check "done outside a lane is refused" bash -c "! env -u CC_PARALLEL_LANE '$CCP' done 2>/dev/null"
 check "done --lane marks a lane started some other way" bash -c "'$CCP' done --lane B Q9 >/dev/null && grep -q '^Q9 ' '$XDG_STATE_HOME/cc-parallel/status/B.done'"
