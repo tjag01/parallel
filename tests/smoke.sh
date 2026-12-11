@@ -260,7 +260,9 @@ printf 'WAKE_MIN_GAP=6\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
 stop_in c q8; "$CCP" wake-scan C; runs_are 9
 stop_in c q9; "$CCP" wake-scan C
 check "T10: WAKE_MIN_GAP defers the next batch" runs_are 10 100
-check "T10: the next run starts at least WAKE_MIN_GAP after the last" test $(( $(cat "$WK/start.10" 2>/dev/null || echo 0) - $(cat "$WK/start.9" 2>/dev/null || echo 0) )) -ge 6
+# The gap holds between fires (the times the relay records as it starts WAKE_CMD), not between the stub's own clock
+# reads, which lag their fire by however long the stub takes to start (a second or more on WSL).
+check "T10: the next run starts at least WAKE_MIN_GAP after the last" test $(( $(tail -n 1 "$XDG_STATE_HOME/cc-parallel/wake/fires") - $(tail -n 2 "$XDG_STATE_HOME/cc-parallel/wake/fires" | head -n 1) )) -ge 6
 check "T10: the wait is logged" grep -q 'WAKE waits .*WAKE_MIN_GAP 6 s' "$WL"
 printf 'WAKE_MIN_GAP=0\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
 "$CCP" wake-test >"$WORK/wake-test.out" 2>&1
