@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.12"
+VERSION="0.2.13"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -597,23 +597,261 @@ cmd_done() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
-# status: one line per lane.
+# status: one line per lane, then the relay, the hold, the inbox, recent rejects and the wake. Read-only: it changes
+# no file and types into no window, so it is safe to run at any time, from anywhere, as often as you like.
 # ---------------------------------------------------------------------------------------------------------------
+age_str() { local s="$1"; [ "$s" -ge 0 ] 2>/dev/null || s=0
+  if [ "$s" -lt 60 ]; then printf '%ss' "$s"; elif [ "$s" -lt 3600 ]; then printf '%sm' "$((s / 60))"
+  elif [ "$s" -lt 172800 ]; then printf '%sh' "$((s / 3600))"; else printf '%sd' "$((s / 86400))"; fi; }
+iso_ago() { local t=$(( $(date +%s) - $1 )); date -u -d "@$t" +%FT%TZ 2>/dev/null || date -u -r "$t" +%FT%TZ; }  # GNU, then BSD
+iso_age() { # an ISO time from a log line -> seconds ago ("" when it cannot be read)
+  local t; t="$(date -u -d "$1" +%s 2>/dev/null || date -j -u -f %Y-%m-%dT%H:%M:%SZ "$1" +%s 2>/dev/null)" || return 0
+  [ -n "$t" ] && printf '%s' "$(( $(date +%s) - t ))"; }
+relay_version() { [ -f "$RELAY/log/relay.log" ] && tail -n 20000 "$RELAY/log/relay.log" | awk '$2 == "START" && $3 == "relay" { v = $4 } END { if (v != "") print v }'; }
+held_why() { # inbox file -> the relay's last HOLD reason for it, and when ("" when it has logged none)
+  [ -f "$RELAY/log/relay.log" ] || return 0
+  tail -n 20000 "$RELAY/log/relay.log" | awk -v f="HOLD $1:" 'index($0, " " f " ") == length($1) + 1 { t = $1; r = substr($0, length($1) + length(f) + 3) } END { if (t != "") print t " " r }'
+}
+inbox_line() { local w=""; IFS= read -r w <"$1" 2>/dev/null; printf '%s' "${w%$'\r'}"; }
 cmd_status() {
-  local l st ts age cmd
-  printf '%-6s %-9s %-8s %-10s %s\n' LANE STATE FOR PANE DIRECTORY
+  local l st ts age cmd note now_s; now_s="$(date +%s)"
+  printf '%-6s %-14s %-6s %-10s %-34s %s\n' LANE STATE FOR PANE TASK DIRECTORY
   for l in $LANES; do
-    st="-"; age="-"
-    if [ -f "$STATUS/$l" ]; then
-      read -r st ts _ <"$STATUS/$l"
-      local s=$(( $(date +%s) - ${ts:-0} ))
-      if [ "$s" -lt 60 ]; then age="${s}s"; elif [ "$s" -lt 3600 ]; then age="$((s / 60))m"; else age="$((s / 3600))h"; fi
-    fi
-    cmd="$(tmux display-message -p -t "$(win "$l")" '#{pane_current_command}' 2>/dev/null || echo '-')"
+    st="-"; age="-"; note="-"
+    if [ -f "$STATUS/$l" ]; then read -r st ts _ <"$STATUS/$l"; age="$(age_str $(( now_s - ${ts:-0} )))"; fi
+    cmd="-"; [ -n "$(win "$l")" ] && cmd="$(tmux display-message -p -t "$(win "$l")" '#{pane_current_command}' 2>/dev/null)"
     [ -f "$STATUS/$l.done" ] && st="$st+done"
-    printf '%-6s %-9s %-8s %-10s %s\n' "$l" "$st" "$age" "$cmd" "$(lane_dir "$l")"
+    lane_stopped "$l" && st="$st+STOP"
+    [ -f "$STATUS/$l.label" ] && IFS= read -r note <"$STATUS/$l.label"
+    note="${note:0:33}"   # padded by characters, not bytes: a label holds "·"
+    printf '%-6s %-14s %-6s %-10s %s%*s %s\n' "$l" "$st" "$age" "${cmd:--}" "$note" $(( 34 - ${#note} )) '' "$(lane_dir "$l")"
   done
-  relay_running && echo "relay: running (heartbeat $(cat "$RELAY/log/heartbeat" 2>/dev/null))" || echo "relay: not running (cc-parallel up starts it)"
+  echo
+  local rv hb; rv="$(relay_version)"
+  if relay_running; then
+    hb="$(mtime "$RELAY/log/heartbeat")"; hb="${hb:+$(( now_s - hb ))}"
+    printf 'relay:  running, pid %s, version %s, last poll %s ago' "$(cat "$RELAY/log/relay.pid")" "${rv:-?}" "$(age_str "${hb:-0}")"
+    [ -n "$hb" ] && [ "$hb" -gt $(( POLL * 3 + 60 )) ] && printf ' (STALLED? it polls every %ss)' "$POLL"
+    [ -n "$rv" ] && [ "$rv" != "$VERSION" ] && printf ' (this cc-parallel is %s: restart the relay window to pick it up)' "$VERSION"
+    echo
+  else echo "relay:  not running (cc-parallel up starts it)"; fi
+  if [ -z "$HOLD_FILE" ]; then echo "hold:   no HOLD_FILE set (launches are never held for the machine)"
+  elif machine_hold; then echo "hold:   HOLD, launches wait: $HOLD_WHY"
+  else echo "hold:   FREE ($HOLD_FILE)"; fi
+  local p f n=0 why t r
+  for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] && n=$((n + 1)); done
+  echo "inbox:  $n waiting"
+  for p in "$RELAY"/inbox/*.txt; do
+    [ -e "$p" ] || continue; f="$(basename -- "$p")"
+    printf '  %s  %s\n' "$f" "$(inbox_line "$p")"
+    why="$(held_why "$f")"
+    if [ -n "$why" ]; then t="${why%% *}"; r="${why#* }"; printf '    held for %s: %s\n' "$(age_str "$(iso_age "$t")")" "$r"
+    else printf '    not looked at yet\n'; fi
+  done
+  local cut; cut="$(iso_ago 86400)"
+  if [ -f "$RELAY/log/relay.log" ]; then
+    n="$(tail -n 20000 "$RELAY/log/relay.log" | awk -v c="$cut" '$1 >= c && $2 == "REJECT"' | grep -c '')"
+    if [ "$n" -gt 3 ]; then echo "rejected in the last 24 h: $n, the last 3:"; else echo "rejected in the last 24 h: $n"; fi
+    [ "$n" -gt 0 ] && tail -n 20000 "$RELAY/log/relay.log" | awk -v c="$cut" '$1 >= c && $2 == "REJECT"' | tail -n 3 | sed 's/^/  /'
+  fi
+  if [ -z "$WAKE_CMD" ]; then echo "wake:   off (WAKE_CMD is empty)"; return 0; fi
+  local pend=0 quiet=0 _t _l nm _p bp
+  if [ -s "$WAKE/pending" ]; then
+    while read -r _t _l nm _p; do pend=$((pend + 1)); case " $WAKE_QUIET_NAMES " in *" $nm "*) quiet=$((quiet + 1)) ;; esac; done <"$WAKE/pending"
+  fi
+  printf 'wake:   on, %s event(s) queued%s' "$pend" "$([ "$quiet" -gt 0 ] && echo " ($quiet quiet)")"
+  bp="$(cat "$WAKE/batch.d/pid" 2>/dev/null)"
+  if [ -n "$bp" ] && kill -0 "$bp" 2>/dev/null; then printf ', a batch is running (pid %s)' "$bp"
+  elif [ -d "$WAKE/batch.d" ]; then printf ', a batch token is left by a run that is gone (the next event takes it over)'; fi
+  echo
+  if [ -f "$WAKE/retry" ]; then   # written by the wake's retries, where this version has them
+    read -r r t <"$WAKE/retry"
+    if [ "$r" = gaveup ]; then echo "  retries: gave up after $t failed run(s); the next new event starts a fresh batch"
+    elif [ -n "$t" ] && [ "$t" -gt "$now_s" ] 2>/dev/null; then echo "  retries: $r failed run(s) in a row; the next try in $(age_str $(( t - now_s )))"
+    else echo "  retries: $r failed run(s) in a row; the next try is due"; fi
+  fi
+  [ -f "$RELAY/log/wake.log" ] && { r="$(grep ' WAKE ran ' "$RELAY/log/wake.log" | tail -n 1)"; [ -n "$r" ] && echo "  last run: $r"; }
+  return 0
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# doctor: checks the tools, the config, the lanes' hooks, the relay, the inbox, the hold file and the wake. Read-only
+# as status is: it changes no file, types into no window, starts and stops nothing, and prints no config value but
+# paths and names (never a command line, which may hold a token). Exit 1 when a check fails, 0 otherwise.
+# ---------------------------------------------------------------------------------------------------------------
+cmd_doctor() {
+  local nok=0 nwarn=0 nfail=0 now_s; now_s="$(date +%s)"
+  d_ok() { echo "ok    $*"; nok=$((nok + 1)); }
+  d_warn() { echo "warn  $*"; nwarn=$((nwarn + 1)); }
+  d_fail() { echo "FAIL  $*"; nfail=$((nfail + 1)); }
+  cmd_name() { # a command line -> its command (leading NAME=value words skipped, never printed)
+    local w; for w in $1; do [[ $w =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] && continue; printf '%s' "$w"; return; done; }
+
+  # This cc-parallel, and the one on PATH.
+  local onpath cs
+  d_ok "cc-parallel $VERSION at $SELF"
+  onpath="$(command -v cc-parallel 2>/dev/null)" && onpath="$(abs_path "$onpath")"
+  if [ -z "$onpath" ]; then d_warn "no cc-parallel on PATH (lanes' hooks use the full path, so they still work)"
+  elif [ "$onpath" != "$SELF" ]; then d_warn "the cc-parallel on PATH is $onpath, not this one"; fi
+  local top; top="$(git -C "$(dirname "$SELF")" rev-parse --show-toplevel 2>/dev/null)"
+  if [ -n "$top" ]; then
+    local br head up ab; br="$(git -C "$top" rev-parse --abbrev-ref HEAD 2>/dev/null)"; head="$(git -C "$top" rev-parse --short HEAD 2>/dev/null)"
+    d_ok "checkout $top on $br at $head"
+    [ -z "$(git -C "$top" status --porcelain --untracked-files=no 2>/dev/null)" ] || d_warn "the checkout $top has local changes to tracked files"
+    if up="$(git -C "$top" rev-parse --abbrev-ref '@{upstream}' 2>/dev/null)"; then   # as last fetched: doctor does not fetch
+      ab="$(git -C "$top" rev-list --left-right --count "HEAD...$up" 2>/dev/null)"
+      case "$ab" in "0	0"|"") ;; *) d_warn "the checkout is ${ab%%	*} ahead of and ${ab##*	} behind $up (as last fetched)" ;; esac
+    fi
+  fi
+
+  # Tools.
+  local v
+  d_ok "bash $BASH_VERSION"
+  if v="$(tmux -V 2>/dev/null)"; then
+    [[ $v =~ ([0-9]+) ]] && [ "${BASH_REMATCH[1]}" -ge 3 ] && d_ok "$v" || d_fail "$v: cc-parallel needs tmux 3 or newer"
+  else d_fail "tmux is not installed"; fi
+  command -v git >/dev/null 2>&1 && d_ok "$(git --version)" || d_fail "git is not installed"
+  if cs="$(command -v "$CLAUDE_BIN" 2>/dev/null)"; then
+    v="$(run_timeout 15 "$CLAUDE_BIN" --version </dev/null 2>/dev/null | head -n 1)"
+    d_ok "Claude Code at $cs${v:+ ($v)}"
+  else d_fail "Claude Code ($CLAUDE_BIN) is not on PATH"; fi
+
+  # Config.
+  if [ ! -f "$CONF" ]; then d_warn "no config at $CONF: the defaults apply (cc-parallel init writes one)"
+  elif ! bash -n "$CONF" 2>/dev/null; then d_fail "$CONF does not parse as bash"
+  else d_ok "config $CONF"; fi
+  if [ -z "$REPO" ]; then d_fail "no REPO set (cc-parallel init --repo PATH)"
+  elif ! git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1; then d_fail "REPO $REPO is not a git checkout"
+  else d_ok "REPO $REPO"; fi
+  local l ld lt bad=""
+  for l in $LANES; do
+    ld="$(lane_dir "$l")"
+    if [ ! -d "$ld" ]; then d_fail "lane $l: $ld does not exist (cc-parallel init makes it)"; bad=1; continue; fi
+    lt="$(git -C "$ld" rev-parse --show-toplevel 2>/dev/null)"
+    [ -n "$lt" ] && [ "$(abs_dir "$lt")" = "$(abs_dir "$ld")" ] || { d_warn "lane $l: $ld is not the top of a git worktree"; bad=1; }
+  done
+  [ -n "$bad" ] || d_ok "lanes $LANES: every directory is a git worktree"
+  [ -d "$PROMPT_DIR" ] && d_ok "PROMPT_DIR $PROMPT_DIR" || d_fail "PROMPT_DIR $PROMPT_DIR does not exist"
+  local m miss=""; for m in task sprint ground resume; do [ -f "$CONF_DIR/kickoff/$m.txt" ] || miss="$miss $m"; done
+  [ -z "$miss" ] && d_ok "kickoff templates for task, sprint, ground and resume" || d_warn "no kickoff template for:$miss (launch writes the defaults)"
+  case " $MODELS " in *" $DEFAULT_MODEL "*) d_ok "DEFAULT_MODEL $DEFAULT_MODEL is one of MODELS ($MODELS)" ;; *) d_fail "DEFAULT_MODEL $DEFAULT_MODEL is not one of MODELS ($MODELS)" ;; esac
+
+  # State.
+  local s; for s in "$STATUS" "$RELAY/inbox" "$RELAY/sent" "$RELAY/rejected" "$RELAY/log"; do
+    if [ ! -d "$s" ]; then d_warn "$s does not exist yet (the relay makes it)"; elif [ ! -w "$s" ]; then d_fail "$s is not writable"; fi
+  done
+  [ -w "$STATUS" ] && [ -w "$RELAY/inbox" ] && d_ok "state under $STATE_DIR is writable"
+
+  # The tmux session and the relay.
+  if tmux has-session -t "=$SESSION" 2>/dev/null; then
+    local nowin=""; for l in $LANES; do [ -n "$(win "$l")" ] || nowin="$nowin $l"; done
+    [ -z "$nowin" ] && d_ok "tmux session $SESSION has a window for every lane" || d_warn "tmux session $SESSION has no window for:$nowin (cc-parallel up makes them)"
+  else d_warn "no tmux session $SESSION (cc-parallel up starts it)"; fi
+  local rv hb; rv="$(relay_version)"
+  if relay_running; then
+    d_ok "relay running, pid $(cat "$RELAY/log/relay.pid")"
+    if [ -n "$rv" ] && [ "$rv" != "$VERSION" ]; then d_warn "the relay runs $rv, this cc-parallel is $VERSION: restart the relay window to pick it up"
+    elif [ -n "$rv" ]; then d_ok "the relay runs this version ($rv)"; fi
+    hb="$(mtime "$RELAY/log/heartbeat")"
+    if [ -z "$hb" ]; then d_warn "the relay has written no heartbeat"
+    elif [ $(( now_s - hb )) -gt $(( POLL * 3 + 60 )) ]; then d_fail "the relay's last poll was $(age_str $(( now_s - hb ))) ago (POLL is ${POLL}s): it may be stuck"
+    else d_ok "the relay polled $(age_str $(( now_s - hb ))) ago"; fi
+  elif [ -f "$RELAY/log/relay.pid" ]; then d_fail "relay.pid names pid $(cat "$RELAY/log/relay.pid"), which is not running: the relay died (cc-parallel up starts a new one)"
+  else d_warn "the relay is not running (cc-parallel up starts it)"; fi
+
+  # Hooks. Each lane whose window runs Claude Code should have been started with cc-parallel's hooks in --settings,
+  # pointing at an executable cc-parallel. Read from the process list; only the hook's path is ever printed.
+  local js; js="$(launch_settings)"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys; json.loads(sys.argv[1])' "$js" 2>/dev/null && d_ok "the hooks' --settings is valid JSON" || d_fail "the hooks' --settings is not valid JSON (check LAUNCH_SETTINGS_EXTRA)"
+  fi
+  [ -x "$SELF" ] && d_ok "the hook command $SELF is executable" || d_fail "the hook command $SELF is not executable"
+  local procs pp args hp st ts hooked=0
+  procs="$(ps -A -ww -o pid= -o ppid= -o args= 2>/dev/null)"
+  for l in $LANES; do
+    [ -n "$(win "$l")" ] || continue
+    pp="$(tmux display-message -p -t "$(win "$l")" '#{pane_pid}' 2>/dev/null)"; [ -n "$pp" ] || continue
+    # The pane's process and its descendants: the first one carrying a cc-parallel hook in its arguments.
+    args="$(awk -v root="$pp" '{ pid[NR] = $1; par[NR] = $2; line[NR] = $0 }
+      END { keep[root] = 1; do { ch = 0; for (i = 1; i <= NR; i++) if (!(pid[i] in keep) && (par[i] in keep)) { keep[pid[i]] = 1; ch = 1 } } while (ch)
+            for (i = 1; i <= NR; i++) if ((pid[i] in keep) && index(line[i], " hook working\"")) { print line[i]; exit } }' <<<"$procs")"
+    if [ -z "$args" ]; then
+      case "$(tmux display-message -p -t "$(win "$l")" '#{pane_current_command}' 2>/dev/null)" in
+        bash|zsh|sh|fish|"") ;;   # at a shell: nothing to check
+        *) local c p pats is=""; c="$(tmux display-message -p -t "$(win "$l")" '#{pane_current_command}')"; read -r -a pats <<<"$CC_PROCS"
+           # shellcheck disable=SC2254
+           for p in "${pats[@]}"; do case "$c" in $p) is=1 ;; esac; done
+           [ -z "$is" ] || d_warn "lane $l runs Claude Code without cc-parallel's hooks (started by hand?): its state will not update" ;;
+      esac
+      continue
+    fi
+    hp="$(sed -n 's/.*"command":"\(.*\) hook working".*/\1/p' <<<"$args" | head -n 1)"; hp="${hp%%\"*}"; hp="${hp//\\/}"
+    hooked=$((hooked + 1))
+    if [ ! -x "$hp" ]; then d_fail "lane $l's hooks run $hp, which is gone or not executable: its state will not update (relaunch or restore the lane)"
+    elif [ "$(abs_path "$hp")" != "$SELF" ]; then d_warn "lane $l's hooks run $hp, not this cc-parallel ($SELF)"
+    fi
+    st="-"; ts=""; [ -f "$STATUS/$l" ] && read -r st ts _ <"$STATUS/$l"
+    if [ "$st" = starting ] && [ -n "$ts" ] && [ $(( now_s - ts )) -gt 600 ]; then
+      d_warn "lane $l runs Claude Code but has said 'starting' for $(age_str $(( now_s - ts ))): its hooks may not be firing"
+    elif [ "$st" = ended ] || [ "$st" = "-" ]; then d_warn "lane $l runs Claude Code but its state is '$st': its hooks may not be firing"; fi
+  done
+  [ "$hooked" -gt 0 ] && d_ok "$hooked lane(s) run Claude Code with cc-parallel's hooks"
+
+  # The inbox.
+  local p f st8 old
+  for p in "$RELAY"/inbox/* "$RELAY"/inbox/.new-* "$RELAY"/inbox/.armed-* "$RELAY"/inbox/.exit-sent-*; do
+    [ -e "$p" ] || continue; f="$(basename -- "$p")"
+    case "$f" in
+      .new-*) old="$(mtime "$p")"; [ -n "$old" ] && [ $(( now_s - old )) -gt 60 ] && d_warn "inbox: $f was left half made by an interrupted send or queue (safe to remove)" ;;
+      .armed-*|.exit-sent-*) st8="${f#.armed-}"; st8="${st8#.exit-sent-}"
+                               [ -e "$RELAY/inbox/$st8" ] || d_warn "inbox: marker $f has no launch file left (a stale .armed-* holds that lane's follow-ons)" ;;
+      *.txt) [[ $f =~ ^[A-Za-z0-9]+-[0-9]{8}T[0-9]{6}(-[0-9]{2})?-(relay|launch)\.txt$ ]] || { d_warn "inbox: $f is not a name the relay takes (it will be rejected)"; continue; }
+             old="$(mtime "$p")"
+             if [ -n "$old" ] && [ $(( now_s - old )) -gt 3600 ]; then
+               st8="$(held_why "$f")"; d_warn "inbox: $f has waited $(age_str $(( now_s - old )))${st8:+: ${st8#* }}"
+             fi ;;
+      *) d_warn "inbox: $f is not an inbox file" ;;
+    esac
+  done
+  local n=0; for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] && n=$((n + 1)); done
+  d_ok "inbox: $n file(s) waiting"
+  if [ -f "$RELAY/log/relay.log" ]; then
+    n="$(tail -n 20000 "$RELAY/log/relay.log" | awk -v c="$(iso_ago 86400)" '$1 >= c && $2 == "REJECT"' | grep -c '')"
+    [ "$n" -gt 0 ] && d_warn "$n inbox file(s) rejected in the last 24 h (cc-parallel status shows the last ones, with why)"
+  fi
+
+  # The hold file.
+  if [ -z "$HOLD_FILE" ]; then d_ok "no HOLD_FILE: launches are never held for the machine"
+  elif machine_hold; then d_warn "$HOLD_WHY: launches and resumes wait for FREE"
+  else d_ok "HOLD_FILE $HOLD_FILE says FREE"; fi
+
+  # The wake.
+  if [ -z "$WAKE_CMD" ]; then d_ok "the wake is off (WAKE_CMD is empty)"
+  else
+    local wc; wc="$(cmd_name "$WAKE_CMD")"
+    if [ -z "$wc" ]; then d_fail "WAKE_CMD names no command"
+    elif command -v "$wc" >/dev/null 2>&1 || [ -x "$wc" ]; then d_ok "WAKE_CMD runs $(basename -- "$wc"), which is there"
+    else d_fail "WAKE_CMD runs $wc, which is not found"; fi
+    old="$(mtime "$WAKE/pending.lock" 2>/dev/null)"
+    [ -n "$old" ] && [ $(( now_s - old )) -gt 60 ] && d_warn "the wake's pending.lock is $(age_str $(( now_s - old ))) old (the next scan takes it over)"
+    local bp; bp="$(cat "$WAKE/batch.d/pid" 2>/dev/null)"
+    [ -d "$WAKE/batch.d" ] && { [ -z "$bp" ] || ! kill -0 "$bp" 2>/dev/null; } && d_warn "the wake's batch token was left by a run that is gone (the next event takes it over)"
+    local r; r="$(grep ' WAKE ran ' "$RELAY/log/wake.log" 2>/dev/null | tail -n 1)"
+    case "$r" in "") ;; *" rc=0 "*) d_ok "the last wake run succeeded (${r%% *})" ;; *) d_warn "the last wake run failed: ${r#* }" ;; esac
+    if [ -f "$WAKE/retry" ]; then read -r r _ <"$WAKE/retry"; [ "$r" = gaveup ] && d_warn "the wake gave up retrying a failed batch; the next new event starts a fresh one"; fi
+  fi
+  if [ -n "$ON_CHANGE" ]; then
+    local oc; oc="$(cmd_name "$ON_CHANGE")"
+    if command -v "$oc" >/dev/null 2>&1 || [ -x "$oc" ] || [ "$(type -t "$oc" 2>/dev/null)" = builtin ] || [ "$(type -t "$oc" 2>/dev/null)" = keyword ]; then d_ok "ON_CHANGE runs $(basename -- "$oc")"
+    else d_warn "ON_CHANGE runs $oc, which is not found"; fi
+  fi
+  if [ -n "$GC_GLOBS" ]; then
+    local fg; fg="$(free_gb)"
+    [ -n "$fg" ] && { [ "$fg" -lt "$GC_MIN_FREE_GB" ] && d_warn "$fg GB free on the lanes' disk, under GC_MIN_FREE_GB ($GC_MIN_FREE_GB)" || d_ok "$fg GB free on the lanes' disk"; }
+  fi
+
+  echo; echo "doctor: $nok ok, $nwarn warning(s), $nfail failure(s)"
+  [ "$nfail" -eq 0 ]
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1050,7 +1288,10 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
   cc-parallel restore LANE               resume a lane's last Claude Code session (claude --resume) in this terminal
   cc-parallel wall [LANE...] [--rebuild] every lane (or the ones named) tiled on one screen
   cc-parallel launch LANE FILE [MODEL] [MODE]   start Claude Code in a lane on a file from PROMPT_DIR
-  cc-parallel status                     each lane's state (working, waiting, idle, ended) and the relay
+  cc-parallel status                     each lane's state and task, the relay, the hold, what waits in the inbox
+                                         and why, recent rejects and the wake (read-only)
+  cc-parallel doctor                     check tools, config, the lanes' hooks, the relay, inbox, hold file and wake
+                                         without touching the lanes (read-only; exit 1 when a check fails)
   cc-parallel send LANE FILE             relay: type "read FILE and follow it" into a lane's running session
   cc-parallel queue LANE FILE [MODEL] [MODE] [--exit|--after-done]   relay: launch FILE in a lane once it is free
                                          (--after-done: once the lane's current task runs "cc-parallel done")
@@ -1078,6 +1319,7 @@ case "$sub" in
   restore) cmd_restore "$@" ;;
   hook) cmd_hook "$@" ;;
   status) cmd_status "$@" ;;
+  doctor) cmd_doctor "$@" ;;
   done) cmd_done "$@" ;;
   gc) cmd_gc "$@" ;;
   send) cmd_send "$@" ;;
