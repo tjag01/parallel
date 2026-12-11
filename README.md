@@ -23,20 +23,34 @@ One bash script (`cc-parallel`), tmux and git. No daemon, no account, no network
   your plan can carry (1–26 by letter, or any names you like with `--names`).
 - **One tmux session:** a window per lane plus a `relay` window. Detach, close the laptop lid, reattach later.
 - **The wall:** `cc-parallel wall` tiles every lane on one screen, up to 9 per wall. You can open more walls, or one
-  for a subset: `cc-parallel wall A C E`. It runs on its own tmux server, so it never disturbs the lanes.
+  for a subset: `cc-parallel wall A C E`. It runs on its own tmux server, so it never disturbs the lanes. Each pane's
+  title is that lane's bar (below); the wall's bottom line has a chip per lane in its state's colour, how many lanes
+  are in each state, and the keys: `Ctrl-a z` zooms a lane, `Ctrl-a d` closes the wall.
+
+  ![The wall: six lanes, each titled by its state](docs/img/wall.png)
+
 - **State from hooks:** each launch passes Claude Code hooks through `--settings`, nothing written into your
   settings files. Each lane reports `working`, `waiting` (Claude Code needs you), `idle` (its turn is over) or
   `ended`.
   - `cc-parallel status` shows all lanes at a glance.
-  - Each lane's tmux status line shows only the lane, its model, its sprint and how long it has run, coloured green
-    while working, amber while waiting and red with `STOP` when the lane has written a stop file (`STOP_GLOB`) since
-    its last launch or relay. `cc-parallel statusbar` applies it to open windows and walls; `up` and `wall` run it.
+  - Each lane's tmux status line shows the lane as a chip, then its state, model, sprint and how long it has run:
+    green `● working`, amber `● waiting`, red `■ STOP` when the lane has written a stop file (`STOP_GLOB`) since its
+    last launch or relay, blue `✓ done` once it ran `cc-parallel done`, grey `○ ended`. The state is always written
+    out, so it never rests on colour alone; every bar sets its own background, so it reads the same in light and
+    dark terminals; without a UTF-8 locale the marks are plain ASCII. `cc-parallel statusbar` applies it to open
+    windows and walls; `up` and `wall` run it.
   - `ON_CHANGE` runs a command whenever a lane turns idle or waiting, for example a desktop notification.
 - **The relay:** a watcher that reads one-line files from an inbox and either types a fixed, checked sentence into a
   lane's running session ("Read <file> whole (sha256 starts …) and follow it.") or launches a task in a free lane.
   It never executes what a file says, and every file is checked first (see [docs/RELAY.md](docs/RELAY.md)). This is
   what lets work continue while you are away. A supervisor writes the next instruction file, and the relay delivers
   it.
+- **Sessions come back:** each lane's hooks record its Claude Code session. When `cc-parallel up` has to recreate a
+  lane window (after a reboot or a killed tmux server), it resumes that session in it with `claude --resume`, with the
+  lane's model, hooks and `CLAUDE_FLAGS`, and sends nothing: a paused sprint waits exactly where it stopped. A lane
+  whose task ran `done`, whose session was ended with `/exit`, or whose transcript is gone comes back at a shell, as
+  every lane does while `HOLD_FILE` says anything but `FREE`, and `up` says why. `cc-parallel up --no-restore` (or `RESTORE_SESSIONS="off"`) skips it; `cc-parallel restore B` resumes
+  lane B's session by hand from that lane's shell.
 - **Kickoff templates:** `task`, `sprint`, `ground` (read-only investigation) and `resume`. Each is a text file you
   can edit, sent as the session's first prompt.
 
@@ -162,9 +176,11 @@ change:
 | `PROMPT_DIR` | `~/Downloads` | Where task and follow-up files are read from. |
 | `MODELS`, `DEFAULT_MODEL` | `opus sonnet`, `opus` | What a launch may name. |
 | `CLAUDE_FLAGS` | empty | Extra flags for every launch. See "Permissions" below. |
+| `REMOTE_CONTROL` | `off` | `on` connects each lane's Claude Code session to Remote Control as `<SESSION>-<lane>` (e.g. `parallel-A`), so a lane can list and message a supervisor on claude.ai, the Claude app, a cloud session or another computer. Without it a lane sees only sessions on this machine. Needs a claude.ai sign-in; see [docs/SUPERVISOR.md](docs/SUPERVISOR.md#8-reaching-a-supervisor-on-another-device). |
 | `LAUNCH_SETTINGS_EXTRA` | empty | JSON object members, without the braces, put first in the `--settings` each launch passes, e.g. `'"enabledPlugins":{"some-plugin@marketplace":false}'` to turn a plugin off for lanes only. Empty: the settings are only the hooks. |
 | `ON_CHANGE` | empty | A command to run when a lane turns idle or waiting. `init` writes an example for your system: `notify-send` on Linux, `osascript` on macOS, a beep on WSL. |
 | `CC_PROCS` | `claude` and a version number | What tmux calls a pane while Claude Code runs in it (globs). The relay types into a lane only when its pane matches. |
+| `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. |
 | `LANE_DIR_<X>` | — | Put one lane anywhere. |
 | `GC_GLOBS` | empty | Build caches the relay may remove, as globs under each lane, e.g. `target/*-scratch/clone/target`. It runs after a lane says done, and whenever free disk falls below `GC_MIN_FREE_GB` (100). It never touches a lane's current task, anything used in the last `GC_MIN_AGE_MIN` (60) minutes, or a lane's own `target/`. `cc-parallel gc --dry-run` shows what it would remove. |
 | `HOLD_FILE` | empty | A file that another program owns, whose first line says `HOLD` or `FREE`. While it says anything but `FREE` (or is missing or empty), the relay starts no launch, `ground` included, and sends no `/exit` for one: launch records wait in the inbox and go on the first poll after it says `FREE`. **Every launch held during a hold then goes in that one poll, so lanes start together.** Relay lines still go, so a pause note reaches a lane during a hold. The relay reads it every poll, never writes it, and logs `MACHINE HOLD` / `MACHINE FREE` at each change (logged only, never passed to `ON_CHANGE`). A hand-typed `cc-parallel launch` is not held. Empty: no gate. Restart the relay after setting it. |

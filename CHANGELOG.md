@@ -11,6 +11,45 @@ Earlier versions are described in their commit messages (`git log`).
   stopped during a run gives its events back, and a relay that wakes from sleep (`RESUME` in its log) checks
   `WAKE_GLOBAL_GLOBS` and pending events. tests/smoke.sh covers it (T12 to T16).
 
+## 0.2.12 (11 Dec 2026)
+
+- **Lane sessions come back after `up`.** The status hooks keep each lane's Claude Code session id and transcript
+  (`status/<lane>.session`), and `launch` keeps its model (`status/<lane>.model`). When `cc-parallel up` recreates a
+  lost lane window, it runs `claude --resume <id>` there with the launch model, the same hooks and `CLAUDE_FLAGS`, and
+  no prompt; when that session ends the window keeps a shell. A lane stays at a shell, and `up` says why, when it has
+  no recorded session, its transcript is gone, its task ran `done`, its session ended with `/exit` or a logout, or
+  `HOLD_FILE` does not say `FREE`. `up --no-restore` or `RESTORE_SESSIONS="off"` turns it off; `cc-parallel restore
+  LANE` resumes one lane by hand.
+  With `REMOTE_CONTROL=on` a resumed session joins Remote Control as a launched one does.
+- **A clearer REJECT when a held launch's file changed.** The relay still refuses a file rewritten or removed after it
+  was queued, and now says which, with both shas and the exact `cc-parallel queue` (or `send`) command to re-queue it.
+- **Fix: a launch refused after it was armed no longer jams its lane.** Its `.armed-*` and `.exit-sent-*` markers move
+  to `rejected/` with it, and the `done` it consumed is restored, so the re-queue starts without a second `done`.
+- **A nicer wall.** Each lane bar is a chip in its state's colour with the state written out (`● working`,
+  `● waiting`, `■ STOP`, `✓ done`, `○ ended`; ASCII without a UTF-8 locale). Wall panes are titled by their lane's
+  live bar, and the wall's bottom line shows a chip per lane, the counts and the keys. `statusbar` restyles walls
+  that are already open.
+
+## 0.2.11 (11 Dec 2026)
+
+- **Lanes can reach a supervisor on another device (`REMOTE_CONTROL`).** A lane's `ListAgents` and `SendMessage` see
+  cloud, claude.ai and other-computer sessions only while the lane's own session is connected to Remote Control.
+  With `REMOTE_CONTROL=on` each launch passes `--remote-control <SESSION>-<lane>` (nothing is added when
+  `CLAUDE_FLAGS` already holds `--remote-control` or `--rc`), and warns in the lane when its environment would keep
+  Remote Control off. Off by default. See docs/SUPERVISOR.md, section 8.
+- tests/smoke.sh covers it: the flag, the name, the hooks beside it, the warnings and no duplicate flag.
+
+## 0.2.10 (11 Dec 2026)
+
+- **No inbox file is lost when two arrive in one second.** `send` and `queue` named inbox files to the second, so a
+  second call for the same lane in the same second overwrote the first (both said "queued"; the first never ran).
+  Names are now `<LANE>-<YYYYMMDDTHHMMSS>-<NN>-<kind>.txt`, `NN` counting up within the second across both kinds, so
+  the relay takes them in the order they were made. Each file is written whole and hard-linked into place, so the
+  relay never reads one half written and two writers never share a name. Hand-written names without `-NN` still work.
+- The relay files an inbox file whose name is already taken in `sent/` or `rejected/` with a suffix. Before, it stayed
+  in the inbox and a relay line was typed into the lane again on every poll.
+- tests/smoke.sh covers two back-to-back queues, a two-task `--after-done` chain, old-style names and a taken name.
+
 ## 0.2.9 (11 Dec 2026)
 
 - **The hold file (`HOLD_FILE`).** While its first line is not `FREE`, the relay starts no launch and sends no

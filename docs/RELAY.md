@@ -18,7 +18,13 @@ log/        relay.log, heartbeat (written every poll), relay.pid
 
 You rarely write inbox files by hand. `cc-parallel send` and `cc-parallel queue` write them for you.
 
-### `<LANE>-<YYYYMMDDTHHMMSS>-relay.txt`
+Each name is `<LANE>-<YYYYMMDDTHHMMSS>-<NN>-<kind>.txt`, the time in UTC. `NN` (00 to 99) counts up within the second,
+across both kinds, so several sends or queues in one second each get their own file and the relay takes them in the
+order they were made. The file is written whole before it appears under that name. A hand-written name may leave out
+`-<NN>`, as before 0.2.10. If a name is already taken in `sent/` or `rejected/`, the relay files it there with a suffix
+rather than leave it in the inbox.
+
+### `<LANE>-<YYYYMMDDTHHMMSS>-<NN>-relay.txt`
 ```
 review-notes.md 3fa9c2e1
 ```
@@ -29,7 +35,7 @@ into the lane's running Claude Code session, with the file's full path filled in
 
 The file itself is never typed and never executed. The agent reads it, so the agent knows which version it was sent.
 
-### `<LANE>-<YYYYMMDDTHHMMSS>-launch.txt`
+### `<LANE>-<YYYYMMDDTHHMMSS>-<NN>-launch.txt`
 ```
 fix-login-redirect.md opus task 9b01d4aa exit
 ```
@@ -53,7 +59,13 @@ Every check runs before anything is typed. A file that fails one is moved to `re
 - The name matches the patterns above, and the lane is one of `LANES`.
 - It is a regular file (not a symlink), under 1 KB, with exactly one line.
 - It holds only letters, digits, spaces and `. _ -`: no quotes, no `$`, `;`, `|`, `&`, `>`, `<` or backticks.
-- The named file exists in `PROMPT_DIR`, and its sha256 starts with the given 8 characters.
+- The named file exists in `PROMPT_DIR`, and its sha256 starts with the given 8 characters. This is checked again
+  before every attempt, so a file rewritten or removed while its launch is held is refused, never sent as a text
+  nobody queued. The log says which, with both sha prefixes and the exact command to re-queue, for example:
+  `REJECT A-…-launch.txt: t6.md changed after it was queued (queued sha 40e33262, now 506f1496); nothing was sent.
+  To send the new text, re-queue: cc-parallel queue A t6.md opus task --after-done`. If the launch had already been
+  armed (its lane's `done` consumed, `/exit` sent), its markers move to `rejected/` too and the `done` marker is put
+  back, so the re-queued `--after-done` starts without a second `done`.
 - The model is in `MODELS`, and the mode is `task`, `sprint`, `ground` or `resume`.
 - A relay line goes only to a lane whose pane is running Claude Code. Otherwise it is held and retried.
 - A launch goes only to a lane at its shell, or after `/exit` when asked.

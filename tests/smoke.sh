@@ -31,8 +31,10 @@ mkdir -p "$WORK/stub"; cp "$(command -v bash)" "$WORK/stub/claude"
 printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$WORK/stub/claude" "$WORK/stub/claude.sh" >"$WORK/bin/claude"
 cat >"$WORK/stub/claude.sh" <<'EOF'
 printf '%s\n' "$@" >"$HOME/claude-args-$CC_PARALLEL_LANE"
+for _ in $(seq 1 80); do echo; done   # a session's own output scrolls the last one's prompts out of the relay's view
 while IFS= read -r line; do
   printf '%s\n' "$line" >>"$HOME/claude-input-$CC_PARALLEL_LANE"
+  if [ "$line" = "/exit" ] && [ -e "$HOME/stuck-$CC_PARALLEL_LANE" ]; then continue; fi   # a session slow to exit
   if [ "$line" = "/exit" ]; then
     if [ -e "$HOME/dialog-$CC_PARALLEL_LANE" ]; then   # as Claude Code does when background work is still running
       printf 'Background work is running\n  1. Exit and stop tasks\n  2. Move to background and exit\n  3. Stay\n Enter to confirm\n'
@@ -114,9 +116,44 @@ printf '# T5 · after a feedback-draft prompt\n' >"$HOME/Downloads/t5.md"
 check "the relay answers Claude Code's feedback-draft prompt with Esc, then launches" wait_for "grep -q 'T5 · lane A' '$HOME/claude-args-A' 2>/dev/null" 80
 check "the feedback-draft prompt got Esc, never Enter" bash -c "grep -qx 'feedback-key ESC' '$HOME/claude-input-A' && ! grep -q 'feedback-key ENTER' '$HOME/claude-input-A'"
 rm -f "$HOME/feedback-A"
+
+# A launch file rewritten while its launch is held is refused, and the log says what changed and how to re-queue.
+RL="$XDG_STATE_HOME/cc-parallel/relay/log/relay.log"
+printf '# T6 · rewritten while held\n' >"$HOME/Downloads/t6.md"; s6a="$(sha256 "$HOME/Downloads/t6.md" | cut -c1-8)"
+"$CCP" queue A t6.md opus task --after-done >/dev/null
+wait_for "grep -q 'HOLD A-.*t6\|HOLD A-.*has not run cc-parallel done' '$RL'"; sleep 2
+printf '# T6 · rewritten while held, v2\n' >"$HOME/Downloads/t6.md"; s6b="$(sha256 "$HOME/Downloads/t6.md" | cut -c1-8)"
+check "a held launch whose file was rewritten is rejected" wait_for "grep -q 'REJECT A-.*t6.md changed after it was queued' '$RL'"
+check "the rejection shows both sha prefixes" grep -q "queued sha $s6a, now $s6b" "$RL"
+check "the rejection gives the exact re-queue command" grep -q "re-queue: cc-parallel queue A t6.md opus task --after-done\$" "$RL"
+check "nothing of the rewritten file was launched" bash -c "! grep -q 'T6' '$HOME/claude-args-A'"
+"$CCP" queue A t6.md opus task --after-done >/dev/null
+CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$XDG_STATE_HOME/cc-parallel/status" "$CCP" "done" T5 >/dev/null
+check "the re-queued launch starts with the new text" wait_for "grep -q 'T6 · lane A' '$HOME/claude-args-A' 2>/dev/null" 80
+
+# Rewritten after it was armed (done consumed, /exit sent): its markers go too and the done marker comes back.
+touch "$HOME/stuck-A"
+printf '# T7 · rewritten once armed\n' >"$HOME/Downloads/t7.md"
+"$CCP" queue A t7.md opus task --after-done >/dev/null
+CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$XDG_STATE_HOME/cc-parallel/status" "$CCP" "done" T6 >/dev/null
+wait_for "grep -q 'EXIT sent to A for A-.*t7\|EXIT sent to A' '$RL' && ls '$XDG_STATE_HOME/cc-parallel/relay/inbox'/.exit-sent-* >/dev/null 2>&1" 40
+printf '# T7 · rewritten once armed, v2\n' >"$HOME/Downloads/t7.md"
+check "an armed launch whose file was rewritten is rejected" wait_for "grep -q 'REJECT A-.*t7.md changed after it was queued' '$RL'"
+check "its armed and exit-sent markers leave the inbox" bash -c "! ls '$XDG_STATE_HOME/cc-parallel/relay/inbox'/.armed-* '$XDG_STATE_HOME/cc-parallel/relay/inbox'/.exit-sent-* 2>/dev/null"
+check "the done marker it consumed is restored" test -e "$XDG_STATE_HOME/cc-parallel/status/A.done"
+rm -f "$HOME/stuck-A"
+"$CCP" queue A t7.md opus task --after-done >/dev/null
+check "the re-queued follow-on starts without a second done" wait_for "grep -q 'T7 · lane A' '$HOME/claude-args-A' 2>/dev/null" 80
+
+# A relay line whose file is gone says so, and names the send command.
+printf 'gone\n' >"$HOME/Downloads/r2.md"; s2="$(sha256 "$HOME/Downloads/r2.md" | cut -c1-8)"; rm -f "$HOME/Downloads/r2.md"
+printf 'r2.md %s\n' "$s2" >"$XDG_STATE_HOME/cc-parallel/relay/inbox/A-20260101T000003-relay.txt"   # as if sent just before
+check "a relay line for a removed file says the file is gone" wait_for "grep -q 'REJECT A-.*r2.md is gone from .*re-queue: cc-parallel send A r2.md\$' '$RL'"
+
 check "the done marker is used once" test ! -e "$XDG_STATE_HOME/cc-parallel/status/A.done"
 check "done outside a lane is refused" bash -c "! env -u CC_PARALLEL_LANE '$CCP' done 2>/dev/null"
 check "done --lane marks a lane started some other way" bash -c "'$CCP' done --lane B Q9 >/dev/null && grep -q '^Q9 ' '$XDG_STATE_HOME/cc-parallel/status/B.done'"
+
 
 sed_i "s|^# ON_CHANGE=.*|ON_CHANGE='echo \"\$LANE \$STATE\" >>\"\$HOME/changes\"'|" "$XDG_CONFIG_HOME/cc-parallel/config"
 printf 'FREE\n' >"$WORK/hold"; printf 'HOLD_FILE=%q\n' "$WORK/hold" >>"$XDG_CONFIG_HOME/cc-parallel/config"
@@ -226,7 +263,11 @@ printf 'WAKE_MIN_GAP=6\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
 stop_in c q8; "$CCP" wake-scan C; runs_are 9
 stop_in c q9; "$CCP" wake-scan C
 check "T10: WAKE_MIN_GAP defers the next batch" runs_are 10 100
-check "T10: the next run starts at least WAKE_MIN_GAP after the last" test $(( $(cat "$WK/start.10" 2>/dev/null || echo 0) - $(cat "$WK/start.9" 2>/dev/null || echo 0) )) -ge 6
+# Measured on the relay's own record of each start (wake/fires, stamped just before WAKE_CMD is spawned), not on the
+# stub's start.N: the stub stamps after the spawn, and a second more of start-up lag on one run (likely under the BSD
+# shims, whose date is a bash wrapper) made a correct 6 s gap read as 5.
+FIRES="$XDG_STATE_HOME/cc-parallel/wake/fires"
+check "T10: the next run starts at least WAKE_MIN_GAP after the last" test $(( $(tail -n 1 "$FIRES" 2>/dev/null || echo 0) - $(tail -n 2 "$FIRES" 2>/dev/null | head -n 1 || echo 0) )) -ge 6
 check "T10: the wait is logged" grep -q 'WAKE waits .*WAKE_MIN_GAP 6 s' "$WL"
 check "T9: the next new event carries the given-up event along" bash -c "grep -q 'q7-scratch' '$WK/run.9' && grep -q 'q8-scratch' '$WK/run.9'"
 printf 'WAKE_MIN_GAP=0\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
@@ -299,21 +340,25 @@ check "gc keeps a cache used in the last hour" test -d "$LC/target/q3-scratch/cl
 check "gc never removes a lane's own target/" test -d "$LB/target/debug"
 check "gc touches nothing outside its globs" test -d "$LB/keepme/clone/target"
 
-# The status line: lane · model · sprint · time on it, coloured by state; STOP when a lane's stop file is newer than its last launch or relay.
+# The status line: lane chip · state · model · sprint · time on it, coloured by state; STOP when a lane's stop file is newer than its last launch or relay.
 SD="$XDG_STATE_HOME/cc-parallel/status"
 printf 'Opus · Q2 Two\n' >"$SD/B.label"; printf 'working 0 hook\n' >"$SD/B"
-[ -e "$SD/B.done" ] && { check "bar: a lane that ran done is blue, with done" bash -c "'$CCP' bar B | grep -q 'bg=colour33.* · done '"; mv "$SD/B.done" "$SD/B.done.used"; }
-check "bar: a working lane is green and shows lane, label and time" bash -c "'$CCP' bar B | grep -q '^#\[bg=colour34,fg=black\] B · Opus · Q2 Two · 0h0[0-9]m #\[default\]\$'"
+[ -e "$SD/B.done" ] && { check "bar: a lane that ran done is blue, with done" bash -c "'$CCP' bar B | grep -q 'bg=colour75.* done'"; mv "$SD/B.done" "$SD/B.done.used"; }
+check "bar: a working lane is green and shows lane, state, label and time" bash -c "LANG=C.UTF-8 '$CCP' bar B | grep -q '^#\[bg=colour71,fg=colour16,bold\] B #\[bg=colour236,fg=colour71\] ● working#\[fg=colour252,nobold\] · Opus · Q2 Two #\[fg=colour245\]0h0[0-9]m #\[default\]\$'"
+check "bar: without UTF-8 the marks are plain ASCII" bash -c "LANG=C LC_ALL=C '$CCP' bar B | grep -q '\] \* working#.*\] | Opus'"
 printf 'waiting 0 hook\n' >"$SD/B"
-check "bar: a waiting lane is amber" bash -c "'$CCP' bar B | grep -q 'bg=colour214'"
+check "bar: a waiting lane is amber" bash -c "'$CCP' bar B | grep -q 'bg=colour214.* waiting'"
 mkdir -p "$LB/target/q2-scratch/drafts"; touch -t "$(ago -60)" "$LB/target/q2-scratch/drafts/STOP_QUESTIONS.md"
-check "bar: a stop file newer than the launch makes the lane red, with STOP" bash -c "'$CCP' bar B | grep -q 'bg=colour196.* · STOP '"
+check "bar: a stop file newer than the launch makes the lane red, with STOP" bash -c "'$CCP' bar B | grep -q 'bg=colour203.* STOP#'"
 touch -t "$(ago 86400)" "$LB/target/q2-scratch/drafts/STOP_QUESTIONS.md"
 check "bar: an older stop file does not" bash -c "! '$CCP' bar B | grep -q STOP"
 "$CCP" statusbar >/dev/null 2>&1
 check "statusbar: the lanes' status line runs cc-parallel bar" bash -c "tmux show -t parallel -v status-left | grep -q 'bar #{window_name}'"
 check "statusbar: the window list is hidden" test -z "$(tmux show -w -t parallel:B -v window-status-format 2>/dev/null)"
-check "statusbar: an open wall shows only the time" test "$(tmux -L parallel-wall-A_C show -gv status-right)" = " %H:%M %d-%b-%y "
+check "statusbar: an open wall's status line sums up its own lanes" bash -c "tmux -L parallel-wall-A_C show -gv status-left | grep -q 'bar --wall A C)'"
+check "statusbar: each wall pane's title is its lane's bar" bash -c "tmux -L parallel-wall-A_C show -gv pane-border-format | grep -q 'bar --border #{pane_title}'"
+check "statusbar: a lane in a wall has no status line of its own" test "$(tmux show -t parallel-view-A -v status)" = off
+check "bar --wall: one chip per lane, then the count in each state" bash -c "'$CCP' bar --wall A B | grep -q '\] A #.*\] B #.*2 lanes'"
 
 # macOS's tmux names a pane by its executable, and Claude Code's native installer runs a binary named by its version.
 mkdir -p "$WORK/stub2"; cp "$(command -v bash)" "$WORK/stub2/2.1.31"
@@ -334,12 +379,92 @@ else
   check "a path with a space gives valid --settings JSON" grep -qF 'with\\ space/bin/cc-parallel hook idle' "$HOME/claude-args-F"
 fi
 
+# Remote Control: a lane reaches a supervisor on another device (claude.ai, the phone app, a cloud session or another
+# machine) only when the lane's own session is connected to Remote Control, so REMOTE_CONTROL=on asks each launch for it.
+check "by default a launch does not connect to Remote Control" bash -c "! grep -q -- '--remote-control' '$HOME/claude-args-E'"
+printf 'REMOTE_CONTROL=on\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
+RC_CLEAN=(env -u CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC -u CLAUDE_CODE_DISABLE_FEATURE_FLAGS -u CLAUDE_CODE_USE_BEDROCK -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY -u ANTHROPIC_BASE_URL -u ANTHROPIC_API_KEY)
+"${RC_CLEAN[@]}" "$CCP" launch E t1.md opus task </dev/null >"$WORK/rc.out" 2>&1
+check "REMOTE_CONTROL=on connects the lane's session to Remote Control" grep -qx -- '--remote-control' "$HOME/claude-args-E"
+check "the Remote Control session is named after the tmux session and the lane" bash -c "grep -A1 -x -- '--remote-control' '$HOME/claude-args-E' | tail -n1 | grep -qx parallel-E"
+check "the hooks stay in --settings beside Remote Control" grep -q '"Stop"' "$HOME/claude-args-E"
+check "with nothing blocking it, the launch gives no Remote Control warning" bash -c "! grep -q 'warning' '$WORK/rc.out'"
+"${RC_CLEAN[@]}" CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 "$CCP" launch E t1.md opus task </dev/null >"$WORK/rc.out" 2>&1
+check "a launch warns when the environment keeps Remote Control off" grep -q 'Remote Control.*CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC' "$WORK/rc.out"
+printf 'CLAUDE_FLAGS="--rc"\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
+"$CCP" launch E t1.md opus task </dev/null >/dev/null 2>&1
+check "a launch whose CLAUDE_FLAGS already ask for Remote Control does not ask twice" bash -c "[ \"\$(grep -cxE -- '--remote-control|--rc' '$HOME/claude-args-E')\" -eq 1 ]"
+sed_i '/^REMOTE_CONTROL=on$/d; /^CLAUDE_FLAGS="--rc"$/d' "$XDG_CONFIG_HOME/cc-parallel/config"
+
+# Restore: when up recreates a lost lane window, it resumes that lane's last session (claude --resume <id>) with its
+# model and hooks; a lane with nothing to resume, one that ran done, or one exited with /exit comes back at a shell.
+SD="$XDG_STATE_HOME/cc-parallel/status"
+hook_json() { printf '{"session_id":"%s","transcript_path":"%s","cwd":"/x","hook_event_name":"Stop"%s}' "$2" "$3" "${4:+,\"reason\":\"$4\"}" | CC_PARALLEL_LANE="$1" CC_PARALLEL_STATUS="$SD" "$CCP" hook "${5:-idle}"; }
+mkdir -p "$WORK/transcripts"; for l in B D E F; do : >"$WORK/transcripts/s-$l.jsonl"; done
+rm -f "$SD/B.done" "$SD/C.done" "$SD/F.model"; printf 'opus\n' >"$SD/B.model"; printf 'Sonnet · T1 first task\n' >"$SD/F.label"
+for l in B C D E F; do hook_json "$l" "sess-$l" "$WORK/transcripts/s-$l.jsonl"; done
+check "the hooks record each lane's session id and transcript" bash -c "[ \"\$(cat '$SD/B.session')\" = \"sess-B
+$WORK/transcripts/s-B.jsonl\" ]"
+hook_json D sess-D "$WORK/transcripts/s-D.jsonl" prompt_input_exit ended
+check "a session ended with /exit is marked as exited" test -e "$SD/D.exited"
+check "restore refuses a lane whose session left no transcript" bash -c "'$CCP' restore C 2>&1 | grep -q 'lane C has nothing to resume: session sess-C has no transcript on disk'"
+rm -f "$HOME"/claude-args-[BCDEF]
+tmux kill-window -t parallel:E
+"$CCP" up --no-restore >/dev/null
+sleep 1
+check "up --no-restore brings a lost lane back at a shell" bash -c "[ ! -e '$HOME/claude-args-E' ] && [ \"\$(tmux display-message -p -t parallel:E '#{pane_current_command}')\" = bash ]"
+for l in B C D F; do tmux kill-window -t "parallel:$l"; done
+"$CCP" up >"$WORK/up-restore.out" 2>&1
+check "up resumes lane B's session by its id" wait_for "grep -qx -- '--resume' '$HOME/claude-args-B' 2>/dev/null && grep -qx sess-B '$HOME/claude-args-B'"
+check "the resumed session keeps its launch model" bash -c "grep -A1 -x -- '--model' '$HOME/claude-args-B' | grep -qx opus"
+check "the resumed session keeps the status hooks" grep -q '"Stop"' "$HOME/claude-args-B"
+check "the resumed session gets no prompt: it waits as it was" bash -c "! grep -q 'lane B' '$HOME/claude-args-B'"
+check "a lane launched before 0.2.12 resumes with the model its status line names" wait_for "grep -A1 -x -- '--model' '$HOME/claude-args-F' 2>/dev/null | grep -qx sonnet"
+check "the restored lane's state says so" grep -q '^starting [0-9]* restore sess-B' "$SD/B"
+check "up says which lanes it resumed and why others are at a shell" bash -c "grep -q 'created window B, resuming its session sess-B' '$WORK/up-restore.out' && grep -q 'created window C (at a shell: session sess-C has no transcript on disk)' '$WORK/up-restore.out' && grep -q 'created window D (at a shell: its session was exited)' '$WORK/up-restore.out'"
+check "lanes with no transcript, or exited with /exit, are left at a shell" bash -c "[ ! -e '$HOME/claude-args-C' ] && [ ! -e '$HOME/claude-args-D' ]"
+wait_for "[ \"\$(tmux display-message -p -t parallel:B '#{pane_current_command}')\" = claude ]"
+tmux send-keys -t parallel:B /exit Enter
+check "when a resumed session ends, its window keeps a shell for the relay" wait_for "[ \"\$(tmux display-message -p -t parallel:B '#{pane_current_command}')\" = bash ]"
+"$CCP" "done" --lane F T1 >/dev/null
+check "a lane that ran done is not resumed" bash -c "'$CCP' restore F 2>&1 | grep -q 'ran cc-parallel done'"
+check "a later hook in the lane clears the exited mark" bash -c "CC_PARALLEL_LANE=D CC_PARALLEL_STATUS='$SD' '$CCP' hook working </dev/null; [ ! -e '$SD/D.exited' ]"
+printf 'HOLD\n' >"$WORK/hold"; tmux kill-window -t parallel:E; rm -f "$HOME/claude-args-E"
+"$CCP" up >"$WORK/up-held.out" 2>&1
+check "under a machine hold up resumes nothing, and says how to resume later" bash -c "grep -q 'created window E (at a shell: machine hold .* cc-parallel restore E once FREE)' '$WORK/up-held.out' && sleep 1 && [ ! -e '$HOME/claude-args-E' ]"
+check "under a machine hold restore refuses" bash -c "'$CCP' restore E 2>&1 | grep -q 'not resuming lane E until it says FREE'"
+printf 'FREE\n' >"$WORK/hold"
+"$CCP" launch E t1.md opus task </dev/null >/dev/null 2>&1
+check "a fresh launch forgets the lane's previous session" test ! -e "$SD/E.session"
+
 # Systems: a native Windows shell is pointed to WSL2; WSL and macOS each get their own launcher.
 fake_uname() { mkdir -p "$WORK/uname-$1"; printf '#!/bin/sh\ncase "$1" in -r) echo "%s" ;; *) echo "%s" ;; esac\n' "$3" "$2" >"$WORK/uname-$1/uname"; chmod +x "$WORK/uname-$1/uname"; }
 fake_uname win MINGW64_NT-10.0-19045 3.4.10; fake_uname wsl Linux 5.15.167.4-microsoft-standard-WSL2; fake_uname mac Darwin 24.1.0
 check "on a native Windows shell, cc-parallel points to WSL2" bash -c "! PATH='$WORK/uname-win:$PATH' '$CCP' status >/dev/null 2>'$WORK/win.err' && grep -q 'inside WSL2' '$WORK/win.err'"
 check "on WSL, install-app gives a Windows Terminal command line" bash -c "PATH='$WORK/uname-wsl:$PATH' '$CCP' install-app | grep -q 'wsl.exe -d'"
 check "on macOS, install-app makes a double-clickable .command" bash -c "PATH='$WORK/uname-mac:$PATH' '$CCP' install-app >/dev/null && [ -x '$HOME/Applications/Parallel Wall.command' ] && grep -q ' wall\$' '$HOME/Applications/Parallel Wall.command'"
+
+# The inbox: two queues in the same second must not overwrite each other, and a chain runs in the order it was queued.
+IN="$XDG_STATE_HOME/cc-parallel/relay/inbox"; SENT="$XDG_STATE_HOME/cc-parallel/relay/sent"
+printf '# T6 · chained first\n' >"$HOME/Downloads/t6.md"; printf '# T7 · chained second\n' >"$HOME/Downloads/t7.md"
+"$CCP" queue C t6.md opus task --after-done >/dev/null; "$CCP" queue C t7.md opus task --after-done >/dev/null
+check "two queues back to back both reach the inbox" test "$(ls "$IN"/C-*-launch.txt 2>/dev/null | wc -l)" -eq 2
+check "an inbox name carries a two-digit number within its second" bash -c "ls '$IN' | grep -Eq '^C-[0-9]{8}T[0-9]{6}-[0-9]{2}-launch\.txt\$'"
+"$CCP" "done" --lane C T0 >/dev/null   # lane C's earlier task is done
+check "the first of a chain launches after done" wait_for "grep -q 'T6 · lane C' '$HOME/claude-args-C' 2>/dev/null" 80
+sleep 3
+check "the second waits for the first to run done" grep -q 'T6 · lane C' "$HOME/claude-args-C"
+CC_PARALLEL_LANE=C CC_PARALLEL_STATUS="$XDG_STATE_HOME/cc-parallel/status" "$CCP" "done" T6 >/dev/null
+check "the second of a chain launches after the first runs done" wait_for "grep -q 'T7 · lane C' '$HOME/claude-args-C' 2>/dev/null" 80
+wait_for "[ \"\$(tmux display-message -p -t parallel:C '#{pane_current_command}')\" = claude ]"
+R1="$(sha256 "$HOME/Downloads/r1.md" | cut -c1-8)"
+printf 'r1.md %s\n' "$R1" >"$IN/C-20260101T000003-relay.txt"
+check "a hand-written inbox name without the number is still delivered" wait_for "[ -f '$SENT/C-20260101T000003-relay.txt' ]"
+: >"$SENT/C-20260101T000004-relay.txt"   # a name already taken in sent/
+printf 'r1.md %s\n' "$R1" >"$IN/C-20260101T000004-relay.txt"
+check "a file whose name is taken in sent/ still leaves the inbox" wait_for "[ ! -e '$IN/C-20260101T000004-relay.txt' ] && ls '$SENT'/C-20260101T000004-relay.txt.* >/dev/null 2>&1"
+sleep 3
+check "and it is typed once, not on every poll" test "$(grep -c 'SENT C-20260101T000004-relay.txt' "$XDG_STATE_HOME/cc-parallel/relay/log/relay.log")" -eq 1
 
 check "nothing in the inbox was deleted: every file is in sent/ or rejected/" test "$(ls "$XDG_STATE_HOME/cc-parallel/relay/inbox"/*.txt 2>/dev/null | wc -l)" -eq 0
 

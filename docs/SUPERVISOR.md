@@ -80,3 +80,40 @@ says. Examples from the original project:
 A 120-line change took about 17 minutes and came back sharper than a 700-line one that took 40. Split a task when it
 holds two design problems, or when one half is mechanical and the other needs judgement. A queue of small tasks
 across four to eight lanes beats a few large ones.
+
+## 8. Reaching a supervisor on another device
+
+A lane can also talk to its supervisor directly with Claude Code's cross-session messaging (`ListAgents` and
+`SendMessage`, or `/list-agents` at the lane's keyboard). On one machine that works with nothing to set up. A
+supervisor anywhere else (a claude.ai or Claude app chat, a cloud session at claude.ai/code, or a Claude Code session
+on another computer) is visible to a lane **only while the lane's own session is connected to Remote Control**.
+Remote Control on in the supervisor's session, or in another lane, does not count. Without it the lane lists only the
+local sessions and `SendMessage` answers "No agent named '…' is reachable".
+
+Set this in your config, then relaunch the lanes (a running lane keeps the flags it started with):
+
+```
+REMOTE_CONTROL=on
+```
+
+Each launch then passes `--remote-control <SESSION>-<lane>`, so lane A of the session `parallel` shows up on your
+other devices, and in other sessions' listings, as `parallel-A`. If `CLAUDE_FLAGS` already holds `--remote-control`
+or `--rc`, the launch adds nothing.
+
+Remote Control needs a claude.ai sign-in on a Pro, Max, Team or Enterprise plan (on Team and Enterprise an owner turns
+it on in the admin settings). It stays off, and the launch prints a warning in the lane, when any of these is set in
+the lane's environment: `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` pointing to a gateway,
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `CLAUDE_CODE_DISABLE_FEATURE_FLAGS`, or a Bedrock, Vertex or Foundry
+provider. Check a lane with `/remote-control` or `/status` at its keyboard.
+
+Three things to know before you rely on it:
+
+- **Replies come back through the relay.** A cloud session cannot answer another machine with `SendMessage`. A cloud
+  or claude.ai supervisor reads the lane's message, then answers with a ruling file through the inbox
+  (`cc-parallel send`), as in section 3.
+- **Old sessions can fall off the list.** Claude Code reads your cloud and Remote Control sessions newest first and
+  stops after a bounded number of pages, so a supervisor session buried under many newer ones may not be found by
+  name. Archive stale sessions, or address the supervisor by the short id shown in the lane's listing.
+- **Lanes that skip permissions hold messages sent to them.** With `CLAUDE_FLAGS="--dangerously-skip-permissions"`,
+  a lane holds a message from a session that does not also skip permissions until you approve it at the lane. That
+  is a reason to keep using the relay for anything sent *to* a lane.
