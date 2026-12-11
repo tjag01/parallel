@@ -23,14 +23,22 @@ One bash script (`cc-parallel`), tmux and git. No daemon, no account, no network
   your plan can carry (1–26 by letter, or any names you like with `--names`).
 - **One tmux session:** a window per lane plus a `relay` window. Detach, close the laptop lid, reattach later.
 - **The wall:** `cc-parallel wall` tiles every lane on one screen, up to 9 per wall. You can open more walls, or one
-  for a subset: `cc-parallel wall A C E`. It runs on its own tmux server, so it never disturbs the lanes.
+  for a subset: `cc-parallel wall A C E`. It runs on its own tmux server, so it never disturbs the lanes. Each pane's
+  title is that lane's bar (below); the wall's bottom line has a chip per lane in its state's colour, how many lanes
+  are in each state, and the keys: `Ctrl-a z` zooms a lane, `Ctrl-a d` closes the wall.
+
+  ![The wall: six lanes, each titled by its state](docs/img/wall.png)
+
 - **State from hooks:** each launch passes Claude Code hooks through `--settings`, nothing written into your
   settings files. Each lane reports `working`, `waiting` (Claude Code needs you), `idle` (its turn is over) or
   `ended`.
   - `cc-parallel status` shows all lanes at a glance.
-  - Each lane's tmux status line shows only the lane, its model, its sprint and how long it has run, coloured green
-    while working, amber while waiting and red with `STOP` when the lane has written a stop file (`STOP_GLOB`) since
-    its last launch or relay. `cc-parallel statusbar` applies it to open windows and walls; `up` and `wall` run it.
+  - Each lane's tmux status line shows the lane as a chip, then its state, model, sprint and how long it has run:
+    green `● working`, amber `● waiting`, red `■ STOP` when the lane has written a stop file (`STOP_GLOB`) since its
+    last launch or relay, blue `✓ done` once it ran `cc-parallel done`, grey `○ ended`. The state is always written
+    out, so it never rests on colour alone; every bar sets its own background, so it reads the same in light and
+    dark terminals; without a UTF-8 locale the marks are plain ASCII. `cc-parallel statusbar` applies it to open
+    windows and walls; `up` and `wall` run it.
   - `ON_CHANGE` runs a command whenever a lane turns idle or waiting, for example a desktop notification.
 - **The relay:** a watcher that reads one-line files from an inbox and either types a fixed, checked sentence into a
   lane's running session ("Read <file> whole (sha256 starts …) and follow it.") or launches a task in a free lane.
