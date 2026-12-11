@@ -111,14 +111,31 @@ event, so turning the wake on never replays old files. A lane turning `working` 
    `WAKE deferred` and leaves the events for the next batch);
 3. moves `pending` to `wake/batches/<time>.events` and runs `sh -c "$WAKE_CMD"` with `WAKE_EVENTS_FILE` naming it,
    under `WAKE_TIMEOUT`, with its output in `wake/runs/<time>.log`;
-4. logs `WAKE ran rc=<rc> events=<n> log=<path>` to `log/wake.log` and `log/relay.log`. A failed run is not retried.
+4. logs `WAKE ran rc=<rc> events=<n> log=<path>` to `log/wake.log` and `log/relay.log`.
+
+**Retries.** A run that exits non-zero (a network outage, say) puts its events back at the head of `wake/pending`, and
+the same batch tries again: after `WAKE_RETRY_BACKOFF` seconds (120), then twice as long each time, at most
+`WAKE_RETRY_MAX_GAP` (1800), for up to `WAKE_RETRIES` (6) retries. A retry goes through steps 1 to 4 again, so
+`WAKE_MIN_GAP` and `WAKE_MAX_PER_HOUR` still hold and events that came in meanwhile join it. While `HOLD_FILE` says
+anything but `FREE` a retry waits (logged once), as launches do. The backoff is kept in `wake/retry` and counts wall
+time, so a laptop that slept through it retries soon after it wakes. A run gets `WAKE_ATTEMPT` (1, then 2 for the first
+retry, and so on) and the same event lines again, with their first times. When the retries run out the batch logs `WAKE gave up` and the events stay
+in `pending`: the next new event carries them into its run. A run stopped by `WAKE_TIMEOUT` is not retried, because it
+may already have acted (rc 124, 137, or 143 where `timeout` is missing). `WAKE_RETRIES=0` turns retries off. So make `WAKE_CMD` exit non-zero only when the round did
+not happen.
+
+**Restarts and sleep.** The relay's start runs events that are still pending (a batch lost to a reboot, or killed
+during a run, which puts its events back as it goes). When a relay poll comes more than two minutes late (the machine
+slept) it logs `RESUME`, looks at `WAKE_GLOBAL_GLOBS` for files that came in meanwhile, and starts a batch for any
+pending event. Nothing else polls: lane events still come only from lanes turning idle or waiting.
 
 Only one batch runs at a time. Events that come in during a run form the next batch, which the same batch starts
 after the run. A run is not a lane: `CC_PARALLEL_LANE` is unset for it, so a Claude Code session it starts writes no
 lane state. A batch outlives a relay restart.
 
-`cc-parallel wake-test` queues one `TEST` event and runs one batch now, in the foreground. With `WAKE_CMD` empty it
-says the wake is disabled.
+`cc-parallel wake-test` queues one `TEST` event and runs one batch now, in the foreground, without waiting for a
+retry's backoff. With `WAKE_CMD` empty it says the wake is disabled. If its run fails, the `TEST` event is dropped and
+any real events go to a detached batch that retries them.
 
 **Example: a headless Claude Code round.** The config:
 

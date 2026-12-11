@@ -102,6 +102,9 @@ WAKE_MIN_GAP=180                   # seconds between the starts of two runs
 WAKE_MAX_PER_HOUR=20               # runs in any rolling hour
 WAKE_MAX_DEFER=900                 # a batch waits at most this long for the two limits above, then leaves its events for the next
 WAKE_TIMEOUT=2700                  # a run is stopped after this many seconds
+WAKE_RETRIES=6                     # a run that exits non-zero gives its events back and is tried again, this many times
+WAKE_RETRY_BACKOFF=120             # seconds before the first retry; each later one waits twice as long as the one before
+WAKE_RETRY_MAX_GAP=1800            # ... but never longer than this
 
 # shellcheck source=/dev/null
 [ -f "$CONF" ] && . "$CONF"
@@ -604,10 +607,15 @@ cmd_relay() {
   trap 'log "EXIT relay (pid $$)"' EXIT
   trap 'log "TERM relay (pid $$)"; exit 143' TERM
   log "START relay $VERSION (pid $$) lanes: $LANES${HOLD_FILE:+ hold file: $HOLD_FILE}${WAKE_CMD:+ wake: on}"
-  [ -z "$WAKE_CMD" ] || wake_baseline
+  [ -z "$WAKE_CMD" ] || { wake_baseline; wake_scan ""; }   # events a stopped relay or a lost batch left in pending
   echo "relay $VERSION watching $RELAY/inbox (Ctrl-C is ignored; stop it with: kill $$)"
-  local n=0 p ms MS=""
+  local n=0 p ms MS="" t tick=""
   while :; do
+    t="$(date +%s)"   # a poll that comes far too late: the machine slept. Events may have come in meanwhile.
+    if [ -n "$tick" ] && [ $((t - tick)) -gt $((POLL + 120)) ]; then
+      log "RESUME after $((t - tick))s without a poll"; [ -z "$WAKE_CMD" ] || wake_scan ""
+    fi
+    tick="$t"
     [ $((n % 6)) -eq 0 ] && snapshot
     watch_states
     if [ -n "$HOLD_FILE" ]; then   # logged once per change; not passed to ON_CHANGE (that hook is per lane)
@@ -628,7 +636,9 @@ cmd_relay() {
 # status/<lane>.done as DONE, WAKE_GLOBAL_GLOBS) newer than their markers in $WAKE/mark, and appends one line per
 # event to $WAKE/pending. A detached batch then gathers events for WAKE_BATCH_SLEEP seconds and runs WAKE_CMD once,
 # with WAKE_EVENTS_FILE naming a file of "<UTC time> <lane|-> <NAME> <path>" lines. One run at a time; events that
-# come in during a run form the next batch. The relay never waits for a run.
+# come in during a run form the next batch. The relay never waits for a run. A run that fails (exits non-zero, not by
+# WAKE_TIMEOUT) puts its events back at the head of pending, and the same batch tries again after a backoff kept in
+# $WAKE/retry ("<failures> <epoch of the next try>", or "gaveup <failures>"), waiting for FREE if HOLD_FILE holds.
 # ---------------------------------------------------------------------------------------------------------------
 wlog() { mkdir -p "$RELAY/log"; printf '%s %s\n' "$(now)" "$*" >>"$RELAY/log/wake.log"; }
 wake_lock() { # a mkdir lock (flock is not on macOS); one that is older than a minute was left by a killed holder
@@ -657,17 +667,18 @@ wake_check() { # MARK LANE NAME FILE...: an event per file newer than MARK, whic
   fi
   for f in "$@"; do
     [ -e "$f" ] && [ "$f" -nt "$m" ] || continue
-    printf '%s %s %s %s\n' "$(now)" "$l" "$n" "$f" >>"$WAKE/pending"; wlog "EVENT $l $n $f"
+    printf '%s %s %s %s\n' "$(now)" "$l" "$n" "$f" >>"$WAKE/pending"; wlog "EVENT $l $n $f"; WAKE_NEW=1
     { [ -z "$new" ] || [ "$f" -nt "$new" ]; } && new="$f"
   done
   [ -z "$new" ] || touch -r "$new" "$m"
 }
-wake_files() { # LANE ONLY-BASELINE: check every glob of the lane (and the global ones) against its marker
+wake_files() { # LANE ONLY-BASELINE: check every glob of the lane (and the global ones) against its marker; LANE "": global only
   local l="$1" base="${2:-}" d pair n g p
   local -a fs
   mkdir -p "$WAKE/mark"
-  d="$(lane_dir "$l")"
+  [ -z "$l" ] || d="$(lane_dir "$l")"
   for pair in $WAKE_LANE_GLOBS DONE=; do
+    [ -n "$l" ] || break
     n="${pair%%=*}"; g="${pair#*=}"
     [[ "$n" =~ ^[A-Za-z0-9_]+$ ]] || continue
     if [ "$pair" = DONE= ]; then fs=("$STATUS/$l.done" "$STATUS/$l.done.used")   # the relay renames .done when it arms a follow-on
@@ -695,11 +706,46 @@ wake_spawn() { # a detached batch: it outlives the relay (a relay restart does n
   else nohup "$SELF" wake-batch </dev/null >/dev/null 2>&1 & fi
 }
 wake_scan() { # LANE: record its new events; start a batch when one is due and none is running. Prints nothing.
-  [ -n "$WAKE_CMD" ] || return 0
+  [ -n "$WAKE_CMD" ] || return 0   # LANE "": only the global globs, and events already pending (relay start, resume)
   wake_lock || return 0            # busy: the markers have not moved, so the next scan finds these events
-  wake_files "$1"
-  if wake_due && wake_claim; then wake_unlock; wake_spawn; else wake_unlock; fi
+  WAKE_NEW=0; wake_files "$1"
+  wake_retry_state
+  if [ "$WAKE_NEW" = 1 ] && [ "$RETRY_N" = gaveup ]; then rm -f "$WAKE/retry"; RETRY_N=0; fi   # a new event carries the old ones
+  if [ "$RETRY_N" != gaveup ] && wake_due && wake_claim; then wake_unlock; wake_spawn; else wake_unlock; fi
   return 0
+}
+wake_retry_state() { # RETRY_N: runs that failed in a row (or "gaveup"); RETRY_AT: the epoch of the next try
+  local a="" b=""; RETRY_N=0; RETRY_AT=0
+  [ -s "$WAKE/retry" ] && read -r a b _ <"$WAKE/retry"
+  if [ "$a" = gaveup ]; then RETRY_N=gaveup
+  elif [[ "$a" =~ ^[0-9]+$ ]] && [[ "$b" =~ ^[0-9]+$ ]]; then RETRY_N="$a"; RETRY_AT="$b"; fi
+}
+wake_until() { # EPOCH: sleep until the clock reaches it, in short steps, so time the machine spends asleep counts
+  local t; while t=$(( $1 - $(date +%s) )); [ "$t" -gt 0 ]; do sleep $(( t < 30 ? t : 30 )); done
+}
+wake_retry_wait() { # before a retry: wait out the backoff, then for the hold file to say FREE (fail-closed, as launches)
+  local said=""
+  wake_retry_state; [ "$RETRY_N" != gaveup ] && [ "$RETRY_N" -gt 0 ] || return 0
+  wake_until "$RETRY_AT"
+  while machine_hold; do [ -n "$said" ] || { wlog "WAKE retry $RETRY_N waits: $HOLD_WHY"; said=1; }; sleep "$POLL"; done
+  [ -z "$said" ] || wlog "WAKE retry $RETRY_N goes: the hold file says FREE"
+}
+wake_requeue() { # EVENTS-FILE: its lines go back to the head of pending (the caller holds the lock); TEST lines do not
+  { grep -v '^[^ ]* - TEST ' "$1"; cat "$WAKE/pending" 2>/dev/null; } >"$WAKE/pending.new"
+  mv -f "$WAKE/pending.new" "$WAKE/pending"
+}
+wake_failed() { # RC N: a failed run (the caller holds the lock, and has put its events back): set the next try, or give up
+  local f=1 g
+  wake_retry_state; [ "$RETRY_N" = gaveup ] || f=$((RETRY_N + 1))
+  if [ "$f" -gt "$WAKE_RETRIES" ]; then
+    echo "gaveup $f" >"$WAKE/retry"
+    wlog "WAKE gave up after $f failed runs; the events stay in $WAKE/pending and go with the next new event"
+    return 1
+  fi
+  g="$WAKE_RETRY_BACKOFF"; for _ in $(seq 2 "$f"); do g=$((g * 2)); [ "$g" -lt "$WAKE_RETRY_MAX_GAP" ] || break; done
+  [ "$g" -le "$WAKE_RETRY_MAX_GAP" ] || g="$WAKE_RETRY_MAX_GAP"
+  echo "$f $(( $(date +%s) + g ))" >"$WAKE/retry"
+  wlog "WAKE run failed (rc=$1): its $2 events go back to pending; retry $f of $WAKE_RETRIES in ${g}s"
 }
 run_timeout() { # SECONDS CMD...: timeout(1) where it exists (not on macOS)
   local t="$1"; shift
@@ -724,7 +770,11 @@ wake_limits() { # wait for WAKE_MIN_GAP and WAKE_MAX_PER_HOUR; 1 if that would t
     sleep "$w"
   done
 }
-wake_release() { wake_lock 100; rm -f "$WAKE/batch.d/pid"; rmdir "$WAKE/batch.d" 2>/dev/null; wake_unlock; }
+wake_release() {
+  wake_lock 100
+  if [ -n "${RUN_EV:-}" ]; then wake_requeue "$RUN_EV"; wlog "WAKE batch stopped during a run: its events go back to pending"; fi
+  rm -f "$WAKE/batch.d/pid"; rmdir "$WAKE/batch.d" 2>/dev/null; wake_unlock
+}
 cmd_wake_batch() { # the caller holds $WAKE/batch.d
   [ -n "${CC_PARALLEL_WAKE_SLEEP:-}" ] && WAKE_BATCH_SLEEP="$CC_PARALLEL_WAKE_SLEEP"
   mkdir -p "$WAKE/batches" "$WAKE/runs" "$RELAY/log"
@@ -732,24 +782,39 @@ cmd_wake_batch() { # the caller holds $WAKE/batch.d
   trap 'wake_release' EXIT
   trap 'exit 143' TERM INT HUP
   local ts ev n rc k=0
+  RUN_EV=""
   while :; do
     [ -n "$WAKE_CMD" ] || { wlog "WAKE disabled (WAKE_CMD is empty); events stay in $WAKE/pending"; return 0; }
     sleep "$WAKE_BATCH_SLEEP"
+    [ -n "${CC_PARALLEL_WAKE_TEST:-}" ] || wake_retry_wait
     wake_limits || { wlog "WAKE deferred: the limits allow no run within ${WAKE_MAX_DEFER}s; the next event starts a new batch"; return 0; }
     wake_lock 100 || { wlog "WAKE deferred: $WAKE/pending stays locked"; return 0; }
     k=$((k + 1)); ts="$(date -u +%Y%m%dT%H%M%SZ)-$$-$k"; ev="$WAKE/batches/$ts.events"   # unique: two runs can share a second
     [ -s "$WAKE/pending" ] && mv -f -- "$WAKE/pending" "$ev" || : >"$ev"
-    wake_unlock
+    RUN_EV="$ev"; wake_unlock
     n="$(grep -c '' "$ev")"
+    wake_retry_state; [ "$RETRY_N" != gaveup ] || RETRY_N=0
     date +%s >>"$WAKE/fires"
     wlog "WAKE run starts: events=$n log=$WAKE/runs/$ts.log"
     ( unset CC_PARALLEL_LANE CC_PARALLEL_STATUS CC_PARALLEL_BIN   # a run is not a lane: its hooks must not write lane state
-      cd "$HOME" 2>/dev/null || true; WAKE_EVENTS_FILE="$ev" run_timeout "$WAKE_TIMEOUT" sh -c "$WAKE_CMD" ) </dev/null >"$WAKE/runs/$ts.log" 2>&1
+      cd "$HOME" 2>/dev/null || true; WAKE_EVENTS_FILE="$ev" WAKE_ATTEMPT=$((RETRY_N + 1)) run_timeout "$WAKE_TIMEOUT" sh -c "$WAKE_CMD" ) </dev/null >"$WAKE/runs/$ts.log" 2>&1
     rc=$?
     wlog "WAKE ran rc=$rc events=$n log=$WAKE/runs/$ts.log"
     printf '%s %s\n' "$(now)" "WAKE ran rc=$rc events=$n log=$WAKE/runs/$ts.log" >>"$RELAY/log/relay.log"
+    case "$rc" in 0|124|137|143) RUN_EV="" ;; esac   # a failed run keeps RUN_EV, so a batch stopped from here gives its events back
     wake_lock 100 || return 0
-    if wake_due; then wake_unlock; continue; fi      # events came in during the run: they are the next batch
+    if [ "$rc" = 0 ]; then rm -f "$WAKE/retry"
+    elif [ "$rc" = 124 ] || [ "$rc" = 137 ] || [ "$rc" = 143 ]; then   # stopped (WAKE_TIMEOUT; 143 where timeout(1) is missing): it may have acted, so it is not run again
+      rm -f "$WAKE/retry"; wlog "WAKE run reached WAKE_TIMEOUT (${WAKE_TIMEOUT}s): not retried"
+    else
+      wake_requeue "$ev"
+      if ! wake_failed "$rc" "$n"; then RUN_EV=""; rm -f "$WAKE/batch.d/pid"; rmdir "$WAKE/batch.d" 2>/dev/null; wake_unlock; trap - EXIT; return 0; fi
+    fi
+    RUN_EV=""
+    if wake_due && [ -n "${CC_PARALLEL_WAKE_TEST:-}" ]; then   # wake-test: what is left goes to a detached batch
+      rm -f "$WAKE/batch.d/pid"; rmdir "$WAKE/batch.d" 2>/dev/null; wake_claim; wake_unlock; trap - EXIT; wake_spawn; return 0
+    fi
+    if wake_due; then wake_unlock; continue; fi      # events came in during the run, or a failed run's: the next batch
     rm -f "$WAKE/batch.d/pid"; rmdir "$WAKE/batch.d" 2>/dev/null; wake_unlock
     trap - EXIT
     return 0
@@ -762,7 +827,7 @@ cmd_wake_test() { # one TEST event and one batch now, in the foreground
   if ! wake_claim; then wake_unlock; echo "a wake batch is running now; the TEST event goes in its next batch (see $RELAY/log/wake.log)"; return 0; fi
   wake_unlock
   echo "wake-test: running WAKE_CMD now (log: $RELAY/log/wake.log)"
-  ( CC_PARALLEL_WAKE_SLEEP=1 cmd_wake_batch )
+  ( CC_PARALLEL_WAKE_SLEEP=1 CC_PARALLEL_WAKE_TEST=1 cmd_wake_batch )
   tail -n 1 "$RELAY/log/wake.log"
 }
 

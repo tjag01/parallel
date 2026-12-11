@@ -173,6 +173,7 @@ change:
 | `WAKE_GLOBAL_GLOBS` | empty | `NAME=glob` pairs with absolute globs, e.g. `"REPORT=$HOME/Downloads/*_REPORT_*.md"`, checked whenever any lane turns idle or waiting. |
 | `WAKE_QUIET_NAMES` | `PAUSED` | Event names that go into the next batch but never start one on their own. |
 | `WAKE_BATCH_SLEEP`, `WAKE_MIN_GAP`, `WAKE_MAX_PER_HOUR`, `WAKE_MAX_DEFER`, `WAKE_TIMEOUT` | 90, 180, 20, 900, 2700 | A batch gathers events for `WAKE_BATCH_SLEEP` seconds before its run. Runs start at least `WAKE_MIN_GAP` seconds apart and at most `WAKE_MAX_PER_HOUR` in any hour; a batch that would wait longer than `WAKE_MAX_DEFER` seconds for that leaves its events for the next one. A run is stopped after `WAKE_TIMEOUT` seconds. |
+| `WAKE_RETRIES`, `WAKE_RETRY_BACKOFF`, `WAKE_RETRY_MAX_GAP` | 6, 120, 1800 | A run that exits non-zero gives its events back and is tried again, up to `WAKE_RETRIES` times: first after `WAKE_RETRY_BACKOFF` seconds, then twice as long each time, at most `WAKE_RETRY_MAX_GAP`. The rate limits still apply, and a retry waits while `HOLD_FILE` holds. After the last, the events wait for the next new event. A run stopped by `WAKE_TIMEOUT` is not retried. `0`: no retries. |
 
 The kickoff templates are in `~/.config/cc-parallel/kickoff/*.txt`, with `{path}`, `{file}`, `{lane}` and `{code}`
 filled in. The code is the first word of the task file's `# ` title line, so `# T12 · Fix login` gives `T12`.
