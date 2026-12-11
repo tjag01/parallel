@@ -11,7 +11,7 @@ trap '[ -n "${KEEP:-}" ] && echo "kept $SHIM"' EXIT
 
 # Tools macOS has, linked as they are.
 for t in bash sh tmux git cat cut tr awk head tail mkdir mv cp ln chmod rm sleep env id ps df du basename dirname \
-         uname mktemp seq sort ls tee kill true false python3 cmp diff; do
+         uname mktemp seq sort ls tee kill true false python3 cmp diff rmdir nohup; do
   p="$(command -v "$t")" && ln -s "$p" "$SHIM/$t"
 done
 
