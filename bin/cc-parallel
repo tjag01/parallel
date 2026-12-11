@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.10"
+VERSION="0.2.11"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -72,6 +72,8 @@ DEFAULT_MODEL="opus"
 DEFAULT_MODE="task"                # task | sprint | ground | resume (templates in $CONF_DIR/kickoff/)
 CLAUDE_BIN="claude"                # the Claude Code command
 CLAUDE_FLAGS=""                    # extra flags for every launch, e.g. "--dangerously-skip-permissions" (read the README first)
+REMOTE_CONTROL="off"               # on: connect each lane's session to Remote Control, named <SESSION>-<lane>, so the
+                                   # lane can list and message a supervisor on another device (docs/SUPERVISOR.md, section 8)
 LAUNCH_SETTINGS_EXTRA=""           # JSON object members (no braces) put first in every launch's --settings, e.g. '"enabledPlugins":{"x@y":false}'
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/cc-parallel"
 CC_PROCS="claude [0-9]*.[0-9]*.[0-9]*"   # pane commands (globs) that mean "Claude Code is running in this lane". tmux on
@@ -398,11 +400,34 @@ cmd_launch() {
   printf '%s\n' "$code" >"$STATUS/$lane.code"                                              # what gc must not touch
   printf '%s · %s\n' "$(label_model "$model")" "$(sprint_name "$path")" >"$STATUS/$lane.label"  # the status line's
   { local w; w="$(win "$lane")"; [ -n "$w" ] && tmux set-option -w -t "$w" @cc_label "$(<"$STATUS/$lane.label")"; } >/dev/null 2>&1
-  echo "lane $lane · $dir · $code · $model · $mode"
+  local rc=()
+  if remote_control_on && ! has_rc_flag $CLAUDE_FLAGS; then
+    rc=(--remote-control "$SESSION-$lane")
+    remote_control_warnings
+  fi
+  echo "lane $lane · $dir · $code · $model · $mode${rc:+ · Remote Control as ${rc[1]}}"
   cd "$dir" || die "launch: cannot cd to $dir"
   export CC_PARALLEL_LANE="$lane" CC_PARALLEL_STATUS="$STATUS" CC_PARALLEL_BIN="$SELF"
   # shellcheck disable=SC2086
-  exec "$CLAUDE_BIN" --model "$model" --settings "$settings" $CLAUDE_FLAGS "$prompt"
+  exec "$CLAUDE_BIN" --model "$model" --settings "$settings" ${rc[@]+"${rc[@]}"} $CLAUDE_FLAGS "$prompt"
+}
+
+# Remote Control. A lane's ListAgents and SendMessage see sessions beyond this machine (claude.ai, the Claude app, cloud
+# sessions, Remote Control sessions on other computers) only while the lane's own session is connected to Remote
+# Control. Remote Control on in some other session, such as the supervisor's, does not make them visible to a lane.
+remote_control_on() { case "${REMOTE_CONTROL,,}" in on|1|true|yes) true ;; *) false ;; esac; }
+has_rc_flag() { local f; for f in "$@"; do case "$f" in --remote-control|--remote-control=*|--rc|--rc=*) return 0 ;; esac; done; return 1; }
+remote_control_warnings() { # what keeps Remote Control off whatever the flag says (code.claude.com/docs/en/remote-control)
+  local v why=()
+  for v in CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC CLAUDE_CODE_DISABLE_FEATURE_FLAGS CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY; do
+    [ -n "${!v:-}" ] && why+=("$v is set")
+  done
+  case "${ANTHROPIC_BASE_URL:-}" in ""|https://api.anthropic.com|https://api.anthropic.com/) ;; *) why+=("ANTHROPIC_BASE_URL points away from api.anthropic.com") ;; esac
+  [ -n "${ANTHROPIC_API_KEY:-}" ] && why+=("ANTHROPIC_API_KEY is set (Remote Control needs a claude.ai sign-in)")
+  [ "${#why[@]}" -eq 0 ] && return 0
+  local w; for w in "${why[@]}"; do
+    echo "cc-parallel: warning: Remote Control will likely stay off in this lane: $w. The lane will then see only sessions on this machine." >&2
+  done
 }
 
 # ---------------------------------------------------------------------------------------------------------------
