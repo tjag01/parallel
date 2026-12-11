@@ -1,0 +1,29 @@
+# Changelog
+
+Earlier versions are described in their commit messages (`git log`).
+
+## 0.2.10 (11 Dec 2026)
+
+- **No inbox file is lost when two arrive in one second.** `send` and `queue` named inbox files to the second, so a
+  second call for the same lane in the same second overwrote the first (both said "queued"; the first never ran).
+  Names are now `<LANE>-<YYYYMMDDTHHMMSS>-<NN>-<kind>.txt`, `NN` counting up within the second across both kinds, so
+  the relay takes them in the order they were made. Each file is written whole and hard-linked into place, so the
+  relay never reads one half written and two writers never share a name. Hand-written names without `-NN` still work.
+- The relay files an inbox file whose name is already taken in `sent/` or `rejected/` with a suffix. Before, it stayed
+  in the inbox and a relay line was typed into the lane again on every poll.
+- tests/smoke.sh covers two back-to-back queues, a two-task `--after-done` chain, old-style names and a taken name.
+
+## 0.2.9 (11 Dec 2026)
+
+- **The hold file (`HOLD_FILE`).** While its first line is not `FREE`, the relay starts no launch and sends no
+  `/exit` for one. A missing file, an empty line or an unknown word hold too (fail-closed). `ground` launches are held
+  like the rest; relay lines are not. Held launches all go on the first poll after `FREE`. The log says
+  `MACHINE HOLD` / `MACHINE FREE` at each change (never passed to `ON_CHANGE`), and `START relay` names the file.
+- **The wake on lane events (`WAKE_CMD`).** When a lane turns idle or waiting, new files matching
+  `WAKE_LANE_GLOBS` (under the lane) or `WAKE_GLOBAL_GLOBS`, and a lane's `cc-parallel done`, become events. The
+  relay batches them and runs `WAKE_CMD` once per batch, detached, one run at a time, with `WAKE_EVENTS_FILE`, rate
+  limits (`WAKE_MIN_GAP`, `WAKE_MAX_PER_HOUR`, `WAKE_MAX_DEFER`), a timeout (`WAKE_TIMEOUT`) and quiet names
+  (`WAKE_QUIET_NAMES`). Off by default. See docs/RELAY.md.
+- `cc-parallel wake-test`: one `TEST` event and one run now.
+- tests/smoke.sh keeps its tmux sockets under `TMPDIR` when that path is short enough for a socket, and covers the
+  hold file and the wake (T1 to T11). tests/bsd-smoke.sh links `rmdir` and `nohup`, which macOS has.
