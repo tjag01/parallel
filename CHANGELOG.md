@@ -2,6 +2,15 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.11
+
+- **Lanes can reach a supervisor on another device (`REMOTE_CONTROL`).** A lane's `ListAgents` and `SendMessage` see
+  cloud, claude.ai and other-computer sessions only while the lane's own session is connected to Remote Control.
+  With `REMOTE_CONTROL=on` each launch passes `--remote-control <SESSION>-<lane>` (nothing is added when
+  `CLAUDE_FLAGS` already holds `--remote-control` or `--rc`), and warns in the lane when its environment would keep
+  Remote Control off. Off by default. See docs/SUPERVISOR.md, section 8.
+- tests/smoke.sh covers it: the flag, the name, the hooks beside it, the warnings and no duplicate flag.
+
 ## 0.2.9 (11 Dec 2026)
 
 - **The hold file (`HOLD_FILE`).** While its first line is not `FREE`, the relay starts no launch and sends no
