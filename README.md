@@ -152,6 +152,12 @@ See every lane's state:
 cc-parallel status
 ```
 
+With `WAKE_CMD` set, check the wake end to end (one `TEST` event, one run now):
+
+```
+cc-parallel wake-test
+```
+
 ## Configuration
 
 `~/.config/cc-parallel/config` is plain bash, and `init` writes it. These are the settings you will most likely
@@ -169,6 +175,12 @@ change:
 | `CC_PROCS` | `claude` and a version number | What tmux calls a pane while Claude Code runs in it (globs). The relay types into a lane only when its pane matches. |
 | `LANE_DIR_<X>` | — | Put one lane anywhere. |
 | `GC_GLOBS` | empty | Build caches the relay may remove, as globs under each lane, e.g. `target/*-scratch/clone/target`. It runs after a lane says done, and whenever free disk falls below `GC_MIN_FREE_GB` (100). It never touches a lane's current task, anything used in the last `GC_MIN_AGE_MIN` (60) minutes, or a lane's own `target/`. `cc-parallel gc --dry-run` shows what it would remove. |
+| `HOLD_FILE` | empty | A file that another program owns, whose first line says `HOLD` or `FREE`. While it says anything but `FREE` (or is missing or empty), the relay starts no launch, `ground` included, and sends no `/exit` for one: launch records wait in the inbox and go on the first poll after it says `FREE`. **Every launch held during a hold then goes in that one poll, so lanes start together.** Relay lines still go, so a pause note reaches a lane during a hold. The relay reads it every poll, never writes it, and logs `MACHINE HOLD` / `MACHINE FREE` at each change (logged only, never passed to `ON_CHANGE`). A hand-typed `cc-parallel launch` is not held. Empty: no gate. Restart the relay after setting it. |
+| `WAKE_CMD` | empty | A command run once per batch of lane events, so a supervising agent can act when a lane stops or finishes, without polling. It gets `WAKE_EVENTS_FILE`, a file of `<UTC time> <lane or -> <NAME> <path>` lines. See "Waking an agent on lane events" in [docs/RELAY.md](docs/RELAY.md). Empty: no wake. Restart the relay after setting it. |
+| `WAKE_LANE_GLOBS` | empty | `NAME=glob` pairs, relative to each lane's directory, e.g. `"STOP=target/*-scratch/drafts/STOP_QUESTIONS.md"`. A match that is new or changed when the lane turns idle or waiting is a `NAME` event. A lane's `cc-parallel done` is always the event `DONE`. |
+| `WAKE_GLOBAL_GLOBS` | empty | `NAME=glob` pairs with absolute globs, e.g. `"REPORT=$HOME/Downloads/*_REPORT_*.md"`, checked whenever any lane turns idle or waiting. |
+| `WAKE_QUIET_NAMES` | `PAUSED` | Event names that go into the next batch but never start one on their own. |
+| `WAKE_BATCH_SLEEP`, `WAKE_MIN_GAP`, `WAKE_MAX_PER_HOUR`, `WAKE_MAX_DEFER`, `WAKE_TIMEOUT` | 90, 180, 20, 900, 2700 | A batch gathers events for `WAKE_BATCH_SLEEP` seconds before its run. Runs start at least `WAKE_MIN_GAP` seconds apart and at most `WAKE_MAX_PER_HOUR` in any hour; a batch that would wait longer than `WAKE_MAX_DEFER` seconds for that leaves its events for the next one. A run is stopped after `WAKE_TIMEOUT` seconds. |
 
 The kickoff templates are in `~/.config/cc-parallel/kickoff/*.txt`, with `{path}`, `{file}`, `{lane}` and `{code}`
 filled in. The code is the first word of the task file's `# ` title line, so `# T12 · Fix login` gives `T12`.
@@ -203,7 +215,9 @@ bash tests/smoke.sh
 ```
 
 This runs an end-to-end check against a stub `claude` in a throwaway HOME and tmux server. It covers six lanes:
-launch, send, the rejections, exit-then-launch, the hooks, `ON_CHANGE`, status, and the walls.
+launch, send, the rejections, exit-then-launch, the hooks, `ON_CHANGE`, the hold file, the wake on lane events
+(with a stub `WAKE_CMD`), status, and the walls. Set `TMPDIR` to keep its files (and, when the path is short enough
+for a socket, its tmux sockets) out of `/tmp`.
 
 ```
 bash tests/bsd-smoke.sh
