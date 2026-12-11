@@ -37,6 +37,12 @@ One bash script (`cc-parallel`), tmux and git. No daemon, no account, no network
   It never executes what a file says, and every file is checked first (see [docs/RELAY.md](docs/RELAY.md)). This is
   what lets work continue while you are away. A supervisor writes the next instruction file, and the relay delivers
   it.
+- **Sessions come back:** each lane's hooks record its Claude Code session. When `cc-parallel up` has to recreate a
+  lane window (after a reboot or a killed tmux server), it resumes that session in it with `claude --resume`, with the
+  lane's model, hooks and `CLAUDE_FLAGS`, and sends nothing: a paused sprint waits exactly where it stopped. A lane
+  whose task ran `done`, whose session was ended with `/exit`, or whose transcript is gone comes back at a shell, and
+  `up` says why. `cc-parallel up --no-restore` (or `RESTORE_SESSIONS="off"`) skips it; `cc-parallel restore B` resumes
+  lane B's session by hand from that lane's shell.
 - **Kickoff templates:** `task`, `sprint`, `ground` (read-only investigation) and `resume`. Each is a text file you
   can edit, sent as the session's first prompt.
 
@@ -159,6 +165,7 @@ change:
 | `LAUNCH_SETTINGS_EXTRA` | empty | JSON object members, without the braces, put first in the `--settings` each launch passes, e.g. `'"enabledPlugins":{"some-plugin@marketplace":false}'` to turn a plugin off for lanes only. Empty: the settings are only the hooks. |
 | `ON_CHANGE` | empty | A command to run when a lane turns idle or waiting. `init` writes an example for your system: `notify-send` on Linux, `osascript` on macOS, a beep on WSL. |
 | `CC_PROCS` | `claude` and a version number | What tmux calls a pane while Claude Code runs in it (globs). The relay types into a lane only when its pane matches. |
+| `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. |
 | `LANE_DIR_<X>` | — | Put one lane anywhere. |
 | `GC_GLOBS` | empty | Build caches the relay may remove, as globs under each lane, e.g. `target/*-scratch/clone/target`. It runs after a lane says done, and whenever free disk falls below `GC_MIN_FREE_GB` (100). It never touches a lane's current task, anything used in the last `GC_MIN_AGE_MIN` (60) minutes, or a lane's own `target/`. `cc-parallel gc --dry-run` shows what it would remove. |
 
