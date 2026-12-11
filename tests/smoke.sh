@@ -153,18 +153,22 @@ check "gc touches nothing outside its globs" test -d "$LB/keepme/clone/target"
 # The status line: lane · model · sprint · time on it, coloured by state; STOP when a lane's stop file is newer than its last launch or relay.
 SD="$XDG_STATE_HOME/cc-parallel/status"
 printf 'Opus · Q2 Two\n' >"$SD/B.label"; printf 'working 0 hook\n' >"$SD/B"
-[ -e "$SD/B.done" ] && { check "bar: a lane that ran done is blue, with done" bash -c "'$CCP' bar B | grep -q 'bg=colour33.* · done '"; mv "$SD/B.done" "$SD/B.done.used"; }
-check "bar: a working lane is green and shows lane, label and time" bash -c "'$CCP' bar B | grep -q '^#\[bg=colour34,fg=black\] B · Opus · Q2 Two · 0h0[0-9]m #\[default\]\$'"
+[ -e "$SD/B.done" ] && { check "bar: a lane that ran done is blue, with done" bash -c "'$CCP' bar B | grep -q 'bg=colour75.* done'"; mv "$SD/B.done" "$SD/B.done.used"; }
+check "bar: a working lane is green and shows lane, state, label and time" bash -c "LANG=C.UTF-8 '$CCP' bar B | grep -q '^#\[bg=colour71,fg=colour16,bold\] B #\[bg=colour236,fg=colour71\] ● working#\[fg=colour252,nobold\] · Opus · Q2 Two #\[fg=colour245\]0h0[0-9]m #\[default\]\$'"
+check "bar: without UTF-8 the marks are plain ASCII" bash -c "LANG=C LC_ALL=C '$CCP' bar B | grep -q '\] \* working#.*\] | Opus'"
 printf 'waiting 0 hook\n' >"$SD/B"
-check "bar: a waiting lane is amber" bash -c "'$CCP' bar B | grep -q 'bg=colour214'"
+check "bar: a waiting lane is amber" bash -c "'$CCP' bar B | grep -q 'bg=colour214.* waiting'"
 mkdir -p "$LB/target/q2-scratch/drafts"; touch -t "$(ago -60)" "$LB/target/q2-scratch/drafts/STOP_QUESTIONS.md"
-check "bar: a stop file newer than the launch makes the lane red, with STOP" bash -c "'$CCP' bar B | grep -q 'bg=colour196.* · STOP '"
+check "bar: a stop file newer than the launch makes the lane red, with STOP" bash -c "'$CCP' bar B | grep -q 'bg=colour203.* STOP#'"
 touch -t "$(ago 86400)" "$LB/target/q2-scratch/drafts/STOP_QUESTIONS.md"
 check "bar: an older stop file does not" bash -c "! '$CCP' bar B | grep -q STOP"
 "$CCP" statusbar >/dev/null 2>&1
 check "statusbar: the lanes' status line runs cc-parallel bar" bash -c "tmux show -t parallel -v status-left | grep -q 'bar #{window_name}'"
 check "statusbar: the window list is hidden" test -z "$(tmux show -w -t parallel:B -v window-status-format 2>/dev/null)"
-check "statusbar: an open wall shows only the time" test "$(tmux -L parallel-wall-A_C show -gv status-right)" = " %H:%M %d-%b-%y "
+check "statusbar: an open wall's status line sums up its own lanes" bash -c "tmux -L parallel-wall-A_C show -gv status-left | grep -q 'bar --wall A C)'"
+check "statusbar: each wall pane's title is its lane's bar" bash -c "tmux -L parallel-wall-A_C show -gv pane-border-format | grep -q 'bar --border #{pane_title}'"
+check "statusbar: a lane in a wall has no status line of its own" test "$(tmux show -t parallel-view-A -v status)" = off
+check "bar --wall: one chip per lane, then the count in each state" bash -c "'$CCP' bar --wall A B | grep -q '\] A #.*\] B #.*2 lanes'"
 
 # macOS's tmux names a pane by its executable, and Claude Code's native installer runs a binary named by its version.
 mkdir -p "$WORK/stub2"; cp "$(command -v bash)" "$WORK/stub2/2.1.31"
