@@ -92,6 +92,16 @@ MODEL_LABEL_sonnet="Sonnet"
 STOP_GLOB="target/*-scratch/drafts/STOP_QUESTIONS.md"   # a lane is "stopped" (red) when such a file, under its dir, is newer than its last launch or relay
 WALL_MAX="${WALL_MAX:-9}"                         # lanes per wall before cc-parallel asks you to pick a subset
 HOLD_FILE=""                       # a file whose first line says HOLD or FREE; while it says anything but FREE the relay starts no launch
+# The wake: run WAKE_CMD once per batch of lane events, so a supervisor agent can act when a lane stops or finishes.
+WAKE_CMD=""                        # a command (run with sh -c) given WAKE_EVENTS_FILE; empty: no wake
+WAKE_LANE_GLOBS=""                 # NAME=glob pairs under each lane dir; a new or changed match is an event, e.g. "STOP=target/*-scratch/drafts/STOP_QUESTIONS.md"
+WAKE_GLOBAL_GLOBS=""               # NAME=glob pairs, absolute, e.g. "REPORT=$HOME/Downloads/*_REPORT_*.md"
+WAKE_QUIET_NAMES="PAUSED"          # event names that are recorded but never start a wake on their own
+WAKE_BATCH_SLEEP=90                # seconds a batch gathers events before its run
+WAKE_MIN_GAP=180                   # seconds between the starts of two runs
+WAKE_MAX_PER_HOUR=20               # runs in any rolling hour
+WAKE_MAX_DEFER=900                 # a batch waits at most this long for the two limits above, then leaves its events for the next
+WAKE_TIMEOUT=2700                  # a run is stopped after this many seconds
 
 # shellcheck source=/dev/null
 [ -f "$CONF" ] && . "$CONF"
@@ -114,6 +124,7 @@ now() { date -u +%FT%TZ; }
 
 RELAY="$STATE_DIR/relay"
 STATUS="$STATE_DIR/status"
+WAKE="$STATE_DIR/wake"
 
 # ---------------------------------------------------------------------------------------------------------------
 # init: write a config and default kickoff templates (never overwriting), and create the lanes' worktrees.
@@ -516,6 +527,9 @@ cmd_relay() {
         if [ -n "${LAST[$l]:-}" ] && [ -n "$ON_CHANGE" ] && { [ "$st" = idle ] || [ "$st" = waiting ]; }; then
           LANE="$l" STATE="$st" EVENT="${LAST[$l]}->$st" bash -c "$ON_CHANGE" >>"$LOG" 2>&1 &
         fi
+        if [ -n "${LAST[$l]:-}" ] && [ -n "$WAKE_CMD" ] && { [ "$st" = idle ] || [ "$st" = waiting ]; }; then
+          wake_scan "$l"   # quick and quiet: the run itself is a detached batch
+        fi
         LAST[$l]="$st"
       fi
     done
@@ -589,7 +603,8 @@ cmd_relay() {
   trap '' INT
   trap 'log "EXIT relay (pid $$)"' EXIT
   trap 'log "TERM relay (pid $$)"; exit 143' TERM
-  log "START relay $VERSION (pid $$) lanes: $LANES${HOLD_FILE:+ hold file: $HOLD_FILE}"
+  log "START relay $VERSION (pid $$) lanes: $LANES${HOLD_FILE:+ hold file: $HOLD_FILE}${WAKE_CMD:+ wake: on}"
+  [ -z "$WAKE_CMD" ] || wake_baseline
   echo "relay $VERSION watching $RELAY/inbox (Ctrl-C is ignored; stop it with: kill $$)"
   local n=0 p ms MS=""
   while :; do
@@ -606,6 +621,149 @@ cmd_relay() {
     now >"$RELAY/log/heartbeat"
     n=$((n + 1)); sleep "$POLL"
   done
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# wake: when a lane turns idle or waiting, the relay looks for new event files (WAKE_LANE_GLOBS under that lane,
+# status/<lane>.done as DONE, WAKE_GLOBAL_GLOBS) newer than their markers in $WAKE/mark, and appends one line per
+# event to $WAKE/pending. A detached batch then gathers events for WAKE_BATCH_SLEEP seconds and runs WAKE_CMD once,
+# with WAKE_EVENTS_FILE naming a file of "<UTC time> <lane|-> <NAME> <path>" lines. One run at a time; events that
+# come in during a run form the next batch. The relay never waits for a run.
+# ---------------------------------------------------------------------------------------------------------------
+wlog() { mkdir -p "$RELAY/log"; printf '%s %s\n' "$(now)" "$*" >>"$RELAY/log/wake.log"; }
+wake_lock() { # a mkdir lock (flock is not on macOS); one that is older than a minute was left by a killed holder
+  local i m
+  mkdir -p "$WAKE"
+  for i in 1 2; do
+    for _ in $(seq 1 "${1:-20}"); do mkdir "$WAKE/pending.lock" 2>/dev/null && return 0; sleep 0.05; done
+    m="$(mtime "$WAKE/pending.lock")" || continue
+    [ $(( $(date +%s) - m )) -gt 60 ] && rmdir "$WAKE/pending.lock" 2>/dev/null
+  done
+  return 1
+}
+wake_unlock() { rmdir "$WAKE/pending.lock" 2>/dev/null; return 0; }
+wake_due() { # does pending hold an event that is not quiet?
+  local _t _l n _p
+  [ -s "$WAKE/pending" ] || return 1
+  while read -r _t _l n _p; do case " $WAKE_QUIET_NAMES " in *" $n "*) ;; *) return 0 ;; esac; done <"$WAKE/pending"
+  return 1
+}
+wake_check() { # MARK LANE NAME FILE...: an event per file newer than MARK, which then moves to the newest (touch -r).
+  local m="$1" l="$2" n="$3" f new=""; shift 3   # no MARK yet: this is the first sight, which only sets the baseline
+  if [ ! -e "$m" ]; then
+    for f in "$@"; do [ -e "$f" ] || continue; { [ -z "$new" ] || [ "$f" -nt "$new" ]; } && new="$f"; done
+    if [ -n "$new" ]; then : >"$m" && touch -r "$new" "$m"; else : >"$m"; fi
+    return 0
+  fi
+  for f in "$@"; do
+    [ -e "$f" ] && [ "$f" -nt "$m" ] || continue
+    printf '%s %s %s %s\n' "$(now)" "$l" "$n" "$f" >>"$WAKE/pending"; wlog "EVENT $l $n $f"
+    { [ -z "$new" ] || [ "$f" -nt "$new" ]; } && new="$f"
+  done
+  [ -z "$new" ] || touch -r "$new" "$m"
+}
+wake_files() { # LANE ONLY-BASELINE: check every glob of the lane (and the global ones) against its marker
+  local l="$1" base="${2:-}" d pair n g p
+  local -a fs
+  mkdir -p "$WAKE/mark"
+  d="$(lane_dir "$l")"
+  for pair in $WAKE_LANE_GLOBS DONE=; do
+    n="${pair%%=*}"; g="${pair#*=}"
+    [[ "$n" =~ ^[A-Za-z0-9_]+$ ]] || continue
+    if [ "$pair" = DONE= ]; then fs=("$STATUS/$l.done" "$STATUS/$l.done.used")   # the relay renames .done when it arms a follow-on
+    else fs=(); for p in "$d"/$g; do fs+=("$p"); done; fi
+    [ -z "$base" ] || [ ! -e "$WAKE/mark/$l.$n" ] && wake_check "$WAKE/mark/$l.$n" "$l" "$n" "${fs[@]}"
+  done
+  for pair in $WAKE_GLOBAL_GLOBS; do
+    n="${pair%%=*}"; g="${pair#*=}"
+    [[ "$n" =~ ^[A-Za-z0-9_]+$ ]] || continue
+    fs=(); for p in $g; do fs+=("$p"); done
+    [ -z "$base" ] || [ ! -e "$WAKE/mark/global.$n" ] && wake_check "$WAKE/mark/global.$n" - "$n" "${fs[@]}"
+  done
+}
+wake_baseline() { local l; wake_lock || return 0; for l in $LANES; do wake_files "$l" base; done; wake_unlock; }
+wake_claim() { # take $WAKE/batch.d, the one-run-at-a-time token; a token whose batch died is taken over
+  mkdir "$WAKE/batch.d" 2>/dev/null && return 0
+  local p m; p="$(cat "$WAKE/batch.d/pid" 2>/dev/null)"
+  if [ -n "$p" ]; then kill -0 "$p" 2>/dev/null && return 1
+  else m="$(mtime "$WAKE/batch.d")" || return 1; [ $(( $(date +%s) - m )) -gt 60 ] || return 1; fi
+  wlog "WAKE took over the token of a batch that is gone (pid ${p:-none})"
+  rm -f "$WAKE/batch.d/pid"; rmdir "$WAKE/batch.d" 2>/dev/null; mkdir "$WAKE/batch.d" 2>/dev/null
+}
+wake_spawn() { # a detached batch: it outlives the relay (a relay restart does not stop a run)
+  if command -v setsid >/dev/null 2>&1; then setsid -f "$SELF" wake-batch </dev/null >/dev/null 2>&1
+  else nohup "$SELF" wake-batch </dev/null >/dev/null 2>&1 & fi
+}
+wake_scan() { # LANE: record its new events; start a batch when one is due and none is running. Prints nothing.
+  [ -n "$WAKE_CMD" ] || return 0
+  wake_lock || return 0            # busy: the markers have not moved, so the next scan finds these events
+  wake_files "$1"
+  if wake_due && wake_claim; then wake_unlock; wake_spawn; else wake_unlock; fi
+  return 0
+}
+run_timeout() { # SECONDS CMD...: timeout(1) where it exists (not on macOS)
+  local t="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then timeout -k 60 "$t" "$@"; return; fi
+  "$@" & local p=$! rc
+  ( i=0; while kill -0 "$p" 2>/dev/null; do [ "$i" -ge "$t" ] && { kill -TERM "$p" 2>/dev/null; break; }; sleep 1; i=$((i + 1)); done ) &
+  wait "$p"; rc=$?; wait 2>/dev/null; return "$rc"
+}
+wake_limits() { # wait for WAKE_MIN_GAP and WAKE_MAX_PER_HOUR; 1 if that would take longer than WAKE_MAX_DEFER
+  local start now last cnt old w
+  start="$(date +%s)"
+  while :; do
+    now="$(date +%s)"; touch "$WAKE/fires"
+    awk -v c="$((now - 3600))" '$1 > c' "$WAKE/fires" >"$WAKE/fires.new" && mv -f "$WAKE/fires.new" "$WAKE/fires"
+    last="$(tail -n 1 "$WAKE/fires")"; old="$(head -n 1 "$WAKE/fires")"; cnt="$(grep -c '' "$WAKE/fires")"
+    w=0
+    [ -n "$last" ] && [ $((now - last)) -lt "$WAKE_MIN_GAP" ] && w=$((last + WAKE_MIN_GAP - now))
+    [ "$cnt" -ge "$WAKE_MAX_PER_HOUR" ] && [ -n "$old" ] && [ $((old + 3600 - now)) -gt "$w" ] && w=$((old + 3600 - now))
+    [ "$w" -le 0 ] && return 0
+    [ $((now + w - start)) -le "$WAKE_MAX_DEFER" ] || return 1
+    wlog "WAKE waits ${w}s (WAKE_MIN_GAP $WAKE_MIN_GAP s, WAKE_MAX_PER_HOUR $WAKE_MAX_PER_HOUR)"
+    sleep "$w"
+  done
+}
+wake_release() { wake_lock 100; rm -f "$WAKE/batch.d/pid"; rmdir "$WAKE/batch.d" 2>/dev/null; wake_unlock; }
+cmd_wake_batch() { # the caller holds $WAKE/batch.d
+  [ -n "${CC_PARALLEL_WAKE_SLEEP:-}" ] && WAKE_BATCH_SLEEP="$CC_PARALLEL_WAKE_SLEEP"
+  mkdir -p "$WAKE/batches" "$WAKE/runs" "$RELAY/log"
+  echo $$ >"$WAKE/batch.d/pid"
+  trap 'wake_release' EXIT
+  trap 'exit 143' TERM INT HUP
+  local ts ev n rc k=0
+  while :; do
+    [ -n "$WAKE_CMD" ] || { wlog "WAKE disabled (WAKE_CMD is empty); events stay in $WAKE/pending"; return 0; }
+    sleep "$WAKE_BATCH_SLEEP"
+    wake_limits || { wlog "WAKE deferred: the limits allow no run within ${WAKE_MAX_DEFER}s; the next event starts a new batch"; return 0; }
+    wake_lock 100 || { wlog "WAKE deferred: $WAKE/pending stays locked"; return 0; }
+    k=$((k + 1)); ts="$(date -u +%Y%m%dT%H%M%SZ)-$$-$k"; ev="$WAKE/batches/$ts.events"   # unique: two runs can share a second
+    [ -s "$WAKE/pending" ] && mv -f -- "$WAKE/pending" "$ev" || : >"$ev"
+    wake_unlock
+    n="$(grep -c '' "$ev")"
+    date +%s >>"$WAKE/fires"
+    wlog "WAKE run starts: events=$n log=$WAKE/runs/$ts.log"
+    ( unset CC_PARALLEL_LANE CC_PARALLEL_STATUS CC_PARALLEL_BIN   # a run is not a lane: its hooks must not write lane state
+      cd "$HOME" 2>/dev/null; WAKE_EVENTS_FILE="$ev" run_timeout "$WAKE_TIMEOUT" sh -c "$WAKE_CMD" ) </dev/null >"$WAKE/runs/$ts.log" 2>&1
+    rc=$?
+    wlog "WAKE ran rc=$rc events=$n log=$WAKE/runs/$ts.log"
+    printf '%s %s\n' "$(now)" "WAKE ran rc=$rc events=$n log=$WAKE/runs/$ts.log" >>"$RELAY/log/relay.log"
+    wake_lock 100 || return 0
+    if wake_due; then wake_unlock; continue; fi      # events came in during the run: they are the next batch
+    rm -f "$WAKE/batch.d/pid"; rmdir "$WAKE/batch.d" 2>/dev/null; wake_unlock
+    trap - EXIT
+    return 0
+  done
+}
+cmd_wake_test() { # one TEST event and one batch now, in the foreground
+  [ -n "$WAKE_CMD" ] || { echo "wake disabled: WAKE_CMD is empty in $CONF"; return 0; }
+  wake_lock 100 || die "wake-test: $WAKE/pending is locked"
+  printf '%s - TEST -\n' "$(now)" >>"$WAKE/pending"; wlog "EVENT - TEST - (cc-parallel wake-test)"
+  if ! wake_claim; then wake_unlock; echo "a wake batch is running now; the TEST event goes in its next batch (see $RELAY/log/wake.log)"; return 0; fi
+  wake_unlock
+  echo "wake-test: running WAKE_CMD now (log: $RELAY/log/wake.log)"
+  ( CC_PARALLEL_WAKE_SLEEP=1 cmd_wake_batch )
+  tail -n 1 "$RELAY/log/wake.log"
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -694,6 +852,7 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
   cc-parallel relay                      the watcher (cc-parallel up runs it in the relay window)
   cc-parallel gc [--dry-run]             remove old build caches named by GC_GLOBS (the relay also runs it when disk is low)
   cc-parallel install-app                a desktop launcher that opens the wall
+  cc-parallel wake-test                  one TEST event and one run of WAKE_CMD now (the wake on lane events)
   cc-parallel statusbar                  each lane's status line: lane · model · sprint · time on it, coloured by state; then the time (up and wall run it)
 
 Config: $CONF
@@ -717,6 +876,9 @@ case "$sub" in
   queue) cmd_queue "$@" ;;
   relay) cmd_relay "$@" ;;
   install-app) cmd_install_app "$@" ;;
+  wake-test) cmd_wake_test "$@" ;;
+  wake-scan) is_lane "${1:-}" || die "wake-scan: usage: cc-parallel wake-scan LANE"; wake_scan "$1" ;;   # what the relay runs when a lane turns idle or waiting
+  wake-batch) cmd_wake_batch "$@" ;;   # internal: started detached by wake-scan
   statusbar) cmd_statusbar "$@" ;;
   bar) cmd_bar "$@" ;;
   version|--version) echo "cc-parallel $VERSION" ;;
