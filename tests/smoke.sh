@@ -117,6 +117,28 @@ check "the done marker is used once" test ! -e "$XDG_STATE_HOME/cc-parallel/stat
 check "done outside a lane is refused" bash -c "! env -u CC_PARALLEL_LANE '$CCP' done 2>/dev/null"
 check "done --lane marks a lane started some other way" bash -c "'$CCP' done --lane B Q9 >/dev/null && grep -q '^Q9 ' '$XDG_STATE_HOME/cc-parallel/status/B.done'"
 
+# The inbox: two queues in the same second must not overwrite each other, and a chain runs in the order it was queued.
+IN="$XDG_STATE_HOME/cc-parallel/relay/inbox"; SENT="$XDG_STATE_HOME/cc-parallel/relay/sent"
+printf '# T6 · chained first\n' >"$HOME/Downloads/t6.md"; printf '# T7 · chained second\n' >"$HOME/Downloads/t7.md"
+"$CCP" queue C t6.md opus task --after-done >/dev/null; "$CCP" queue C t7.md opus task --after-done >/dev/null
+check "two queues back to back both reach the inbox" test "$(ls "$IN"/C-*-launch.txt 2>/dev/null | wc -l)" -eq 2
+check "an inbox name carries a two-digit number within its second" bash -c "ls '$IN' | grep -Eq '^C-[0-9]{8}T[0-9]{6}-[0-9]{2}-launch\.txt\$'"
+"$CCP" "done" --lane C T0 >/dev/null   # lane C is at its shell; its earlier task is done
+check "the first of a chain launches after done" wait_for "grep -q 'T6 · lane C' '$HOME/claude-args-C' 2>/dev/null" 80
+sleep 3
+check "the second waits for the first to run done" grep -q 'T6 · lane C' "$HOME/claude-args-C"
+CC_PARALLEL_LANE=C CC_PARALLEL_STATUS="$XDG_STATE_HOME/cc-parallel/status" "$CCP" "done" T6 >/dev/null
+check "the second of a chain launches after the first runs done" wait_for "grep -q 'T7 · lane C' '$HOME/claude-args-C' 2>/dev/null" 80
+wait_for "[ \"\$(tmux display-message -p -t parallel:C '#{pane_current_command}')\" = claude ]"
+R1="$(sha256 "$HOME/Downloads/r1.md" | cut -c1-8)"
+printf 'r1.md %s\n' "$R1" >"$IN/C-20260101T000003-relay.txt"
+check "a hand-written inbox name without the number is still delivered" wait_for "[ -f '$SENT/C-20260101T000003-relay.txt' ]"
+: >"$SENT/C-20260101T000004-relay.txt"   # a name already taken in sent/
+printf 'r1.md %s\n' "$R1" >"$IN/C-20260101T000004-relay.txt"
+check "a file whose name is taken in sent/ still leaves the inbox" wait_for "[ ! -e '$IN/C-20260101T000004-relay.txt' ] && ls '$SENT'/C-20260101T000004-relay.txt.* >/dev/null 2>&1"
+sleep 3
+check "and it is typed once, not on every poll" test "$(grep -c 'SENT C-20260101T000004-relay.txt' "$XDG_STATE_HOME/cc-parallel/relay/log/relay.log")" -eq 1
+
 sed_i "s|^# ON_CHANGE=.*|ON_CHANGE='echo \"\$LANE \$STATE\" >>\"\$HOME/changes\"'|" "$XDG_CONFIG_HOME/cc-parallel/config"
 kill "$(cat "$XDG_STATE_HOME/cc-parallel/relay/log/relay.pid")" 2>/dev/null; sleep 1
 "$CCP" up >/dev/null
