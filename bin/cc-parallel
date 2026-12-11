@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.8"
+VERSION="0.2.9"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -744,7 +744,7 @@ cmd_wake_batch() { # the caller holds $WAKE/batch.d
     date +%s >>"$WAKE/fires"
     wlog "WAKE run starts: events=$n log=$WAKE/runs/$ts.log"
     ( unset CC_PARALLEL_LANE CC_PARALLEL_STATUS CC_PARALLEL_BIN   # a run is not a lane: its hooks must not write lane state
-      cd "$HOME" 2>/dev/null; WAKE_EVENTS_FILE="$ev" run_timeout "$WAKE_TIMEOUT" sh -c "$WAKE_CMD" ) </dev/null >"$WAKE/runs/$ts.log" 2>&1
+      cd "$HOME" 2>/dev/null || true; WAKE_EVENTS_FILE="$ev" run_timeout "$WAKE_TIMEOUT" sh -c "$WAKE_CMD" ) </dev/null >"$WAKE/runs/$ts.log" 2>&1
     rc=$?
     wlog "WAKE ran rc=$rc events=$n log=$WAKE/runs/$ts.log"
     printf '%s %s\n' "$(now)" "WAKE ran rc=$rc events=$n log=$WAKE/runs/$ts.log" >>"$RELAY/log/relay.log"

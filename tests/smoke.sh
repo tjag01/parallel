@@ -5,7 +5,8 @@ set -uo pipefail
 ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
 CCP="$ROOT/bin/cc-parallel"
 WORK="$(cd -P -- "$(mktemp -d "${TMPDIR:-/tmp}/ccp-smoke.XXXXXX")" && pwd)"  # physical: macOS TMPDIR is /var/..., a link to /private/var/..., and cc-parallel resolves its own path
-TMUX_TMPDIR="$(mktemp -d /tmp/ccpt.XXXX)"  # short: a socket path is capped at ~100 bytes
+T="${TMPDIR:-/tmp}"; [ "${#T}" -le 50 ] || T=/tmp   # a socket path is capped at ~100 bytes: a long TMPDIR (macOS's) uses /tmp
+TMUX_TMPDIR="$(mktemp -d "${T%/}/ccpt.XXXX")"
 export HOME="$WORK/home" TMUX_TMPDIR
 # 
 export XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"
