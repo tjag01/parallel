@@ -561,6 +561,24 @@ check "plan go: a plan goes once" bash -c "! CC_PARALLEL_CONF='$PC' '$CCP' plan 
 mv "$PS/status/A.done" "$PS/status/A.done.used"; printf '%s P1-A1 opus task\n' "$(date +%s)" >"$PS/status/A.sprint"   # as the relay and launch leave it
 check "plan show: each sprint's state once it went" bash -c "CC_PARALLEL_CONF='$PC' '$CCP' plan show P1 | grep -Eq '^  A +P1-A1.md .* running ' && CC_PARALLEL_CONF='$PC' '$CCP' plan show P1 | grep -q '3 sprint(s), 1 running, 2 queued'"
 check "status: one line per plan that went" bash -c "CC_PARALLEL_CONF='$PC' '$CCP' status 2>/dev/null | grep -q '^plan P1: 3 sprint(s), 1 running, 2 queued'"
+# plan new: a headless planner round writes the plan (a stub planner here), and nothing launches.
+cat >"$WORK/fake-planner" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$HOME/planner-args"; cat >"$HOME/planner-stdin"
+while [ $# -gt 0 ]; do [ "$1" = --add-dir ] && d="$2"; shift; done
+printf '# G1-C · part one\n' >"$d/G1-C.md"; printf '# G1-D · part two\n' >"$d/G1-D.md"
+printf '# Plan G1: two parts\nlane C G1-C.md opus task touch=one/**\nlane D G1-D.md opus task touch=two/**\n' >"$d/plan.md"
+EOF
+chmod +x "$WORK/fake-planner"
+PC2="$XDG_CONFIG_HOME/cc-parallel/config-plan2"; cp "$PC" "$PC2"; printf 'CLAUDE_BIN=%q\n' "$WORK/fake-planner" >>"$PC2"
+printf '# G1 · the goal\nDo two things.\n' >"$PP/GOAL_G1.md"
+n_inbox=$(ls "$PS"/relay/inbox/*.txt | wc -l)
+CC_PARALLEL_CONF="$PC2" "$CCP" plan new GOAL_G1.md >"$WORK/plan-new.out" 2>&1
+check "plan new: the planner round writes the plan, and plan new shows it" bash -c "[ -f '$PS/plans/G1/goal.md' ] && grep -q 'checks pass: cc-parallel plan go G1' '$WORK/plan-new.out'"
+check "plan new: the planner is told the free lanes and the busy ones" bash -c "grep -q '^Free lanes: C D E F\$' '$HOME/planner-stdin' && grep -q '^Busy lanes.*: A (.*inbox' '$HOME/planner-stdin'"
+check "plan new: the planner runs headless on PLAN_MODEL, allowed to write only the plan's directory" bash -c "grep -qx -- '-p' '$HOME/planner-args' && grep -A1 -x -- '--model' '$HOME/planner-args' | grep -qx opus && grep -A1 -x -- '--permission-mode' '$HOME/planner-args' | grep -qx dontAsk && grep -qx 'Read,Grep,Glob,Edit(/$PS/plans/G1/\*\*),Write(/$PS/plans/G1/\*\*)' '$HOME/planner-args'"
+check "plan new: launches nothing" test "$(ls "$PS"/relay/inbox/*.txt | wc -l)" -eq "$n_inbox"
+check "plan new: never writes over a plan" bash -c "! CC_PARALLEL_CONF='$PC2' '$CCP' plan new GOAL_G1.md 2>/dev/null"
 mkdir -p "$WORK/gone"; cp "$CCP" "$WORK/gone/cc-parallel"
 wait_for "[ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = bash ]"
 tmux send-keys -t parallel:D "'$WORK/gone/cc-parallel' launch D t1.md opus task" Enter

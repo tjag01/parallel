@@ -10,6 +10,10 @@ Earlier versions are described in their commit messages (`git log`).
   `PLAN_MAX_LANES` lanes, or needs a lane that is not free. `plan go` copies the sprint files to `PROMPT_DIR` and
   queues them through the inbox (a lane's later sprints `--after-done`), so the relay's rules all hold; it goes once.
   `plan show` and `status` give each sprint's state. Nothing launches without `plan go`. docs/PLANS.md.
+- **`cc-parallel plan new GOAL.md`:** a headless planner round (`PLAN_MODEL`, opus) reads a goal file and writes the
+  plan and its sprint files, told which lanes are free. It runs with `--permission-mode dontAsk`, allowed only to
+  read and to write the plan's own directory, waits while `HOLD_FILE` holds, stops after `PLAN_TIMEOUT`, and
+  launches nothing.
 
 ## 0.2.15 (12 Dec 2026)
 

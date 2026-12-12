@@ -109,6 +109,8 @@ WAKE_RETRY_BACKOFF=120             # seconds before the first retry; each later 
 WAKE_RETRY_MAX_GAP=1800            # ... but never longer than this
 RESTORE_SESSIONS="on"              # on: when `up` recreates a lost lane window, resume that lane's Claude Code session in it
 PLAN_MAX_LANES=8                   # a plan may use at most this many lanes
+PLAN_MODEL="opus"                  # the model of the planner round (plan new) and the closing round
+PLAN_TIMEOUT=1800                  # a planner or closing round is stopped after this many seconds
 METRICS_DAYS=30                    # status's sprint metrics count the sprints that ended in the last N days
 
 # shellcheck source=/dev/null
@@ -700,6 +702,7 @@ status_metrics() { # the sprints section of status
 # Several lines for one lane run one after another (each after the last ran cc-parallel done). Lanes that run at the
 # same time must not touch the same files: overlapping touch= globs refuse the plan.
 #   plan                list the plans
+#   plan new GOAL       a headless planner round ($PLAN_MODEL) reads GOAL and writes the plan; it launches nothing
 #   plan show CODE      the split, and each sprint's state once it is launched
 #   plan check CODE     refuse a plan that cannot run as written (exit 1)
 #   plan go CODE        copy its sprint files to PROMPT_DIR and queue them through the inbox; nothing else launches
@@ -766,6 +769,65 @@ plan_summary() { # code -> "n sprints on lanes ...: a done, b running, ..." (for
   for st in "done" running stop left queued; do [ -n "${cnt[$st]:-}" ] && out="$out, ${cnt[$st]} $st"; done
   printf '%s sprint(s)%s' "$n" "$out"
 }
+write_plan_prompt() { # the planner's prompt template, once; edit it in $CONF_DIR/plan-prompt.txt
+  local f="$CONF_DIR/plan-prompt.txt"; [ -f "$f" ] && return 0
+  cat >"$f" <<'EOF'
+You are the planner for cc-parallel plan {code}. Read the goal file {goal} whole. Split it into sprints for the
+free lanes below so they can run side by side, then write the plan into {dir} and nothing anywhere else.
+
+Free lanes: {free}
+Busy lanes (do not plan onto them; their work is listed so you can keep clear of it): {busy}
+Models a sprint may name: {models}. Use the strongest unless the goal says otherwise.
+At most {max} lanes.
+
+Write:
+1. One sprint file per sprint, named {code}-<LANE>.md (or {code}-<LANE>1.md, {code}-<LANE>2.md when one lane
+   runs several in a row). Each starts with a heading "# {code}-<LANE> · <short title>" and follows
+   {template}: goal and scope, the files it may and may not touch, what is known with file:line, decisions
+   already made, verified assumptions to run first with STOP conditions, steps that each end in a commit and
+   push, exit criteria. Name the other lanes of this plan and what they touch.
+2. {dir}/plan.md: a heading "# Plan {code}: <title>", a few lines on why the split falls where it does, then one
+   line per sprint, in the order they run:
+   lane <LANE> <sprint file> <model> <mode> touch=<glob>[,<glob>...]
+   mode is task, sprint, ground (read-only) or resume. touch= lists, as globs relative to the repo, every file
+   the sprint may change. Lanes that run at the same time must not touch the same files; work that depends on
+   other work goes on the same lane, after it. Prefer fewer, independent lanes over a split that needs
+   coordination.
+
+Read the repository to ground every fact you rely on; cite file:line in the sprint files. Do not edit the
+repository, run builds, commit or push. If the goal cannot be split safely, write plan.md with no lane lines and
+say why. The supervisor's method is in {supervisor}.
+EOF
+}
+plan_new() { # GOAL file in PROMPT_DIR -> a planner round writes $PLANS/<code>/ (plan.md and sprints); nothing launches
+  local goal="${1:-}" path code d l why free="" busy="" lab prompt rc
+  [ -n "$goal" ] && [ -f "$PROMPT_DIR/$goal" ] || die "plan: usage: cc-parallel plan new <GOAL file in $PROMPT_DIR>"
+  need_repo; path="$PROMPT_DIR/$goal"; code="$(task_code "$path")"; d="$(plan_dir "$code")"
+  [ -e "$d/plan.md" ] && die "plan: $d/plan.md exists already (move it aside to plan $code again)"
+  case " $MODELS " in *" $PLAN_MODEL "*) ;; *) die "plan: PLAN_MODEL $PLAN_MODEL is not one of: $MODELS" ;; esac
+  for l in $LANES; do
+    if why="$(lane_free "$l")"; then free="$free $l"
+    else lab=""; [ -f "$STATUS/$l.label" ] && IFS= read -r lab <"$STATUS/$l.label"; busy="$busy; $l (${lab:-busy}: $why)"; fi
+  done
+  [ -n "$free" ] || die "plan: no lane is free"
+  local said=""; while machine_hold; do [ -n "$said" ] || { echo "plan: waiting, $HOLD_WHY"; said=1; }; sleep "$POLL"; done
+  mkdir -p "$d" && cp -- "$path" "$d/goal.md" || die "plan: cannot write $d"
+  write_plan_prompt; prompt="$(<"$CONF_DIR/plan-prompt.txt")"
+  prompt="${prompt//\{code\}/$code}"; prompt="${prompt//\{goal\}/$d/goal.md}"; prompt="${prompt//\{dir\}/$d}"
+  prompt="${prompt//\{free\}/${free# }}"; busy="${busy#; }"; prompt="${prompt//\{busy\}/${busy:-none}}"
+  prompt="${prompt//\{models\}/$MODELS}"; prompt="${prompt//\{max\}/$PLAN_MAX_LANES}"
+  prompt="${prompt//\{template\}/$(dirname -- "$(dirname -- "$SELF")")/examples/sprint-template.md}"
+  prompt="${prompt//\{supervisor\}/$(dirname -- "$(dirname -- "$SELF")")/docs/SUPERVISOR.md}"
+  printf '%s\n' "$prompt" >"$d/planner-prompt.txt"
+  echo "plan $code: planner round ($PLAN_MODEL) in $REPO, writing only to $d"
+  # Headless, and allowed nothing that would ask: it reads the repository and writes only into the plan's directory.
+  # The prompt goes on stdin, named inside the command: run_timeout may run it in the background, where stdin is empty.
+  ( cd "$REPO" && run_timeout "$PLAN_TIMEOUT" bash -c '"$@" <"$0"' "$d/planner-prompt.txt" "$CLAUDE_BIN" -p --model "$PLAN_MODEL" \
+      --permission-mode dontAsk --add-dir "$d" --allowedTools "Read,Grep,Glob,Edit(/$d/**),Write(/$d/**)" >"$d/planner.log" 2>&1 )
+  rc=$?; [ "$rc" = 0 ] || { echo "plan $code: the planner round failed (rc=$rc); its output is in $d/planner.log" >&2; return 1; }
+  [ -f "$d/plan.md" ] || { echo "plan $code: the planner wrote no plan.md (see $d/planner.log)" >&2; return 1; }
+  cmd_plan show "$code"
+}
 cmd_plan() {
   local sub="${1:-list}" code="${2:-}" d
   case "$sub" in
@@ -812,7 +874,8 @@ cmd_plan() {
       done < <(plan_lines "$d/plan.md")
       printf '%s\n' "${out[@]}" >>"$d/go"
       echo "plan $code went: cc-parallel plan show $code" ;;
-    *) die "plan: usage: cc-parallel plan [list | show CODE | check CODE | go CODE]" ;;
+    new) plan_new "$code" ;;
+    *) die "plan: usage: cc-parallel plan [list | new GOAL | show CODE | check CODE | go CODE]" ;;
   esac
 }
 
@@ -1578,7 +1641,8 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          and why, recent rejects and the wake (read-only)
   cc-parallel doctor                     check tools, config, the lanes' hooks, the relay, inbox, hold file and wake
                                          without touching the lanes (read-only; exit 1 when a check fails)
-  cc-parallel plan [show|check|go CODE]  one goal split across lanes: list, show, check or queue a plan in
+  cc-parallel plan [new GOAL|show|check|go CODE]   one goal split across lanes: plan it, list, show, check
+                                         or queue a plan in
                                          $PLANS/CODE (docs/PLANS.md)
   cc-parallel send LANE FILE             relay: type "read FILE and follow it" into a lane's running session
   cc-parallel queue LANE FILE [MODEL] [MODE] [--exit|--after-done]   relay: launch FILE in a lane once it is free

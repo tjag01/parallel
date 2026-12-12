@@ -66,7 +66,19 @@ STOPs stay with you or the supervisor: rule on them as on any other lane's (SUPE
 
 ## Who writes a plan
 
-Today, you or a supervisor chat write the plan directory by hand. Coming next: `cc-parallel plan new GOAL_<CODE>.md`
-runs a headless planner round on this machine (Opus, waiting while `HOLD_FILE` holds) that writes the plan for you
-to read with `plan show`, and a closing round that merges the lanes' reports into one when every sprint has run
-`done` or stopped.
+You, a supervisor chat, or a planner round:
+
+```
+cc-parallel plan new GOAL_Q910.md
+```
+
+reads the goal file from `PROMPT_DIR` (its heading's first word, `# Q910 · ...`, names the plan), waits while
+`HOLD_FILE` holds, and runs one headless `claude -p` round on `PLAN_MODEL` (opus) in `REPO`. The round is told which
+lanes are free, what the busy ones are doing, the models it may name and `PLAN_MAX_LANES`, and it runs with
+`--permission-mode dontAsk`, allowed only to read and to write inside the plan's directory: it cannot edit the
+repository, run commands, commit or push. It stops after `PLAN_TIMEOUT` (1800) seconds. Its prompt is
+`$CONF_DIR/plan-prompt.txt` (written on first use; edit it to taste), and the directory keeps `goal.md`,
+`planner-prompt.txt` and `planner.log`. `plan new` then prints `plan show`. It never launches anything and never
+writes over an existing plan.
+
+Read the plan and its sprint files before `plan go`: the planner proposes, you (or the supervisor) approve.
