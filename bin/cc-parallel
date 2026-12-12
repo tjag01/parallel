@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.16"
+VERSION="0.2.17"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -99,6 +99,10 @@ WAKE_CMD=""                        # a command (run with sh -c) given WAKE_EVENT
 WAKE_LANE_GLOBS=""                 # NAME=glob pairs under each lane dir; a new or changed match is an event, e.g. "STOP=target/*-scratch/drafts/STOP_QUESTIONS.md"
 WAKE_GLOBAL_GLOBS=""               # NAME=glob pairs, absolute, e.g. "REPORT=$HOME/Downloads/*_REPORT_*.md"
 WAKE_QUIET_NAMES="PAUSED"          # event names that are recorded but never start a wake on their own
+WAKE_TRUSTED_QUIET=""              # event names that are quiet only for a trusted lane, e.g. "DONE REPORT": fewer check-ins
+                                   # for lanes that keep landing; a STOP still wakes. Empty: every lane is treated alike
+TRUST_STREAK=3                     # a lane is trusted after this many tasks in a row ran done (a stop resets it)
+TRUST_MAX_QUIET=14400              # ... and its quiet events still start a wake once they have waited this many seconds
 WAKE_BATCH_SLEEP=90                # seconds a batch gathers events before its run
 WAKE_MIN_GAP=180                   # seconds between the starts of two runs
 WAKE_MAX_PER_HOUR=20               # runs in any rolling hour
@@ -667,6 +671,11 @@ sprint_close() { # lane: append its task's line to sprints.log (launch runs it b
   printf '%s %s %s %s %s %s %s %s\n' "$SP_END" "$1" "$SP_CODE" "${SP_MODEL:--}" "${SP_MODE:--}" "$SP_OUT" "$SP_START" "$tk" >>"$STATUS/sprints.log"
   rm -f -- "$STATUS/$1.sprint"
 }
+lane_streak() { # lane -> how many of its tasks in a row, newest first, ran done (left ones are skipped; a stop ends it)
+  [ -f "$STATUS/sprints.log" ] || { echo 0; return 0; }
+  awk -v l="$1" '$2 == l { o[++n] = $6 } END { s = 0; for (i = n; i >= 1; i--) { if (o[i] == "stop") break; if (o[i] == "done") s++ } print s }' "$STATUS/sprints.log"
+}
+lane_trusted() { [ "$(lane_streak "$1")" -ge "$TRUST_STREAK" ] && ! lane_stopped "$1"; }
 num_str() { awk -v n="$1" 'BEGIN { if (n >= 1e9) printf "%.1fG", n / 1e9; else if (n >= 1e6) printf "%.1fM", n / 1e6; else if (n >= 1e3) printf "%.0fk", n / 1e3; else printf "%d", n }'; }
 dur_str() { local s="${1:-0}"; [ "$s" -ge 0 ] 2>/dev/null || s=0; printf '%dh%02dm' $(( s / 3600 )) $(( s % 3600 / 60 )); }
 status_metrics() { # the sprints section of status
@@ -689,6 +698,9 @@ status_metrics() { # the sprints section of status
     printf '  %-6s %4s %4s %4s %4s  %-9s %-20s %s\n' "$l" "$n" "$dn" "$sp" "$lf" "$avg" "$avt" "$now"
   done
   [ -f "$STATUS/sprints.log" ] || return 0
+  local tr=""; for l in $LANES; do lane_trusted "$l" && tr="$tr $l"; done
+  printf 'trusted (%s or more tasks in a row ran done, no stop since): %s%s\n' "$TRUST_STREAK" "${tr:- none}" \
+    "$([ -n "$WAKE_TRUSTED_QUIET" ] && echo "; their $WAKE_TRUSTED_QUIET events wait up to $(age_str "$TRUST_MAX_QUIET") for a wake")"
   awk -v c="$cut" '$1 >= c { n[$4]++; if ($6 == "done") { d[$4]++; t[$4] += $1 - $7; u[$4] += $11 } }
     END { for (m in n) { line = line sep m ": " n[m] " ran, " d[m] + 0 " done (" int(100 * d[m] / n[m] + 0.5) "%)";
             if (d[m] > 0) line = line sprintf(", %dh%02dm and %.0fk output tokens per done", t[m] / d[m] / 3600, (t[m] / d[m]) % 3600 / 60, u[m] / d[m] / 1000)
@@ -1444,9 +1456,17 @@ wake_lock() { # a mkdir lock (flock is not on macOS); one that is older than a m
 }
 wake_unlock() { rmdir "$WAKE/pending.lock" 2>/dev/null; return 0; }
 wake_due() { # does pending hold an event that is not quiet?
-  local _t _l n _p
+  local t l n _p a
   [ -s "$WAKE/pending" ] || return 1
-  while read -r _t _l n _p; do case " $WAKE_QUIET_NAMES " in *" $n "*) ;; *) return 0 ;; esac; done <"$WAKE/pending"
+  while read -r t l n _p; do
+    case " $WAKE_QUIET_NAMES " in *" $n "*) continue ;; esac
+    case " $WAKE_TRUSTED_QUIET " in
+      *" $n "*) if [ "$l" != - ] && lane_trusted "$l"; then   # quiet for a lane that keeps landing, until it has waited long
+                  a="$(iso_age "$t")"; [ -n "$a" ] && [ "$a" -ge "$TRUST_MAX_QUIET" ] && return 0; continue
+                fi ;;
+    esac
+    return 0
+  done <"$WAKE/pending"
   return 1
 }
 wake_check() { # MARK LANE NAME FILE...: an event per file newer than MARK, which then moves to the newest (touch -r).

@@ -220,6 +220,9 @@ change:
 | `WAKE_LANE_GLOBS` | empty | `NAME=glob` pairs, relative to each lane's directory, e.g. `"STOP=target/*-scratch/drafts/STOP_QUESTIONS.md"`. A match that is new or changed when the lane turns idle or waiting is a `NAME` event. A lane's `cc-parallel done` is always the event `DONE`. |
 | `WAKE_GLOBAL_GLOBS` | empty | `NAME=glob` pairs with absolute globs, e.g. `"REPORT=$HOME/Downloads/*_REPORT_*.md"`, checked whenever any lane turns idle or waiting. |
 | `WAKE_QUIET_NAMES` | `PAUSED` | Event names that go into the next batch but never start one on their own. |
+| `WAKE_TRUSTED_QUIET` | empty | Event names (e.g. `DONE REPORT`) that are quiet only for a trusted lane: one whose last `TRUST_STREAK` tasks ran done with no stop. Fewer check-ins for lanes that keep landing. See [docs/RELAY.md](docs/RELAY.md). |
+| `TRUST_STREAK` | `3` | Tasks in a row that must run done (no stop) before a lane is trusted. |
+| `TRUST_MAX_QUIET` | `14400` | Seconds a trusted lane's quiet event waits before it starts a wake on its own. |
 | `WAKE_BATCH_SLEEP`, `WAKE_MIN_GAP`, `WAKE_MAX_PER_HOUR`, `WAKE_MAX_DEFER`, `WAKE_TIMEOUT` | 90, 180, 20, 900, 2700 | A batch gathers events for `WAKE_BATCH_SLEEP` seconds before its run. Runs start at least `WAKE_MIN_GAP` seconds apart and at most `WAKE_MAX_PER_HOUR` in any hour; a batch that would wait longer than `WAKE_MAX_DEFER` seconds for that leaves its events for the next one. A run is stopped after `WAKE_TIMEOUT` seconds. |
 | `WAKE_RETRIES`, `WAKE_RETRY_BACKOFF`, `WAKE_RETRY_MAX_GAP` | 6, 120, 1800 | A run that exits non-zero gives its events back and is tried again, up to `WAKE_RETRIES` times: first after `WAKE_RETRY_BACKOFF` seconds, then twice as long each time, at most `WAKE_RETRY_MAX_GAP`. The rate limits still apply, and a retry waits while `HOLD_FILE` holds. After the last, the events wait for the next new event. A run stopped by `WAKE_TIMEOUT` is not retried. `0`: no retries. |
 

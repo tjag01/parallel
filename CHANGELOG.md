@@ -2,6 +2,13 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.17 (12 Dec 2026)
+
+- **Fewer check-ins for lanes that keep landing.** A lane whose last `TRUST_STREAK` (3) tasks ran done with no stop is
+  trusted, and `status` names it. Events named in `WAKE_TRUSTED_QUIET` (off by default; e.g. `DONE REPORT`) are quiet
+  for a trusted lane: they ride the next batch, and start a wake on their own only after `TRUST_MAX_QUIET` (4 h). New
+  and stopping lanes wake as before. docs/RELAY.md.
+
 ## 0.2.16 (12 Dec 2026)
 
 - **Plans: one goal split across lanes.** A plan is a directory `$STATE_DIR/plans/<CODE>/` with `plan.md` (lines

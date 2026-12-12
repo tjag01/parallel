@@ -597,6 +597,21 @@ check "plan watch: a plan finishes once" test "$(grep -c 'PLAN P1 finished' "$PS
 CC_PARALLEL_CONF="$PC2" "$CCP" plan close P1 >"$WORK/plan-close.out" 2>&1
 check "plan close: the closing round writes the plan's report" bash -c "[ -f '$PS/plans/P1/P1_REPORT.md' ] && grep -q 'P1-A2 (P1-A2.md): lane A, .*, done' '$PS/plans/P1/close-prompt.txt'"
 check "plan close: it may write only the report" grep -qx "Read,Grep,Glob,Bash(git log \*),Bash(git show \*),Write(/$PS/plans/P1/P1_REPORT.md)" "$HOME/planner-args"
+# Adaptive check-ins: a lane that keeps landing is trusted, and its DONE waits quietly (WAKE_TRUSTED_QUIET).
+CS="$WORK/cad-state"; mkdir -p "$CS/status" "$CS/wake"; CC3="$XDG_CONFIG_HOME/cc-parallel/config-cad"
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$CC3"
+printf 'STATE_DIR=%q\nWAKE_CMD=true\nWAKE_LANE_GLOBS=\nWAKE_GLOBAL_GLOBS=\nWAKE_TRUSTED_QUIET=DONE\nWAKE_BATCH_SLEEP=30\nSTOP_GLOB=cad-stop/STOP.md\n' "$CS" >>"$CC3"
+e0=$(( $(date +%s) - 9000 ))
+for c in 1 2 3; do printf '%s E K%s opus task done %s 0 0 0 0\n' $((e0 + c * 100)) "$c" $((e0 + c * 100 - 50)); done >"$CS/status/sprints.log"
+printf '%s F K9 opus task stop %s 0 0 0 0\n%s F K8 opus task done %s 0 0 0 0\n' $((e0 + 10)) "$e0" $((e0 + 20)) $((e0 + 11)) >>"$CS/status/sprints.log"
+CC_PARALLEL_CONF="$CC3" "$CCP" status >"$WORK/status-cad.out" 2>&1
+check "status: names the trusted lanes, and how long their quiet events wait" grep -q '^trusted (3 or more tasks in a row ran done, no stop since):  E; their DONE events wait up to 4h for a wake' "$WORK/status-cad.out"
+printf '%s E DONE %s\n' "$(date -u +%FT%TZ)" "$CS/status/E.done" >"$CS/wake/pending"
+CC_PARALLEL_CONF="$CC3" "$CCP" wake-scan E
+check "wake: a trusted lane's DONE alone starts no wake" test ! -d "$CS/wake/batch.d"
+printf '%s E DONE %s\n' "$(date -u -d "@$(( $(date +%s) - 20000 ))" +%FT%TZ 2>/dev/null || date -u -r $(( $(date +%s) - 20000 )) +%FT%TZ)" "$CS/status/E.done" >"$CS/wake/pending"
+CC_PARALLEL_CONF="$CC3" "$CCP" wake-scan E
+check "wake: ... until it has waited TRUST_MAX_QUIET" test -d "$CS/wake/batch.d"
 mkdir -p "$WORK/gone"; cp "$CCP" "$WORK/gone/cc-parallel"
 wait_for "[ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = bash ]"
 tmux send-keys -t parallel:D "'$WORK/gone/cc-parallel' launch D t1.md opus task" Enter

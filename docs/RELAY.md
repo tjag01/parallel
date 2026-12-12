@@ -115,6 +115,14 @@ so an agent can rule a stop, record a report or start the next task the moment i
 A marker moves to the newest file it has seen (`touch -r`). The relay's start sets every missing marker without an
 event, so turning the wake on never replays old files. A lane turning `working` starts nothing.
 
+**Fewer check-ins for lanes that keep landing.** A lane is *trusted* once its last `TRUST_STREAK` (3) tasks in a
+row ran `cc-parallel done` with no stop between (from the sprint metrics in `status/sprints.log`; a task replaced
+without either is skipped), and while it has no STOP file waiting. Names in `WAKE_TRUSTED_QUIET` (empty by default;
+for example `"DONE REPORT"`) are quiet for a trusted lane: they go into the next batch, but start one on their own only
+after waiting `TRUST_MAX_QUIET` (4 h). A new or stopping lane is not trusted, so its every event wakes as before, and
+STOP events always wake unless you name them. `cc-parallel status` lists the trusted lanes. Plan events
+(`PLAN_DONE`) carry no lane and always wake.
+
 **Batches.** Each event is one line in `wake/pending`. When a pending event is not quiet (`WAKE_QUIET_NAMES`, default
 `PAUSED`), the relay starts a detached batch and goes straight back to its loop. The batch:
 
