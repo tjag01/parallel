@@ -2,6 +2,51 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.17 (12 Dec 2026)
+
+- **Fewer check-ins for lanes that keep landing.** A lane whose last `TRUST_STREAK` (3) tasks ran done with no stop is
+  trusted, and `status` names it. Events named in `WAKE_TRUSTED_QUIET` (off by default; e.g. `DONE REPORT`) are quiet
+  for a trusted lane: they ride the next batch, and start a wake on their own only after `TRUST_MAX_QUIET` (4 h). New
+  and stopping lanes wake as before. docs/RELAY.md.
+
+## 0.2.16 (12 Dec 2026)
+
+- **Plans: one goal split across lanes.** A plan is a directory `$STATE_DIR/plans/<CODE>/` with `plan.md` (lines
+  `lane <LANE> <file> <model> <mode> touch=<globs>`) and its sprint files. `cc-parallel plan check` refuses a plan
+  whose lanes may touch the same files, that names an unknown lane or a model outside `MODELS`, uses more than
+  `PLAN_MAX_LANES` lanes, or needs a lane that is not free. `plan go` copies the sprint files to `PROMPT_DIR` and
+  queues them through the inbox (a lane's later sprints `--after-done`), so the relay's rules all hold; it goes once.
+  `plan show` and `status` give each sprint's state. Nothing launches without `plan go`. docs/PLANS.md.
+- **`cc-parallel plan new GOAL.md`:** a headless planner round (`PLAN_MODEL`, opus) reads a goal file and writes the
+  plan and its sprint files, told which lanes are free. It runs with `--permission-mode dontAsk`, allowed only to
+  read and to write the plan's own directory, waits while `HOLD_FILE` holds, stops after `PLAN_TIMEOUT`, and
+  launches nothing.
+- **A finished plan reports itself.** When every sprint of a plan has landed, the relay logs `PLAN <CODE> finished`,
+  gives the wake a `PLAN_DONE` event, and (`PLAN_REPORT="on"`) starts `cc-parallel plan close`: a headless closing
+  round that merges the sprints' reports and commits into `<CODE>_REPORT.md`, allowed to write only that file.
+
+## 0.2.15 (12 Dec 2026)
+
+- **Sprint metrics in `cc-parallel status`.** A table per lane: the tasks that ended in the last `METRICS_DAYS` (30)
+  days, how many landed (`done`), stopped (a STOP file, no done) or were left (replaced), the average time and tokens
+  of a landed one, and the current task's time and tokens so far; then each model's landing rate, time and output
+  per landed task. `launch` closes the lane's last task with a line in `status/sprints.log`
+  (`<end> <lane> <code> <model> <mode> <outcome> <start> <input> <cache write> <cache read> <output>`), and the
+  hooks list every session of a task in `status/<lane>.sessions`, so a `/clear` or a resume is counted too. Tokens
+  are read from those sessions' transcripts, each API message once. `status` still writes nothing. A task launched
+  before this version counts only its last session.
+- **docs/GUARDRAILS.md:** running lanes in Claude Code's auto mode with the hard rules as `permissions.deny` and
+  `autoMode` rules through `LAUNCH_SETTINGS_EXTRA`, and moving long grounding files into skills. Docs only.
+
+## 0.2.14 (12 Dec 2026)
+
+- **A failed wake run is retried.** A `WAKE_CMD` run that exits non-zero puts its events back in `wake/pending`, and
+  the batch tries again with a doubling backoff (`WAKE_RETRIES` 6, `WAKE_RETRY_BACKOFF` 120 s, `WAKE_RETRY_MAX_GAP`
+  1800 s), under the rate limits, waiting while `HOLD_FILE` holds. Past the last retry the events stay pending for the
+  next new event. A run stopped by `WAKE_TIMEOUT` is not retried. The relay's start runs events left pending, a batch
+  stopped during a run gives its events back, and a relay that wakes from sleep (`RESUME` in its log) checks
+  `WAKE_GLOBAL_GLOBS` and pending events. tests/smoke.sh covers it (T12 to T16).
+
 ## 0.2.13 (11 Dec 2026)
 
 - **`cc-parallel status` shows the whole machine.** After the lane table (now with each lane's task, `+STOP` when it

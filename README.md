@@ -35,6 +35,12 @@ One bash script (`cc-parallel`), tmux and git. No daemon, no account, no network
   - `cc-parallel status` shows all lanes at a glance (state, how long, pane, task), then the relay (version, last
     poll), the machine hold, each launch waiting in the inbox with the relay's reason for holding it, the last
     rejects with why, and the wake (queued events, a running batch, the last run). It only reads.
+  - Sprint metrics, in `status`: for each lane, the tasks that ended in the last `METRICS_DAYS` (30) days by outcome
+    (`done`: it ran `cc-parallel done`; `stop`: it wrote a STOP file and never ran done; `left`: replaced without
+    either), the average time and tokens of a landed one, and its current task's time and tokens so far; then each
+    model's landing rate. Each launch closes the lane's last task with a line in `status/sprints.log`. Tokens come
+    from the transcripts of every session the task's hooks saw, each API message once (subagents' own transcripts
+    are not counted), as fresh input + cache writes / cache reads / output.
   - `cc-parallel doctor` checks the tools, the config and worktrees, each running lane's hooks (read from its Claude
     Code process: is the `cc-parallel` they call still there?), the relay (alive, same version, polling), the inbox
     (half-made files, stale markers, launches waiting over an hour), the hold file and the wake. It only reads,
@@ -152,6 +158,15 @@ cc-parallel queue B next-task.md opus sprint --after-done
 The kickoff templates tell each agent to run `cc-parallel done` as its last action, but only when its task has fully
 landed. A lane that stops for a decision never runs it, so its follow-on waits for you.
 
+Split one goal across several lanes as a plan, check that no two lanes touch the same files, then queue it all at
+once ([docs/PLANS.md](docs/PLANS.md)):
+
+```
+cc-parallel plan new GOAL_Q910.md   # optional: a planner round writes the plan for you to read
+cc-parallel plan show Q910
+cc-parallel plan go Q910
+```
+
 Hand a running lane a follow-up file (a review, a ruling, a correction):
 
 ```
@@ -192,6 +207,11 @@ change:
 | `LAUNCH_SETTINGS_EXTRA` | empty | JSON object members, without the braces, put first in the `--settings` each launch passes, e.g. `'"enabledPlugins":{"some-plugin@marketplace":false}'` to turn a plugin off for lanes only. Empty: the settings are only the hooks. |
 | `ON_CHANGE` | empty | A command to run when a lane turns idle or waiting. `init` writes an example for your system: `notify-send` on Linux, `osascript` on macOS, a beep on WSL. |
 | `CC_PROCS` | `claude` and a version number | What tmux calls a pane while Claude Code runs in it (globs). The relay types into a lane only when its pane matches. |
+| `PLAN_MAX_LANES` | `8` | A plan may use at most this many lanes. |
+| `PLAN_MODEL` | `opus` | The model of a plan's planner round (`plan new`) and closing round (`plan close`). |
+| `PLAN_TIMEOUT` | `1800` | Seconds before a planner or closing round is stopped. |
+| `PLAN_REPORT` | `on` | `on`: when every sprint of a plan has landed, the relay starts its closing round, which writes the plan's report. |
+| `METRICS_DAYS` | `30` | `status` counts the sprints that ended in the last N days. |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. |
 | `LANE_DIR_<X>` | — | Put one lane anywhere. |
 | `GC_GLOBS` | empty | Build caches the relay may remove, as globs under each lane, e.g. `target/*-scratch/clone/target`. It runs after a lane says done, and whenever free disk falls below `GC_MIN_FREE_GB` (100). It never touches a lane's current task, anything used in the last `GC_MIN_AGE_MIN` (60) minutes, or a lane's own `target/`. `cc-parallel gc --dry-run` shows what it would remove. |
@@ -200,7 +220,11 @@ change:
 | `WAKE_LANE_GLOBS` | empty | `NAME=glob` pairs, relative to each lane's directory, e.g. `"STOP=target/*-scratch/drafts/STOP_QUESTIONS.md"`. A match that is new or changed when the lane turns idle or waiting is a `NAME` event. A lane's `cc-parallel done` is always the event `DONE`. |
 | `WAKE_GLOBAL_GLOBS` | empty | `NAME=glob` pairs with absolute globs, e.g. `"REPORT=$HOME/Downloads/*_REPORT_*.md"`, checked whenever any lane turns idle or waiting. |
 | `WAKE_QUIET_NAMES` | `PAUSED` | Event names that go into the next batch but never start one on their own. |
+| `WAKE_TRUSTED_QUIET` | empty | Event names (e.g. `DONE REPORT`) that are quiet only for a trusted lane: one whose last `TRUST_STREAK` tasks ran done with no stop. Fewer check-ins for lanes that keep landing. See [docs/RELAY.md](docs/RELAY.md). |
+| `TRUST_STREAK` | `3` | Tasks in a row that must run done (no stop) before a lane is trusted. |
+| `TRUST_MAX_QUIET` | `14400` | Seconds a trusted lane's quiet event waits before it starts a wake on its own. |
 | `WAKE_BATCH_SLEEP`, `WAKE_MIN_GAP`, `WAKE_MAX_PER_HOUR`, `WAKE_MAX_DEFER`, `WAKE_TIMEOUT` | 90, 180, 20, 900, 2700 | A batch gathers events for `WAKE_BATCH_SLEEP` seconds before its run. Runs start at least `WAKE_MIN_GAP` seconds apart and at most `WAKE_MAX_PER_HOUR` in any hour; a batch that would wait longer than `WAKE_MAX_DEFER` seconds for that leaves its events for the next one. A run is stopped after `WAKE_TIMEOUT` seconds. |
+| `WAKE_RETRIES`, `WAKE_RETRY_BACKOFF`, `WAKE_RETRY_MAX_GAP` | 6, 120, 1800 | A run that exits non-zero gives its events back and is tried again, up to `WAKE_RETRIES` times: first after `WAKE_RETRY_BACKOFF` seconds, then twice as long each time, at most `WAKE_RETRY_MAX_GAP`. The rate limits still apply, and a retry waits while `HOLD_FILE` holds. After the last, the events wait for the next new event. A run stopped by `WAKE_TIMEOUT` is not retried. `0`: no retries. |
 
 The kickoff templates are in `~/.config/cc-parallel/kickoff/*.txt`, with `{path}`, `{file}`, `{lane}` and `{code}`
 filled in. The code is the first word of the task file's `# ` title line, so `# T12 · Fix login` gives `T12`.
@@ -215,6 +239,10 @@ command access inside its worktree and beyond. Do it only on a machine and in re
 risk, and give your task files hard limits, for example "never delete", "no network" or "stop and report on
 anything unexpected". [docs/SUPERVISOR.md](docs/SUPERVISOR.md) describes the discipline that kept this safe in
 practice.
+
+A safer way to run lanes with few prompts is Claude Code's auto mode (`CLAUDE_FLAGS="--permission-mode auto"`),
+with your hard rules written as `permissions.deny` and `autoMode` rules in `LAUNCH_SETTINGS_EXTRA`.
+[docs/GUARDRAILS.md](docs/GUARDRAILS.md) shows how, and how to move long grounding files into skills.
 
 ## How it compares
 

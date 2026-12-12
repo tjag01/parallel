@@ -164,9 +164,10 @@ d="$HOME/wakes"; mkdir -p "$d"
 [ -e "$d/running" ] && echo overlap >>"$d/overlap"
 : >"$d/running"
 n=$(( $(cat "$d/count" 2>/dev/null || echo 0) + 1 ))
-cp "$WAKE_EVENTS_FILE" "$d/run.$n"; date +%s >"$d/start.$n"; echo "lane=${CC_PARALLEL_LANE:-}" >"$d/env.$n"
+cp "$WAKE_EVENTS_FILE" "$d/run.$n"; date +%s >"$d/start.$n"; echo "lane=${CC_PARALLEL_LANE:-} attempt=${WAKE_ATTEMPT:-}" >"$d/env.$n"
 sleep "$(cat "$d/sleep" 2>/dev/null || echo 0)"
 echo "$n" >"$d/count"; rm -f "$d/running"
+[ -e "$d/rc-once" ] && { rc="$(cat "$d/rc-once")"; rm -f "$d/rc-once"; exit "$rc"; }   # fail this run only
 exit "$(cat "$d/rc" 2>/dev/null || echo 0)"
 EOF
 chmod +x "$WORK/wake-stub"
@@ -174,7 +175,7 @@ LE="$WORK/repo-lanes/e"; mkdir -p "$LE/target/q1-scratch/drafts"; : >"$LE/target
 { printf 'WAKE_CMD=%q\n' "$WORK/wake-stub"
   printf 'WAKE_LANE_GLOBS="STOP=target/q*-scratch/drafts/STOP_QUESTIONS.md PAUSED=target/q*-scratch/drafts/PAUSED.md"\n'
   printf 'WAKE_GLOBAL_GLOBS="REPORT=%s/Downloads/REPORT_*.md"\n' "$HOME"
-  printf 'WAKE_BATCH_SLEEP=2\nWAKE_MIN_GAP=0\nWAKE_TIMEOUT=30\n'; } >>"$XDG_CONFIG_HOME/cc-parallel/config"
+  printf 'WAKE_BATCH_SLEEP=2\nWAKE_MIN_GAP=0\nWAKE_TIMEOUT=30\nWAKE_RETRIES=0\n'; } >>"$XDG_CONFIG_HOME/cc-parallel/config"   # retries: T12 on
 kill "$(cat "$XDG_STATE_HOME/cc-parallel/relay/log/relay.pid")" 2>/dev/null; sleep 1
 "$CCP" up >/dev/null
 wait_for "grep -q 'START relay' '$XDG_STATE_HOME/cc-parallel/relay/log/relay.log'"
@@ -230,7 +231,7 @@ t="$( { TIMEFORMAT=%R; time CC_PARALLEL_LANE=C "$CCP" wake-scan C >"$WORK/scan.o
 check "T2: a stop is recorded in under a second, and nothing is printed" bash -c "awk -v t='$t' 'BEGIN { exit !(t < 1) }' && [ ! -s '$WORK/scan.out' ]"
 check "T2: it makes one run" runs_are 1
 check "T2: whose events file has one STOP line for lane C" bash -c "[ \"$(lines "$WK/run.1")\" = 1 ] && grep -q ' C STOP .*/c/target/q2-scratch/drafts/STOP_QUESTIONS.md\$' '$WK/run.1'"
-check "T2: a run is not a lane (CC_PARALLEL_LANE is unset)" grep -qx 'lane=' "$WK/env.1"
+check "T2: a run is not a lane (CC_PARALLEL_LANE is unset)" grep -qx 'lane= attempt=1' "$WK/env.1"
 check "T2: the run is logged in wake.log and relay.log" bash -c "grep -q 'WAKE ran rc=0 events=1 ' '$WL' && grep -q 'WAKE ran rc=0 events=1 ' '$RL'"
 "$CCP" "done" --lane C Q7 >/dev/null; : >"$HOME/Downloads/REPORT_Q7.md"; "$CCP" wake-scan C
 check "T4: DONE and a REPORT in one window make one run" runs_are 2
@@ -259,7 +260,8 @@ check "T8: of two lines" test "$(lines "$WK/run.7")" = 2
 echo 3 >"$WK/rc"; stop_in c q7; "$CCP" wake-scan C
 check "T9: a failing run is logged with its rc" wait_for "grep -q 'WAKE ran rc=3 ' '$WL'" 60
 sleep 4
-check "T9: and not retried" test "$(runs)" = 8
+check "T9: with WAKE_RETRIES=0 it is not retried" test "$(runs)" = 8
+check "T9: it gives up at once, and its event stays pending" bash -c "grep -q 'WAKE gave up after 1 failed runs' '$WL' && grep -q ' C STOP .*q7-scratch' '$PEND'"
 rm -f "$WK/rc"
 printf 'WAKE_MIN_GAP=6\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
 stop_in c q8; "$CCP" wake-scan C; runs_are 9
@@ -271,6 +273,7 @@ check "T10: WAKE_MIN_GAP defers the next batch" runs_are 10 100
 FIRES="$XDG_STATE_HOME/cc-parallel/wake/fires"
 check "T10: the next run starts at least WAKE_MIN_GAP after the last" test $(( $(tail -n 1 "$FIRES" 2>/dev/null || echo 0) - $(tail -n 2 "$FIRES" 2>/dev/null | head -n 1 || echo 0) )) -ge 6
 check "T10: the wait is logged" grep -q 'WAKE waits .*WAKE_MIN_GAP 6 s' "$WL"
+check "T9: the next new event carries the given-up event along" bash -c "grep -q 'q7-scratch' '$WK/run.9' && grep -q 'q8-scratch' '$WK/run.9'"
 printf 'WAKE_MIN_GAP=0\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
 "$CCP" wake-test >"$WORK/wake-test.out" 2>&1
 check "wake-test runs one batch now, with a TEST event" bash -c "grep -q 'WAKE ran rc=0 events=1' '$WORK/wake-test.out' && grep -q ' - TEST -\$' '$WK/run.11'"
@@ -278,6 +281,45 @@ cp "$XDG_CONFIG_HOME/cc-parallel/config" "$WORK/config-nowake"; printf 'WAKE_CMD
 check "T11: WAKE_CMD empty: wake-test says the wake is disabled" bash -c "CC_PARALLEL_CONF='$WORK/config-nowake' '$CCP' wake-test | grep -q 'wake disabled'"
 stop_in c q10; CC_PARALLEL_CONF="$WORK/config-nowake" "$CCP" wake-scan C; sleep 4
 check "T11: WAKE_CMD empty: no event and no run" bash -c "[ \"$(runs)\" = 11 ] && [ ! -s '$PEND' ]"
+# Retries (T12-T16): a failed run gives its events back and is tried again after a backoff.
+RETRY="$XDG_STATE_HOME/cc-parallel/wake/retry"
+printf 'WAKE_RETRIES=2\nWAKE_RETRY_BACKOFF=2\nWAKE_RETRY_MAX_GAP=3\nWAKE_MAX_PER_HOUR=100\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
+echo 7 >"$WK/rc-once"; stop_in c q11; "$CCP" wake-scan C
+check "T12: a failed run is retried by the same batch" runs_are 13 100
+check "T12: the retry has the failed run's event" bash -c "grep -q 'q11-scratch' '$WK/run.12' && grep -q 'q11-scratch' '$WK/run.13'"
+check "T12: the failure and the backoff are logged" grep -q -E 'WAKE run failed \(rc=7\): its [0-9]+ events go back to pending; retry 1 of 2 in 2s' "$WL"
+check "T12: the retry gets WAKE_ATTEMPT=2" grep -q 'attempt=2$' "$WK/env.13"
+check "T12: the retry starts after the backoff" test $(( $(cat "$WK/start.13" 2>/dev/null || echo 0) - $(cat "$WK/start.12" 2>/dev/null || echo 0) )) -ge 2
+check "T12: a run that then succeeds clears the retry state and the queue" bash -c "[ ! -e '$RETRY' ] && [ ! -s '$PEND' ]"
+echo 9 >"$WK/rc"; stop_in d q12; "$CCP" wake-scan D
+check "T13: a run that keeps failing is tried WAKE_RETRIES more times" runs_are 16 120
+check "T13: then it gives up, with the events kept in pending" bash -c "grep -q 'WAKE gave up after 3 failed runs' '$WL' && grep -q ' D STOP .*q12-scratch' '$PEND' && grep -q '^gaveup 3' '$RETRY'"
+check "T13: the second retry waits WAKE_RETRY_MAX_GAP, not twice the backoff" grep -q 'retry 2 of 2 in 3s' "$WL"
+sleep 5
+check "T13: after giving up, nothing runs on its own" test "$(runs)" = 16
+"$CCP" wake-scan D; sleep 4
+check "T13: a scan with no new event does not restart it" test "$(runs)" = 16
+rm -f "$WK/rc"; : >"$HOME/Downloads/REPORT_Q12.md"; "$CCP" wake-scan C
+check "T13: the next new event carries the kept events along" runs_are 17 60
+check "T13: both are in that run, and the retry state is gone" bash -c "grep -q 'q12-scratch' '$WK/run.17' && grep -q 'REPORT_Q12.md' '$WK/run.17' && [ ! -e '$RETRY' ]"
+echo 4 >"$WK/rc-once"; printf 'HOLD\n' >"$WORK/hold"; stop_in e q13; "$CCP" wake-scan E
+check "T14: while the hold file says HOLD, a retry waits" wait_for "grep -q 'WAKE retry 1 waits: machine hold' '$WL'" 80
+sleep 4
+check "T14: and does not run" test "$(runs)" = 18
+printf 'FREE\n' >"$WORK/hold"
+check "T14: on FREE it runs" runs_are 19 60
+check "T14: with the event" grep -q 'q13-scratch' "$WK/run.19"
+printf 'WAKE_TIMEOUT=2\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"; echo 6 >"$WK/sleep"
+stop_in c q14; "$CCP" wake-scan C
+check "T15: a run stopped by WAKE_TIMEOUT is not retried" wait_for "grep -q 'reached WAKE_TIMEOUT (2s): not retried' '$WL'" 80
+sleep 8
+check "T15: and its events are not put back" bash -c "[ ! -s '$PEND' ] && [ ! -e '$RETRY' ]"
+rm -f "$WK/sleep" "$WK/running"; printf 'WAKE_TIMEOUT=30\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
+wait_for "[ ! -d '$XDG_STATE_HOME/cc-parallel/wake/batch.d' ]" 60
+r="$(runs)"; printf '%s C STOP %s\n' "$(date -u +%FT%TZ)" "$WORK/left-behind" >>"$PEND"   # as a batch lost in a reboot leaves it
+kill "$(cat "$XDG_STATE_HOME/cc-parallel/relay/log/relay.pid")" 2>/dev/null; sleep 1; "$CCP" up >/dev/null
+check "T16: the relay's start runs events a lost batch left pending" runs_are $((r + 1)) 80
+check "T16: with that event" grep -q 'left-behind' "$WK/run.$((r + 1))"
 
 CC_PARALLEL_NO_ATTACH=1 "$CCP" wall >/dev/null 2>&1
 check "the wall tiles all six lanes" test "$(tmux -L parallel-wall-A_B_C_D_E_F list-panes -t wall:lanes | wc -l)" -eq 6
@@ -456,6 +498,120 @@ check "doctor names WAKE_CMD's command but never prints its words" bash -c "grep
 CC_PARALLEL_CONF="$WORK/config-doc" "$CCP" status >"$WORK/status-bad.out" 2>&1
 check "status names a held launch and the relay's reason" bash -c "grep -A1 '^  C-20260101T000000-00-launch.txt  x.md opus task 12345678' '$WORK/status-bad.out' | grep -q \"held for [0-9]*s: lane C is at 'vim'\""
 check "status and doctor changed nothing in the state they read" bash -c "[ -e '$DS/inbox/.new-A-1-2' ] && [ -e '$DS/inbox/.armed-B-20260101T000000-00-launch.txt' ] && [ -z \"\$(find '$DS/sent' '$DS/rejected' -mindepth 1)\" ] && [ \"\$(cat '$DS/log/relay.pid')\" = 999999 ]"
+# Sprint metrics: launch closes each task with a line in sprints.log; status sums them and the current one.
+SL="$XDG_STATE_HOME/cc-parallel/status/sprints.log"
+check "metrics: a launch closes the lane's last task in sprints.log" grep -q ' A T1 opus task left ' "$SL"
+check "metrics: a task that ran done is closed as done" grep -q ' A T2 sonnet task done ' "$SL"
+check "metrics: status counts each lane's sprints" grep -Eq '^  A +[0-9]+ +[1-9][0-9]* ' "$WORK/status.out"
+MS="$WORK/met-state"; mkdir -p "$MS/status"; MT="$WORK/met-transcript.jsonl"
+n0=$(( $(date +%s) - 5400 ))
+{ printf '{"type":"user","message":{"role":"user","content":"say \\"usage\\":{\\"input_tokens\\":999999}"}}\n'
+  printf '{"message":{"id":"msg_01a","role":"assistant","content":[],"usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":1}},"type":"assistant"}\n'
+  printf '{"message":{"id":"msg_01a","role":"assistant","content":[],"usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"cache_creation":{"ephemeral_5m_input_tokens":100},"output_tokens":400}},"type":"assistant"}\n'
+  printf '{"message":{"id":"msg_01b","role":"assistant","content":[],"usage":{"input_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":2000,"output_tokens":600}},"type":"assistant"}\n'; } >"$MT"
+printf '%s M1 opus task\n' "$n0" >"$MS/status/A.sprint"; printf 'sid1 %s\nsid2 %s\n' "$MT" "$WORK/no-such.jsonl" >"$MS/status/A.sessions"
+now_e=$(date +%s)
+{ printf '%s A Q1 opus task done %s 1000 2000 30000 4000\n' $(( now_e - 86400 )) $(( now_e - 86400 - 7200 ))
+  printf '%s A Q2 opus task done %s 3000 4000 50000 6000\n' $(( now_e - 3600 )) $(( now_e - 3600 - 3600 ))
+  printf '%s A Q3 sonnet task stop %s 1 1 1 1\n' $(( now_e - 600 )) $(( now_e - 1200 ))
+  printf '%s A Q0 opus task done %s 1 1 1 1\n' $(( now_e - 40 * 86400 )) $(( now_e - 41 * 86400 )); } >"$MS/status/sprints.log"
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$XDG_CONFIG_HOME/cc-parallel/config-met"; printf 'STATE_DIR=%q\nCLAUDE_BIN=true\n' "$WORK/met-state" >>"$XDG_CONFIG_HOME/cc-parallel/config-met"
+CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-met" "$CCP" status >"$WORK/status-met.out" 2>&1
+check "metrics: sprints of the last 30 days by outcome, with the average done time and tokens" grep -Eq '^  A +3 +2 +1 +0  1h30m +5k/40k/5k ' "$WORK/status-met.out"
+check "metrics: the running task's tokens, each message once, from every session" grep -Eq '^  A .* M1 opus running 1h30m 115/3k/1k$' "$WORK/status-met.out"
+check "metrics: by model, how many landed" grep -q 'opus: 2 ran, 2 done (100%), 1h30m and 5k output tokens per done' "$WORK/status-met.out"
+check "metrics: status wrote nothing" bash -c "[ -f '$MS/status/A.sprint' ] && [ \"\$(wc -l <'$MS/status/sprints.log')\" -eq 4 ]"
+CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-met" "$CCP" launch A t1.md opus task >/dev/null 2>&1
+check "metrics: launch closes the open task with its tokens" grep -Eq " A M1 opus task left $n0 15 100 3000 1000\$" "$MS/status/sprints.log"
+check "metrics: and opens the new one" grep -q ' T1 opus task$' "$MS/status/A.sprint"
+printf '{"session_id":"s-9","transcript_path":"/tmp/s9.jsonl"}' | CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$MS/status" "$CCP" hook working
+printf '{"session_id":"s-9","transcript_path":"/tmp/s9.jsonl"}' | CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$MS/status" "$CCP" hook idle
+check "metrics: the hooks list each session of the task once" test "$(grep -c '^s-9 /tmp/s9.jsonl$' "$MS/status/A.sessions")" -eq 1
+# plan: one goal split across lanes. Its own state, prompt dir and a tmux session that does not exist (no lane busy).
+PC="$XDG_CONFIG_HOME/cc-parallel/config-plan"; PS="$WORK/plan-state"; PP="$WORK/plan-prompts"; mkdir -p "$PS/status" "$PP"
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$PC"; printf 'STATE_DIR=%q\nPROMPT_DIR=%q\nSESSION=no-such-session\nSTOP_GLOB=plan-stop/STOP.md\n' "$PS" "$PP" >>"$PC"
+pl() { CC_PARALLEL_CONF="$PC" "$CCP" plan "$@"; }
+check "plan: lists no plans at first" bash -c "CC_PARALLEL_CONF='$PC' '$CCP' plan | grep -q '^no plans in'"
+P1="$PS/plans/P1"; mkdir -p "$P1"
+printf '# P1-A1 · first half\n' >"$P1/P1-A1.md"; printf '# P1-A2 · second half\n' >"$P1/P1-A2.md"; printf '# P1-B · other part\n' >"$P1/P1-B.md"
+cat >"$P1/plan.md" <<'EOF'
+# Plan P1: one goal, two lanes
+Prose for people is ignored.
+lane A P1-A1.md opus task touch=src/a/**,tests/a/**
+lane A P1-A2.md opus task touch=src/a/**
+lane B P1-B.md sonnet sprint touch=src/b/**
+EOF
+check "plan check: a plan whose lanes touch different files passes" bash -c "CC_PARALLEL_CONF='$PC' '$CCP' plan check P1 | grep -q 'checks pass'"
+check "plan show: the split, before it goes" bash -c "CC_PARALLEL_CONF='$PC' '$CCP' plan show P1 | grep -Eq '^  B +P1-B.md +sonnet +sprint +planned +src/b/\*\*'"
+P2="$PS/plans/P2"; mkdir -p "$P2"; printf '# P2-A\n' >"$P2/P2-A.md"; printf '# P2-B\n' >"$P2/P2-B.md"
+printf 'lane A P2-A.md opus task touch=src/**\nlane B P2-B.md opus task touch=src/b/x.rs\nlane Q P2-B.md haiku task\nlane C nope.md opus task touch=x\n' >"$P2/plan.md"
+pl check P2 >"$WORK/plan-p2.out" 2>&1; prc=$?
+check "plan check: lanes that may touch the same files refuse the plan, exit 1" bash -c "[ $prc = 1 ] && grep -q 'P2-A.md (lane A) and P2-B.md (lane B) may touch the same files' '$WORK/plan-p2.out'"
+check "plan check: an unknown lane, a model not in MODELS, no touch=, a missing sprint file" bash -c "grep -q 'no lane Q' '$WORK/plan-p2.out' && grep -q \"model 'haiku'\" '$WORK/plan-p2.out' && grep -q 'line 3: no touch=' '$WORK/plan-p2.out' && grep -q \"'nope.md' is not in\" '$WORK/plan-p2.out'"
+check "plan go: a plan that fails its checks queues nothing" bash -c "! CC_PARALLEL_CONF='$PC' '$CCP' plan go P2 2>/dev/null && [ -z \"\$(ls '$PS/relay/inbox' 2>/dev/null)\" ] && [ ! -e '$P2/go' ]"
+mkdir -p "$PS/relay/inbox"; : >"$PS/relay/inbox/B-20260101T000000-00-relay.txt"
+check "plan check: a lane with something waiting in the inbox is not free" bash -c "CC_PARALLEL_CONF='$PC' '$CCP' plan check P1 | grep -q 'lane B has a launch or relay waiting'"
+rm -f "$PS/relay/inbox/B-20260101T000000-00-relay.txt"
+printf 'P0 %s\n' "$(date +%s)" >"$PS/status/A.done"     # lane A's last task landed
+pl go P1 >"$WORK/plan-go.out" 2>&1
+check "plan go: copies the sprint files to PROMPT_DIR" bash -c "cmp -s '$P1/P1-A1.md' '$PP/P1-A1.md' && cmp -s '$P1/P1-B.md' '$PP/P1-B.md'"
+check "plan go: a lane whose task landed gets --after-done; a free lane a plain launch" bash -c "grep -qx 'P1-A1.md opus task [0-9a-f]\{8\} next' '$PS'/relay/inbox/A-*-00-launch.txt && grep -qx 'P1-B.md sonnet sprint [0-9a-f]\{8\}' '$PS'/relay/inbox/B-*-launch.txt"
+check "plan go: a lane's later sprint waits for its done" bash -c "grep -lx 'P1-A2.md opus task [0-9a-f]\{8\} next' '$PS'/relay/inbox/A-*-launch.txt >/dev/null && [ \"\$(ls '$PS'/relay/inbox/*-launch.txt | wc -l)\" -eq 3 ]"
+check "plan go: a plan goes once" bash -c "! CC_PARALLEL_CONF='$PC' '$CCP' plan go P1 2>&1 | grep -q queued"
+mv "$PS/status/A.done" "$PS/status/A.done.used"; printf '%s P1-A1 opus task\n' "$(date +%s)" >"$PS/status/A.sprint"   # as the relay and launch leave it
+check "plan show: each sprint's state once it went" bash -c "CC_PARALLEL_CONF='$PC' '$CCP' plan show P1 | grep -Eq '^  A +P1-A1.md .* running ' && CC_PARALLEL_CONF='$PC' '$CCP' plan show P1 | grep -q '3 sprint(s), 1 running, 2 queued'"
+check "status: one line per plan that went" bash -c "CC_PARALLEL_CONF='$PC' '$CCP' status 2>/dev/null | grep -q '^plan P1: 3 sprint(s), 1 running, 2 queued'"
+# plan new: a headless planner round writes the plan (a stub planner here), and nothing launches.
+cat >"$WORK/fake-planner" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$HOME/planner-args"; cat >"$HOME/planner-stdin"
+d=""; while [ $# -gt 0 ]; do [ "$1" = --add-dir ] && [ -z "$d" ] && d="$2"; shift; done
+if grep -q 'closing report of cc-parallel plan P1' "$HOME/planner-stdin"; then printf '# P1 report\n' >"$d/P1_REPORT.md"; exit 0; fi
+printf '# G1-C · part one\n' >"$d/G1-C.md"; printf '# G1-D · part two\n' >"$d/G1-D.md"
+printf '# Plan G1: two parts\nlane C G1-C.md opus task touch=one/**\nlane D G1-D.md opus task touch=two/**\n' >"$d/plan.md"
+EOF
+chmod +x "$WORK/fake-planner"
+PC2="$XDG_CONFIG_HOME/cc-parallel/config-plan2"; cp "$PC" "$PC2"; printf 'CLAUDE_BIN=%q\n' "$WORK/fake-planner" >>"$PC2"
+printf '# G1 · the goal\nDo two things.\n' >"$PP/GOAL_G1.md"
+n_inbox=$(ls "$PS"/relay/inbox/*.txt | wc -l)
+CC_PARALLEL_CONF="$PC2" "$CCP" plan new GOAL_G1.md >"$WORK/plan-new.out" 2>&1
+check "plan new: the planner round writes the plan, and plan new shows it" bash -c "[ -f '$PS/plans/G1/goal.md' ] && grep -q 'checks pass: cc-parallel plan go G1' '$WORK/plan-new.out'"
+check "plan new: the planner is told the free lanes and the busy ones" bash -c "grep -q '^Free lanes: C D E F\$' '$HOME/planner-stdin' && grep -q '^Busy lanes.*: A (.*inbox' '$HOME/planner-stdin'"
+check "plan new: the planner runs headless on PLAN_MODEL, allowed to write only the plan's directory" bash -c "grep -qx -- '-p' '$HOME/planner-args' && grep -A1 -x -- '--model' '$HOME/planner-args' | grep -qx opus && grep -A1 -x -- '--permission-mode' '$HOME/planner-args' | grep -qx dontAsk && grep -qx 'Read,Grep,Glob,Edit(/$PS/plans/G1/\*\*),Write(/$PS/plans/G1/\*\*)' '$HOME/planner-args'"
+check "plan new: launches nothing" test "$(ls "$PS"/relay/inbox/*.txt | wc -l)" -eq "$n_inbox"
+check "plan new: never writes over a plan" bash -c "! CC_PARALLEL_CONF='$PC2' '$CCP' plan new GOAL_G1.md 2>/dev/null"
+# A plan whose every sprint landed is finished: the relay logs it, gives the wake a PLAN_DONE event, and starts the
+# closing round, which writes the plan's report.
+read -r p1since _ <"$PS/plans/P1/go"; rm -f "$PS/status/A.sprint"
+{ printf '%s A P1-A1 opus task done %s 0 0 0 0\n' $((p1since + 5)) $((p1since + 1))
+  printf '%s A P1-A2 opus task done %s 0 0 0 0\n' $((p1since + 9)) $((p1since + 5)); } >>"$PS/status/sprints.log"
+PC3="$XDG_CONFIG_HOME/cc-parallel/config-plan3"; cp "$PC2" "$PC3"; printf 'PLAN_REPORT=off\nWAKE_CMD=true\n' >>"$PC3"
+CC_PARALLEL_CONF="$PC3" "$CCP" plan watch
+check "plan watch: a plan with a sprint still queued is not finished" test ! -e "$PS/plans/P1/finished"
+printf '%s B P1-B sonnet sprint left %s 0 0 0 0\n' $((p1since + 9)) $((p1since + 2)) >>"$PS/status/sprints.log"
+CC_PARALLEL_CONF="$PC3" "$CCP" plan watch
+check "plan watch: once every sprint landed, the plan is finished and the relay log says so" bash -c "[ -e '$PS/plans/P1/finished' ] && grep -q 'PLAN P1 finished: 3 sprint(s), 2 done, 1 left' '$PS/relay/log/relay.log'"
+check "plan watch: the wake gets a PLAN_DONE event" grep -q "EVENT - PLAN_DONE $PS/plans/P1" "$PS/relay/log/wake.log"
+CC_PARALLEL_CONF="$PC3" "$CCP" plan watch
+check "plan watch: a plan finishes once" test "$(grep -c 'PLAN P1 finished' "$PS/relay/log/relay.log")" -eq 1
+CC_PARALLEL_CONF="$PC2" "$CCP" plan close P1 >"$WORK/plan-close.out" 2>&1
+check "plan close: the closing round writes the plan's report" bash -c "[ -f '$PS/plans/P1/P1_REPORT.md' ] && grep -q 'P1-A2 (P1-A2.md): lane A, .*, done' '$PS/plans/P1/close-prompt.txt'"
+check "plan close: it may write only the report" grep -qx "Read,Grep,Glob,Bash(git log \*),Bash(git show \*),Write(/$PS/plans/P1/P1_REPORT.md)" "$HOME/planner-args"
+# Adaptive check-ins: a lane that keeps landing is trusted, and its DONE waits quietly (WAKE_TRUSTED_QUIET).
+CS="$WORK/cad-state"; mkdir -p "$CS/status" "$CS/wake"; CC3="$XDG_CONFIG_HOME/cc-parallel/config-cad"
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$CC3"
+printf 'STATE_DIR=%q\nWAKE_CMD=true\nWAKE_LANE_GLOBS=\nWAKE_GLOBAL_GLOBS=\nWAKE_TRUSTED_QUIET=DONE\nWAKE_BATCH_SLEEP=30\nSTOP_GLOB=cad-stop/STOP.md\n' "$CS" >>"$CC3"
+e0=$(( $(date +%s) - 9000 ))
+for c in 1 2 3; do printf '%s E K%s opus task done %s 0 0 0 0\n' $((e0 + c * 100)) "$c" $((e0 + c * 100 - 50)); done >"$CS/status/sprints.log"
+printf '%s F K9 opus task stop %s 0 0 0 0\n%s F K8 opus task done %s 0 0 0 0\n' $((e0 + 10)) "$e0" $((e0 + 20)) $((e0 + 11)) >>"$CS/status/sprints.log"
+CC_PARALLEL_CONF="$CC3" "$CCP" status >"$WORK/status-cad.out" 2>&1
+check "status: names the trusted lanes, and how long their quiet events wait" grep -q '^trusted (3 or more tasks in a row ran done, no stop since):  E; their DONE events wait up to 4h for a wake' "$WORK/status-cad.out"
+printf '%s E DONE %s\n' "$(date -u +%FT%TZ)" "$CS/status/E.done" >"$CS/wake/pending"
+CC_PARALLEL_CONF="$CC3" "$CCP" wake-scan E
+check "wake: a trusted lane's DONE alone starts no wake" test ! -d "$CS/wake/batch.d"
+printf '%s E DONE %s\n' "$(date -u -d "@$(( $(date +%s) - 20000 ))" +%FT%TZ 2>/dev/null || date -u -r $(( $(date +%s) - 20000 )) +%FT%TZ)" "$CS/status/E.done" >"$CS/wake/pending"
+CC_PARALLEL_CONF="$CC3" "$CCP" wake-scan E
+check "wake: ... until it has waited TRUST_MAX_QUIET" test -d "$CS/wake/batch.d"
 mkdir -p "$WORK/gone"; cp "$CCP" "$WORK/gone/cc-parallel"
 wait_for "[ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = bash ]"
 tmux send-keys -t parallel:D "'$WORK/gone/cc-parallel' launch D t1.md opus task" Enter
