@@ -2,6 +2,17 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.15 (12 Dec 2026)
+
+- **Sprint metrics in `cc-parallel status`.** A table per lane: the tasks that ended in the last `METRICS_DAYS` (30)
+  days, how many landed (`done`), stopped (a STOP file, no done) or were left (replaced), the average time and tokens
+  of a landed one, and the current task's time and tokens so far; then each model's landing rate, time and output
+  per landed task. `launch` closes the lane's last task with a line in `status/sprints.log`
+  (`<end> <lane> <code> <model> <mode> <outcome> <start> <input> <cache write> <cache read> <output>`), and the
+  hooks list every session of a task in `status/<lane>.sessions`, so a `/clear` or a resume is counted too. Tokens
+  are read from those sessions' transcripts, each API message once. `status` still writes nothing. A task launched
+  before this version counts only its last session.
+
 ## 0.2.14 (12 Dec 2026)
 
 - **A failed wake run is retried.** A `WAKE_CMD` run that exits non-zero puts its events back in `wake/pending`, and

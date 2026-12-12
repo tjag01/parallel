@@ -35,6 +35,12 @@ One bash script (`cc-parallel`), tmux and git. No daemon, no account, no network
   - `cc-parallel status` shows all lanes at a glance (state, how long, pane, task), then the relay (version, last
     poll), the machine hold, each launch waiting in the inbox with the relay's reason for holding it, the last
     rejects with why, and the wake (queued events, a running batch, the last run). It only reads.
+  - Sprint metrics, in `status`: for each lane, the tasks that ended in the last `METRICS_DAYS` (30) days by outcome
+    (`done`: it ran `cc-parallel done`; `stop`: it wrote a STOP file and never ran done; `left`: replaced without
+    either), the average time and tokens of a landed one, and its current task's time and tokens so far; then each
+    model's landing rate. Each launch closes the lane's last task with a line in `status/sprints.log`. Tokens come
+    from the transcripts of every session the task's hooks saw, each API message once (subagents' own transcripts
+    are not counted), as fresh input + cache writes / cache reads / output.
   - `cc-parallel doctor` checks the tools, the config and worktrees, each running lane's hooks (read from its Claude
     Code process: is the `cc-parallel` they call still there?), the relay (alive, same version, polling), the inbox
     (half-made files, stale markers, launches waiting over an hour), the hold file and the wake. It only reads,
@@ -192,6 +198,7 @@ change:
 | `LAUNCH_SETTINGS_EXTRA` | empty | JSON object members, without the braces, put first in the `--settings` each launch passes, e.g. `'"enabledPlugins":{"some-plugin@marketplace":false}'` to turn a plugin off for lanes only. Empty: the settings are only the hooks. |
 | `ON_CHANGE` | empty | A command to run when a lane turns idle or waiting. `init` writes an example for your system: `notify-send` on Linux, `osascript` on macOS, a beep on WSL. |
 | `CC_PROCS` | `claude` and a version number | What tmux calls a pane while Claude Code runs in it (globs). The relay types into a lane only when its pane matches. |
+| `METRICS_DAYS` | `30` | `status` counts the sprints that ended in the last N days. |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. |
 | `LANE_DIR_<X>` | — | Put one lane anywhere. |
 | `GC_GLOBS` | empty | Build caches the relay may remove, as globs under each lane, e.g. `target/*-scratch/clone/target`. It runs after a lane says done, and whenever free disk falls below `GC_MIN_FREE_GB` (100). It never touches a lane's current task, anything used in the last `GC_MIN_AGE_MIN` (60) minutes, or a lane's own `target/`. `cc-parallel gc --dry-run` shows what it would remove. |

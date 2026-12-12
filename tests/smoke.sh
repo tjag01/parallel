@@ -498,6 +498,35 @@ check "doctor names WAKE_CMD's command but never prints its words" bash -c "grep
 CC_PARALLEL_CONF="$WORK/config-doc" "$CCP" status >"$WORK/status-bad.out" 2>&1
 check "status names a held launch and the relay's reason" bash -c "grep -A1 '^  C-20260101T000000-00-launch.txt  x.md opus task 12345678' '$WORK/status-bad.out' | grep -q \"held for [0-9]*s: lane C is at 'vim'\""
 check "status and doctor changed nothing in the state they read" bash -c "[ -e '$DS/inbox/.new-A-1-2' ] && [ -e '$DS/inbox/.armed-B-20260101T000000-00-launch.txt' ] && [ -z \"\$(find '$DS/sent' '$DS/rejected' -mindepth 1)\" ] && [ \"\$(cat '$DS/log/relay.pid')\" = 999999 ]"
+# Sprint metrics: launch closes each task with a line in sprints.log; status sums them and the current one.
+SL="$XDG_STATE_HOME/cc-parallel/status/sprints.log"
+check "metrics: a launch closes the lane's last task in sprints.log" grep -q ' A T1 opus task left ' "$SL"
+check "metrics: a task that ran done is closed as done" grep -q ' A T2 sonnet task done ' "$SL"
+check "metrics: status counts each lane's sprints" grep -Eq '^  A +[0-9]+ +[1-9][0-9]* ' "$WORK/status.out"
+MS="$WORK/met-state"; mkdir -p "$MS/status"; MT="$WORK/met-transcript.jsonl"
+n0=$(( $(date +%s) - 5400 ))
+{ printf '{"type":"user","message":{"role":"user","content":"say \\"usage\\":{\\"input_tokens\\":999999}"}}\n'
+  printf '{"message":{"id":"msg_01a","role":"assistant","content":[],"usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":1}},"type":"assistant"}\n'
+  printf '{"message":{"id":"msg_01a","role":"assistant","content":[],"usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"cache_creation":{"ephemeral_5m_input_tokens":100},"output_tokens":400}},"type":"assistant"}\n'
+  printf '{"message":{"id":"msg_01b","role":"assistant","content":[],"usage":{"input_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":2000,"output_tokens":600}},"type":"assistant"}\n'; } >"$MT"
+printf '%s M1 opus task\n' "$n0" >"$MS/status/A.sprint"; printf 'sid1 %s\nsid2 %s\n' "$MT" "$WORK/no-such.jsonl" >"$MS/status/A.sessions"
+now_e=$(date +%s)
+{ printf '%s A Q1 opus task done %s 1000 2000 30000 4000\n' $(( now_e - 86400 )) $(( now_e - 86400 - 7200 ))
+  printf '%s A Q2 opus task done %s 3000 4000 50000 6000\n' $(( now_e - 3600 )) $(( now_e - 3600 - 3600 ))
+  printf '%s A Q3 sonnet task stop %s 1 1 1 1\n' $(( now_e - 600 )) $(( now_e - 1200 ))
+  printf '%s A Q0 opus task done %s 1 1 1 1\n' $(( now_e - 40 * 86400 )) $(( now_e - 41 * 86400 )); } >"$MS/status/sprints.log"
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$XDG_CONFIG_HOME/cc-parallel/config-met"; printf 'STATE_DIR=%q\nCLAUDE_BIN=true\n' "$WORK/met-state" >>"$XDG_CONFIG_HOME/cc-parallel/config-met"
+CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-met" "$CCP" status >"$WORK/status-met.out" 2>&1
+check "metrics: sprints of the last 30 days by outcome, with the average done time and tokens" grep -Eq '^  A +3 +2 +1 +0  1h30m +5k/40k/5k ' "$WORK/status-met.out"
+check "metrics: the running task's tokens, each message once, from every session" grep -Eq '^  A .* M1 opus running 1h30m 115/3k/1k$' "$WORK/status-met.out"
+check "metrics: by model, how many landed" grep -q 'opus: 2 ran, 2 done (100%), 1h30m and 5k output tokens per done' "$WORK/status-met.out"
+check "metrics: status wrote nothing" bash -c "[ -f '$MS/status/A.sprint' ] && [ \"\$(wc -l <'$MS/status/sprints.log')\" -eq 4 ]"
+CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-met" "$CCP" launch A t1.md opus task >/dev/null 2>&1
+check "metrics: launch closes the open task with its tokens" grep -Eq " A M1 opus task left $n0 15 100 3000 1000\$" "$MS/status/sprints.log"
+check "metrics: and opens the new one" grep -q ' T1 opus task$' "$MS/status/A.sprint"
+printf '{"session_id":"s-9","transcript_path":"/tmp/s9.jsonl"}' | CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$MS/status" "$CCP" hook working
+printf '{"session_id":"s-9","transcript_path":"/tmp/s9.jsonl"}' | CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$MS/status" "$CCP" hook idle
+check "metrics: the hooks list each session of the task once" test "$(grep -c '^s-9 /tmp/s9.jsonl$' "$MS/status/A.sessions")" -eq 1
 mkdir -p "$WORK/gone"; cp "$CCP" "$WORK/gone/cc-parallel"
 wait_for "[ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = bash ]"
 tmux send-keys -t parallel:D "'$WORK/gone/cc-parallel' launch D t1.md opus task" Enter

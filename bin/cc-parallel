@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.14"
+VERSION="0.2.15"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -108,6 +108,7 @@ WAKE_RETRIES=6                     # a run that exits non-zero gives its events 
 WAKE_RETRY_BACKOFF=120             # seconds before the first retry; each later one waits twice as long as the one before
 WAKE_RETRY_MAX_GAP=1800            # ... but never longer than this
 RESTORE_SESSIONS="on"              # on: when `up` recreates a lost lane window, resume that lane's Claude Code session in it
+METRICS_DAYS=30                    # status's sprint metrics count the sprints that ended in the last N days
 
 # shellcheck source=/dev/null
 [ -f "$CONF" ] && . "$CONF"
@@ -471,11 +472,13 @@ cmd_launch() {
   prompt="${prompt//\{lane\}/$lane}"; prompt="${prompt//\{code\}/$code}"
   prompt="${prompt//\{done\}/$SELF done $code}"
   mkdir -p "$STATUS"
+  sprint_close "$lane"                                                                     # the last task's line in sprints.log
   printf 'starting %s launch %s %s\n' "$(date +%s)" "$code" "$mode" >"$STATUS/$lane"
   [ -e "$STATUS/$lane.done" ] && mv -f -- "$STATUS/$lane.done" "$STATUS/$lane.done.prev"   # a new task starts undone
   printf '%s\n' "$code" >"$STATUS/$lane.code"                                              # what gc must not touch
   printf '%s\n' "$model" >"$STATUS/$lane.model"                                            # what restore resumes with
-  rm -f -- "$STATUS/$lane.session" "$STATUS/$lane.exited"                                  # the new session's hooks record it
+  rm -f -- "$STATUS/$lane.session" "$STATUS/$lane.sessions" "$STATUS/$lane.exited"         # the new session's hooks record it
+  printf '%s %s %s %s\n' "$(date +%s)" "$code" "$model" "$mode" >"$STATUS/$lane.sprint"  # what sprint_close reads
   printf '%s · %s\n' "$(label_model "$model")" "$(sprint_name "$path")" >"$STATUS/$lane.label"  # the status line's
   { local w; w="$(win "$lane")"; [ -n "$w" ] && tmux set-option -w -t "$w" @cc_label "$(<"$STATUS/$lane.label")"; } >/dev/null 2>&1
   local rc=()
@@ -577,6 +580,8 @@ cmd_hook() {
   if [ -n "$id" ]; then
     [ -f "$dir/$lane.session" ] && IFS= read -r old <"$dir/$lane.session"
     [ "$old" = "$id" ] || { printf '%s\n%s\n' "$id" "$t" >"$dir/.$lane.session.$$" && mv -f "$dir/.$lane.session.$$" "$dir/$lane.session"; }
+    # every session of the task (a /clear or a resume can start another), for the token count in status
+    grep -qF -- "$id " "$dir/$lane.sessions" 2>/dev/null || printf '%s %s\n' "$id" "$t" >>"$dir/$lane.sessions"
   fi
   if [ "$state" = ended ]; then         # /exit or a logout: the lane was left at a shell on purpose, so up keeps it there
     case "$in" in *'"reason"'*'"prompt_input_exit"'*|*'"reason"'*'"logout"'*) : >"$dir/$lane.exited" ;; esac
@@ -597,6 +602,91 @@ cmd_done() {
   mkdir -p "$dir"
   printf '%s %s\n' "${code:--}" "$(date +%s)" >"$dir/.$lane.done.$$" && mv -f "$dir/.$lane.done.$$" "$dir/$lane.done"
   echo "lane $lane marked done${code:+ ($code)}"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Sprint metrics. launch opens a task ($STATUS/<lane>.sprint: start, code, model, mode); the next launch on that lane
+# closes it with one line in $STATUS/sprints.log:
+#   <end epoch> <lane> <code> <model> <mode> <outcome> <start epoch> <input> <cache write> <cache read> <output>
+# outcome: done (it ran cc-parallel done; its end is then), stop (no done, but a STOP file newer than its start; its
+# end is the newest such file), left (neither: it was replaced, or ended some other way; its end is the next launch).
+# Tokens are summed from the transcripts of every session the task's hooks saw ($STATUS/<lane>.sessions), each API
+# message once. Subagents' own transcripts are not counted. status reads all this; it writes nothing.
+# ---------------------------------------------------------------------------------------------------------------
+tokens_of() { # transcript files -> "<input> <cache write> <cache read> <output>"; missing files count 0
+  local f have=()
+  for f in "$@"; do [ -n "$f" ] && [ -f "$f" ] && have+=("$f"); done
+  [ ${#have[@]} -gt 0 ] || { echo "0 0 0 0"; return 0; }
+  awk '
+    function num(u, k) { if (match(u, "\"" k "\":[0-9]+")) return substr(u, RSTART + length(k) + 3, RLENGTH - length(k) - 3) + 0; return 0 }
+    index($0, "\"type\":\"assistant\"") && index($0, "\"usage\":{") {
+      u = $0; while ((i = index(u, "\"usage\":{")) > 0) { last = substr(u, i); u = substr(u, i + 1) }   # the message'"'"'s own, the last
+      id = (match($0, /"id":"msg_[A-Za-z0-9_-]+"/)) ? substr($0, RSTART + 6, RLENGTH - 7) : FILENAME ":" FNR
+      a[id] = num(last, "input_tokens"); b[id] = num(last, "cache_creation_input_tokens")   # a streamed message repeats:
+      c[id] = num(last, "cache_read_input_tokens"); d[id] = num(last, "output_tokens")      # its last line counts
+    }
+    END { for (k in a) { A += a[k]; B += b[k]; C += c[k]; D += d[k] }; printf "%.0f %.0f %.0f %.0f\n", A, B, C, D }' "${have[@]}"
+}
+sprint_transcripts() { # lane -> the transcripts of its current task, one per line
+  if [ -s "$STATUS/$1.sessions" ]; then awk '{ $1 = ""; sub(/^ /, ""); if ($0 != "") print }' "$STATUS/$1.sessions"
+  else session_transcript "$1"; echo; fi   # a task launched before 0.2.15 knows only its last session
+}
+stop_after() { # lane epoch -> the newest STOP file's mtime newer than epoch, or nothing
+  [ -n "$STOP_GLOB" ] || return 0
+  local f m best=0; for f in $(lane_dir "$1")/$STOP_GLOB; do [ -e "$f" ] || continue; m="$(mtime "$f" || echo 0)"; [ "$m" -gt "$2" ] && [ "$m" -gt "$best" ] && best="$m"; done
+  [ "$best" -gt 0 ] && printf '%s' "$best"; return 0
+}
+sprint_open() { # lane -> sets SP_START SP_CODE SP_MODEL SP_MODE; 1 when the lane has no task on record
+  SP_START=""; SP_CODE=""; SP_MODEL=""; SP_MODE=""
+  if [ -s "$STATUS/$1.sprint" ]; then read -r SP_START SP_CODE SP_MODEL SP_MODE _ <"$STATUS/$1.sprint"
+  elif [ -f "$STATUS/$1.code" ]; then   # launched before 0.2.15
+    SP_START="$(mtime "$STATUS/$1.code")"; SP_CODE="$(tr -d '[:space:]' <"$STATUS/$1.code")"; SP_MODEL="$(lane_model "$1")"; SP_MODE="-"
+  fi
+  [ -n "$SP_START" ] && [ -n "$SP_CODE" ]
+}
+sprint_outcome() { # lane -> sets SP_OUT and SP_END for its current task (as it stands now)
+  local dn="" de="" f x
+  for f in "$STATUS/$1.done" "$STATUS/$1.done.used"; do   # the relay renames .done when it arms a follow-on
+    x=""; [ -f "$f" ] && read -r dn x _ <"$f"
+    [ "$x" -ge "$SP_START" ] 2>/dev/null && { [ -z "$de" ] || [ "$x" -gt "$de" ]; } && de="$x"
+  done
+  if [ -n "$de" ]; then SP_OUT="done"; SP_END="$de"
+  elif SP_END="$(stop_after "$1" "$SP_START")" && [ -n "$SP_END" ]; then SP_OUT=stop
+  else SP_OUT=left; SP_END="$(date +%s)"; fi
+}
+sprint_close() { # lane: append its task's line to sprints.log (launch runs it before it starts the next task)
+  sprint_open "$1" || return 0
+  local tk; sprint_outcome "$1"; tk="$(sprint_transcripts "$1" | { mapfile -t ts; tokens_of ${ts[@]+"${ts[@]}"}; })"
+  printf '%s %s %s %s %s %s %s %s\n' "$SP_END" "$1" "$SP_CODE" "${SP_MODEL:--}" "${SP_MODE:--}" "$SP_OUT" "$SP_START" "$tk" >>"$STATUS/sprints.log"
+  rm -f -- "$STATUS/$1.sprint"
+}
+num_str() { awk -v n="$1" 'BEGIN { if (n >= 1e9) printf "%.1fG", n / 1e9; else if (n >= 1e6) printf "%.1fM", n / 1e6; else if (n >= 1e3) printf "%.0fk", n / 1e3; else printf "%d", n }'; }
+dur_str() { local s="${1:-0}"; [ "$s" -ge 0 ] 2>/dev/null || s=0; printf '%dh%02dm' $(( s / 3600 )) $(( s % 3600 / 60 )); }
+status_metrics() { # the sprints section of status
+  local now_s="$1" cut=$(( $1 - METRICS_DAYS * 86400 )) l tk i cw cr o
+  echo "sprints: ended in the last $METRICS_DAYS days, and each lane's current one (tokens: fresh input + cache writes / cache reads / output)"
+  printf '  %-6s %4s %4s %4s %4s  %-9s %-20s %s\n' LANE RAN DONE STOP LEFT "AVG DONE" "AVG TOKENS PER DONE" NOW
+  for l in $LANES; do
+    local hist="0 0 0 0 0 0 0 0" now="-"
+    [ -f "$STATUS/sprints.log" ] && hist="$(awk -v l="$l" -v c="$cut" '$2 == l && $1 >= c {
+        n++; o[$6]++; if ($6 == "done") { t += $1 - $7; i += $8 + $9; r += $10; u += $11 } }
+      END { printf "%d %d %d %d %.0f %.0f %.0f %.0f\n", n, o["done"], o["stop"], o["left"], t, i, r, u }' "$STATUS/sprints.log")"
+    local n dn sp lf t ti tr tu avg="-" avt="-"; read -r n dn sp lf t ti tr tu <<<"$hist"
+    if [ "$dn" -gt 0 ]; then avg="$(dur_str $(( t / dn )))"; avt="$(num_str $(( ti / dn )))/$(num_str $(( tr / dn )))/$(num_str $(( tu / dn )))"; fi
+    if sprint_open "$l"; then
+      sprint_outcome "$l"
+      tk="$(sprint_transcripts "$l" | { mapfile -t ts; tokens_of ${ts[@]+"${ts[@]}"}; })"; read -r i cw cr o <<<"$tk"
+      local end="$SP_END" word="$SP_OUT"; [ "$SP_OUT" = left ] && { end="$now_s"; word=running; }
+      now="$SP_CODE ${SP_MODEL:--} $word $(dur_str $(( end - SP_START ))) $(num_str $(( i + cw )))/$(num_str "$cr")/$(num_str "$o")"
+    fi
+    printf '  %-6s %4s %4s %4s %4s  %-9s %-20s %s\n' "$l" "$n" "$dn" "$sp" "$lf" "$avg" "$avt" "$now"
+  done
+  [ -f "$STATUS/sprints.log" ] || return 0
+  awk -v c="$cut" '$1 >= c { n[$4]++; if ($6 == "done") { d[$4]++; t[$4] += $1 - $7; u[$4] += $11 } }
+    END { for (m in n) { line = line sep m ": " n[m] " ran, " d[m] + 0 " done (" int(100 * d[m] / n[m] + 0.5) "%)";
+            if (d[m] > 0) line = line sprintf(", %dh%02dm and %.0fk output tokens per done", t[m] / d[m] / 3600, (t[m] / d[m]) % 3600 / 60, u[m] / d[m] / 1000)
+            sep = "; " }
+          if (line != "") print "by model: " line }' "$STATUS/sprints.log"
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -629,6 +719,8 @@ cmd_status() {
     note="${note:0:33}"   # padded by characters, not bytes: a label holds "·"
     printf '%-6s %-14s %-6s %-10s %s%*s %s\n' "$l" "$st" "$age" "${cmd:--}" "$note" $(( 34 - ${#note} )) '' "$(lane_dir "$l")"
   done
+  echo
+  status_metrics "$now_s"
   echo
   local rv hb; rv="$(relay_version)"
   if relay_running; then
