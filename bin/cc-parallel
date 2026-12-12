@@ -1456,13 +1456,14 @@ wake_lock() { # a mkdir lock (flock is not on macOS); one that is older than a m
 }
 wake_unlock() { rmdir "$WAKE/pending.lock" 2>/dev/null; return 0; }
 wake_due() { # does pending hold an event that is not quiet?
-  local t l n _p a
+  local t l n _p cut=""
   [ -s "$WAKE/pending" ] || return 1
   while read -r t l n _p; do
     case " $WAKE_QUIET_NAMES " in *" $n "*) continue ;; esac
     case " $WAKE_TRUSTED_QUIET " in
       *" $n "*) if [ "$l" != - ] && lane_trusted "$l"; then   # quiet for a lane that keeps landing, until it has waited long
-                  a="$(iso_age "$t")"; [ -n "$a" ] && [ "$a" -ge "$TRUST_MAX_QUIET" ] && return 0; continue
+                  [ -n "$cut" ] || cut="$(iso_ago "$TRUST_MAX_QUIET")"   # ISO UTC times sort as text
+                  [[ ! $t > $cut ]] && return 0; continue
                 fi ;;
     esac
     return 0
