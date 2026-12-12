@@ -527,6 +527,40 @@ check "metrics: and opens the new one" grep -q ' T1 opus task$' "$MS/status/A.sp
 printf '{"session_id":"s-9","transcript_path":"/tmp/s9.jsonl"}' | CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$MS/status" "$CCP" hook working
 printf '{"session_id":"s-9","transcript_path":"/tmp/s9.jsonl"}' | CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$MS/status" "$CCP" hook idle
 check "metrics: the hooks list each session of the task once" test "$(grep -c '^s-9 /tmp/s9.jsonl$' "$MS/status/A.sessions")" -eq 1
+# plan: one goal split across lanes. Its own state, prompt dir and a tmux session that does not exist (no lane busy).
+PC="$XDG_CONFIG_HOME/cc-parallel/config-plan"; PS="$WORK/plan-state"; PP="$WORK/plan-prompts"; mkdir -p "$PS/status" "$PP"
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$PC"; printf 'STATE_DIR=%q\nPROMPT_DIR=%q\nSESSION=no-such-session\nSTOP_GLOB=plan-stop/STOP.md\n' "$PS" "$PP" >>"$PC"
+pl() { CC_PARALLEL_CONF="$PC" "$CCP" plan "$@"; }
+check "plan: lists no plans at first" bash -c "CC_PARALLEL_CONF='$PC' '$CCP' plan | grep -q '^no plans in'"
+P1="$PS/plans/P1"; mkdir -p "$P1"
+printf '# P1-A1 · first half\n' >"$P1/P1-A1.md"; printf '# P1-A2 · second half\n' >"$P1/P1-A2.md"; printf '# P1-B · other part\n' >"$P1/P1-B.md"
+cat >"$P1/plan.md" <<'EOF'
+# Plan P1: one goal, two lanes
+Prose for people is ignored.
+lane A P1-A1.md opus task touch=src/a/**,tests/a/**
+lane A P1-A2.md opus task touch=src/a/**
+lane B P1-B.md sonnet sprint touch=src/b/**
+EOF
+check "plan check: a plan whose lanes touch different files passes" bash -c "CC_PARALLEL_CONF='$PC' '$CCP' plan check P1 | grep -q 'checks pass'"
+check "plan show: the split, before it goes" bash -c "CC_PARALLEL_CONF='$PC' '$CCP' plan show P1 | grep -Eq '^  B +P1-B.md +sonnet +sprint +planned +src/b/\*\*'"
+P2="$PS/plans/P2"; mkdir -p "$P2"; printf '# P2-A\n' >"$P2/P2-A.md"; printf '# P2-B\n' >"$P2/P2-B.md"
+printf 'lane A P2-A.md opus task touch=src/**\nlane B P2-B.md opus task touch=src/b/x.rs\nlane Q P2-B.md haiku task\nlane C nope.md opus task touch=x\n' >"$P2/plan.md"
+pl check P2 >"$WORK/plan-p2.out" 2>&1; prc=$?
+check "plan check: lanes that may touch the same files refuse the plan, exit 1" bash -c "[ $prc = 1 ] && grep -q 'P2-A.md (lane A) and P2-B.md (lane B) may touch the same files' '$WORK/plan-p2.out'"
+check "plan check: an unknown lane, a model not in MODELS, no touch=, a missing sprint file" bash -c "grep -q 'no lane Q' '$WORK/plan-p2.out' && grep -q \"model 'haiku'\" '$WORK/plan-p2.out' && grep -q 'line 3: no touch=' '$WORK/plan-p2.out' && grep -q \"'nope.md' is not in\" '$WORK/plan-p2.out'"
+check "plan go: a plan that fails its checks queues nothing" bash -c "! CC_PARALLEL_CONF='$PC' '$CCP' plan go P2 2>/dev/null && [ -z \"\$(ls '$PS/relay/inbox' 2>/dev/null)\" ] && [ ! -e '$P2/go' ]"
+mkdir -p "$PS/relay/inbox"; : >"$PS/relay/inbox/B-20260101T000000-00-relay.txt"
+check "plan check: a lane with something waiting in the inbox is not free" bash -c "CC_PARALLEL_CONF='$PC' '$CCP' plan check P1 | grep -q 'lane B has a launch or relay waiting'"
+rm -f "$PS/relay/inbox/B-20260101T000000-00-relay.txt"
+printf 'P0 %s\n' "$(date +%s)" >"$PS/status/A.done"     # lane A's last task landed
+pl go P1 >"$WORK/plan-go.out" 2>&1
+check "plan go: copies the sprint files to PROMPT_DIR" bash -c "cmp -s '$P1/P1-A1.md' '$PP/P1-A1.md' && cmp -s '$P1/P1-B.md' '$PP/P1-B.md'"
+check "plan go: a lane whose task landed gets --after-done; a free lane a plain launch" bash -c "grep -qx 'P1-A1.md opus task [0-9a-f]\{8\} next' '$PS'/relay/inbox/A-*-00-launch.txt && grep -qx 'P1-B.md sonnet sprint [0-9a-f]\{8\}' '$PS'/relay/inbox/B-*-launch.txt"
+check "plan go: a lane's later sprint waits for its done" bash -c "grep -lx 'P1-A2.md opus task [0-9a-f]\{8\} next' '$PS'/relay/inbox/A-*-launch.txt >/dev/null && [ \"\$(ls '$PS'/relay/inbox/*-launch.txt | wc -l)\" -eq 3 ]"
+check "plan go: a plan goes once" bash -c "! CC_PARALLEL_CONF='$PC' '$CCP' plan go P1 2>&1 | grep -q queued"
+mv "$PS/status/A.done" "$PS/status/A.done.used"; printf '%s P1-A1 opus task\n' "$(date +%s)" >"$PS/status/A.sprint"   # as the relay and launch leave it
+check "plan show: each sprint's state once it went" bash -c "CC_PARALLEL_CONF='$PC' '$CCP' plan show P1 | grep -Eq '^  A +P1-A1.md .* running ' && CC_PARALLEL_CONF='$PC' '$CCP' plan show P1 | grep -q '3 sprint(s), 1 running, 2 queued'"
+check "status: one line per plan that went" bash -c "CC_PARALLEL_CONF='$PC' '$CCP' status 2>/dev/null | grep -q '^plan P1: 3 sprint(s), 1 running, 2 queued'"
 mkdir -p "$WORK/gone"; cp "$CCP" "$WORK/gone/cc-parallel"
 wait_for "[ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = bash ]"
 tmux send-keys -t parallel:D "'$WORK/gone/cc-parallel' launch D t1.md opus task" Enter

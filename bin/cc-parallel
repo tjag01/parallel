@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.15"
+VERSION="0.2.16"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -108,6 +108,7 @@ WAKE_RETRIES=6                     # a run that exits non-zero gives its events 
 WAKE_RETRY_BACKOFF=120             # seconds before the first retry; each later one waits twice as long as the one before
 WAKE_RETRY_MAX_GAP=1800            # ... but never longer than this
 RESTORE_SESSIONS="on"              # on: when `up` recreates a lost lane window, resume that lane's Claude Code session in it
+PLAN_MAX_LANES=8                   # a plan may use at most this many lanes
 METRICS_DAYS=30                    # status's sprint metrics count the sprints that ended in the last N days
 
 # shellcheck source=/dev/null
@@ -132,6 +133,7 @@ now() { date -u +%FT%TZ; }
 RELAY="$STATE_DIR/relay"
 STATUS="$STATE_DIR/status"
 WAKE="$STATE_DIR/wake"
+PLANS="$STATE_DIR/plans"
 
 # ---------------------------------------------------------------------------------------------------------------
 # init: write a config and default kickoff templates (never overwriting), and create the lanes' worktrees.
@@ -281,6 +283,10 @@ cmd_up() {
   echo "view: cc-parallel wall   ·   attach: tmux attach -t $SESSION"
 }
 # statusbar: each lane's tmux status line shows only: lane · state · model · sprint · time on it, then the time.
+task_code() { # task file -> its code: the first word of its heading ("# Q905 · ..."), else the file's name
+  local re='^#[ ]*([A-Za-z0-9][A-Za-z0-9_.-]*)( |:|·)' first; first="$(first_line "$1")"
+  if [[ $first =~ $re ]]; then printf '%s' "${BASH_REMATCH[1]}"; else basename -- "$1" .md; fi
+}
 label_model() { local v="MODEL_LABEL_$1"; printf '%s' "${!v:-$1}"; }
 sprint_name() { # task file -> "Q391 AND-DEVICE-1" (its first heading up to the colon, without "Sprint"/"·")
   local t; t="$(first_line "$1")"
@@ -464,9 +470,7 @@ cmd_launch() {
   fi
   local tpl="$CONF_DIR/kickoff/$mode.txt"
   [ -f "$tpl" ] || { write_default_kickoffs; [ -f "$tpl" ] || die "launch: no kickoff template $tpl"; }
-  local code="" re='^#[ ]*([A-Za-z0-9][A-Za-z0-9_.-]*)( |:|·)' first; first="$(first_line "$path")"
-  [[ $first =~ $re ]] && code="${BASH_REMATCH[1]}"
-  [ -n "$code" ] || code="$(basename -- "$file" .md)"
+  local code; code="$(task_code "$path")"
   local prompt; prompt="$(<"$tpl")"
   prompt="${prompt//\{path\}/$path}"; prompt="${prompt//\{file\}/$file}"
   prompt="${prompt//\{lane\}/$lane}"; prompt="${prompt//\{code\}/$code}"
@@ -648,7 +652,7 @@ sprint_outcome() { # lane -> sets SP_OUT and SP_END for its current task (as it 
   local dn="" de="" f x
   for f in "$STATUS/$1.done" "$STATUS/$1.done.used"; do   # the relay renames .done when it arms a follow-on
     x=""; [ -f "$f" ] && read -r dn x _ <"$f"
-    [ "$x" -ge "$SP_START" ] 2>/dev/null && { [ -z "$de" ] || [ "$x" -gt "$de" ]; } && de="$x"
+    [ "$x" -gt "$SP_START" ] 2>/dev/null && { [ -z "$de" ] || [ "$x" -gt "$de" ]; } && de="$x"
   done
   if [ -n "$de" ]; then SP_OUT="done"; SP_END="$de"
   elif SP_END="$(stop_after "$1" "$SP_START")" && [ -n "$SP_END" ]; then SP_OUT=stop
@@ -690,6 +694,129 @@ status_metrics() { # the sprints section of status
 }
 
 # ---------------------------------------------------------------------------------------------------------------
+# plan: one goal split across lanes (docs/PLANS.md). A plan is a directory $PLANS/<code>/ holding plan.md and its
+# sprint files. Lines of plan.md that start with "lane" are the plan; everything else is for people:
+#   lane <LANE> <sprint file> <model> <mode> touch=<glob>[,<glob>...]
+# Several lines for one lane run one after another (each after the last ran cc-parallel done). Lanes that run at the
+# same time must not touch the same files: overlapping touch= globs refuse the plan.
+#   plan                list the plans
+#   plan show CODE      the split, and each sprint's state once it is launched
+#   plan check CODE     refuse a plan that cannot run as written (exit 1)
+#   plan go CODE        copy its sprint files to PROMPT_DIR and queue them through the inbox; nothing else launches
+# ---------------------------------------------------------------------------------------------------------------
+plan_dir() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "plan: bad plan code '$1'"; printf '%s' "$PLANS/$1"; }
+plan_lines() { # plan.md -> its lane lines, one per row: lane file model mode touch-globs (comma separated)
+  awk '$1 == "lane" { t = ""; for (i = 6; i <= NF; i++) if ($i ~ /^touch=/) t = substr($i, 7); print $2, $3, $4, $5, (t == "" ? "-" : t) }' "$1"
+}
+glob_prefix() { local g="$1"; g="${g%%[\*\?\[]*}"; printf '%s' "${g#./}"; }   # the literal start of a glob
+globs_overlap() { # "a,b" "c,d" -> 0 when any two may name the same file (by literal prefix: errs towards overlap)
+  local x y px py; local IFS=,
+  for x in $1; do for y in $2; do
+    px="$(glob_prefix "$x")"; py="$(glob_prefix "$y")"
+    case "$px" in "$py"*) return 0 ;; esac; case "$py" in "$px"*) return 0 ;; esac
+  done; done; return 1
+}
+lane_free() { # lane -> 0 when a plan may start on it now; otherwise 1 and why on stdout
+  local st="" c p pats
+  compgen -G "$RELAY/inbox/$1-*.txt" >/dev/null && { echo "lane $1 has a launch or relay waiting in the inbox"; return 1; }
+  [ -f "$STATUS/$1.done" ] && return 0   # its task landed: a launch --after-done replaces it
+  lane_stopped "$1" && { echo "lane $1 is stopped (a STOP waits for a ruling)"; return 1; }
+  c=""; [ -n "$(win "$1")" ] && c="$(tmux display-message -p -t "$(win "$1")" '#{pane_current_command}' 2>/dev/null)"
+  read -r -a pats <<<"$CC_PROCS"
+  # shellcheck disable=SC2254  # each entry is a glob
+  for p in "${pats[@]}"; do case "$c" in $p) ;; *) continue ;; esac; { [ -f "$STATUS/$1" ] && read -r st _ <"$STATUS/$1"; echo "lane $1 is running Claude Code (${st:-busy}) and has not run cc-parallel done"; return 1; }; done
+  return 0
+}
+plan_check() { # code -> prints every problem; 0 when none
+  local d; d="$(plan_dir "$1")"; [ -f "$d/plan.md" ] || { echo "no plan $1 ($d/plan.md)"; return 1; }
+  local bad=0 n=0 l f m mo t seen="" lanes=() files=() touches=() i j why
+  while read -r l f m mo t; do
+    n=$((n + 1))
+    is_lane "$l" || { echo "line $n: no lane $l (lanes: $LANES)"; bad=1; }
+    [[ $f =~ ^[A-Za-z0-9_.-]+$ ]] && [ -f "$d/$f" ] || { echo "line $n: sprint file '$f' is not in $d"; bad=1; }
+    case " $MODELS " in *" $m "*) ;; *) echo "line $n: model '$m' is not one of: $MODELS"; bad=1 ;; esac
+    [[ $mo =~ ^(task|sprint|ground|resume)$ ]] || { echo "line $n: mode '$mo' is not task, sprint, ground or resume"; bad=1; }
+    [ "$t" != - ] || { echo "line $n: no touch= globs (say which files the sprint may change)"; bad=1; }
+    if [ -f "$PROMPT_DIR/$f" ] && [ -f "$d/$f" ] && ! cmp -s "$PROMPT_DIR/$f" "$d/$f"; then echo "line $n: $PROMPT_DIR/$f exists and differs"; bad=1; fi
+    case " $seen " in *" $l "*) ;; *) seen="$seen $l" ;; esac
+    lanes+=("$l"); files+=("$f"); touches+=("$t")
+  done < <(plan_lines "$d/plan.md")
+  [ "$n" -gt 0 ] || { echo "plan.md has no lane lines (lane <LANE> <file> <model> <mode> touch=<globs>)"; return 1; }
+  # shellcheck disable=SC2086
+  set -- $seen; [ "$#" -le "$PLAN_MAX_LANES" ] || { echo "it uses $# lanes; PLAN_MAX_LANES is $PLAN_MAX_LANES"; bad=1; }
+  for ((i = 0; i < ${#lanes[@]}; i++)); do for ((j = i + 1; j < ${#lanes[@]}; j++)); do
+    [ "${lanes[$i]}" = "${lanes[$j]}" ] && continue    # one lane runs its sprints one after another
+    globs_overlap "${touches[$i]}" "${touches[$j]}" && { echo "${files[$i]} (lane ${lanes[$i]}) and ${files[$j]} (lane ${lanes[$j]}) may touch the same files: ${touches[$i]} / ${touches[$j]}"; bad=1; }
+  done; done
+  if [ ! -f "$d/go" ]; then for l in $seen; do is_lane "$l" && { why="$(lane_free "$l")" || { echo "$why"; bad=1; }; }; done; fi
+  return "$bad"
+}
+plan_sprint_state() { # lane code since -> queued | running | done | stop | left (the newest task with that code)
+  local r=""
+  [ -f "$STATUS/sprints.log" ] && r="$(awk -v l="$1" -v c="$2" -v s="$3" '$2 == l && $3 == c && $7 >= s { o = $6 } END { print o }' "$STATUS/sprints.log")"
+  if sprint_open "$1" && [ "$SP_CODE" = "$2" ] && [ "$SP_START" -ge "$3" ]; then
+    sprint_outcome "$1"; case "$SP_OUT" in left) r=running ;; *) r="$SP_OUT" ;; esac
+  fi
+  printf '%s' "${r:-queued}"
+}
+plan_summary() { # code -> "n sprints on lanes ...: a done, b running, ..." (for status and show)
+  local d="$PLANS/$1" since l f m mo t st out="" n=0; declare -A cnt=()
+  read -r since _ <"$d/go"
+  while read -r l f m mo t; do n=$((n + 1)); st="$(plan_sprint_state "$l" "$(task_code "$d/$f")" "$since")"; cnt[$st]=$(( ${cnt[$st]:-0} + 1 )); done < <(plan_lines "$d/plan.md")
+  for st in "done" running stop left queued; do [ -n "${cnt[$st]:-}" ] && out="$out, ${cnt[$st]} $st"; done
+  printf '%s sprint(s)%s' "$n" "$out"
+}
+cmd_plan() {
+  local sub="${1:-list}" code="${2:-}" d
+  case "$sub" in
+    list)
+      local any=0 p
+      for p in "$PLANS"/*/plan.md; do
+        [ -e "$p" ] || continue; any=1; d="$(dirname -- "$p")"; code="$(basename -- "$d")"
+        if [ -f "$d/go" ]; then printf '%-16s %s\n' "$code" "went $(age_str $(( $(date +%s) - $(cut -d' ' -f1 <"$d/go") ))) ago: $(plan_summary "$code")"
+        else printf '%-16s %s\n' "$code" "not started (cc-parallel plan show $code)"; fi
+      done
+      [ "$any" = 1 ] || echo "no plans in $PLANS"; return 0 ;;
+    show)
+      [ -n "$code" ] || die "plan: usage: cc-parallel plan show CODE"; d="$(plan_dir "$code")"
+      [ -f "$d/plan.md" ] || die "plan: no plan $code ($d/plan.md)"
+      local since="" l f m mo t c
+      [ -f "$d/go" ] && read -r since _ <"$d/go"
+      echo "plan $code ($d)"
+      printf '  %-6s %-28s %-8s %-7s %-10s %s\n' LANE SPRINT MODEL MODE STATE TOUCHES
+      while read -r l f m mo t; do
+        c="-"; [ -f "$d/$f" ] && c="$(task_code "$d/$f")"
+        printf '  %-6s %-28s %-8s %-7s %-10s %s\n' "$l" "$f" "$m" "$mo" "$([ -n "$since" ] && plan_sprint_state "$l" "$c" "$since" || echo planned)" "$t"
+      done < <(plan_lines "$d/plan.md")
+      if [ -n "$since" ]; then echo "went $(age_str $(( $(date +%s) - since ))) ago: $(plan_summary "$code")"
+      elif plan_check "$code" >/dev/null; then echo "checks pass: cc-parallel plan go $code queues it"
+      else echo "it cannot go yet:"; plan_check "$code" | sed 's/^/  /'; fi
+      return 0 ;;
+    check)
+      [ -n "$code" ] || die "plan: usage: cc-parallel plan check CODE"
+      if plan_check "$code"; then echo "plan $code: checks pass"; else return 1; fi ;;
+    go)
+      [ -n "$code" ] || die "plan: usage: cc-parallel plan go CODE"; d="$(plan_dir "$code")"
+      [ -f "$d/go" ] && die "plan: $code already went ($(cut -d' ' -f2- <"$d/go"))"
+      local why; why="$(plan_check "$code")" || { printf '%s\n' "$why" >&2; die "plan: $code does not go; nothing was queued"; }
+      local l f m mo t first="" ex line out=() q
+      while read -r l f m mo t; do [ -f "$PROMPT_DIR/$f" ] || cp -- "$d/$f" "$PROMPT_DIR/$f" || die "plan: cannot copy $f to $PROMPT_DIR"; done < <(plan_lines "$d/plan.md")
+      printf '%s %s\n' "$(date +%s)" "$(now)" >"$d/go"
+      while read -r l f m mo t; do
+        # The first sprint of a lane: --after-done when the lane's last task landed (that also uses up its done, so the
+        # lane's next sprint cannot fire on it); a plain launch when the lane is at a shell. Later ones: --after-done.
+        ex=""; case " $first " in *" $l "*) ex=next ;; *) first="$first $l"; [ -f "$STATUS/$l.done" ] && ex=next ;; esac
+        line="$f $m $mo $(sha8 "$PROMPT_DIR/$f")${ex:+ $ex}"
+        q="$(inbox_put "$l" launch "$line")" || die "plan: could not write to $RELAY/inbox (queued so far: ${out[*]:-none})"
+        out+=("$q"); echo "queued lane $l: $f ($m, $mo${ex:+, after the lane runs cc-parallel done})"
+      done < <(plan_lines "$d/plan.md")
+      printf '%s\n' "${out[@]}" >>"$d/go"
+      echo "plan $code went: cc-parallel plan show $code" ;;
+    *) die "plan: usage: cc-parallel plan [list | show CODE | check CODE | go CODE]" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------------------------------------------
 # status: one line per lane, then the relay, the hold, the inbox, recent rejects and the wake. Read-only: it changes
 # no file and types into no window, so it is safe to run at any time, from anywhere, as often as you like.
 # ---------------------------------------------------------------------------------------------------------------
@@ -721,6 +848,7 @@ cmd_status() {
   done
   echo
   status_metrics "$now_s"
+  local pg; for pg in "$PLANS"/*/go; do [ -e "$pg" ] || continue; pg="$(basename -- "$(dirname -- "$pg")")"; echo "plan $pg: $(plan_summary "$pg")"; done
   echo
   local rv hb; rv="$(relay_version)"
   if relay_running; then
@@ -1450,6 +1578,8 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          and why, recent rejects and the wake (read-only)
   cc-parallel doctor                     check tools, config, the lanes' hooks, the relay, inbox, hold file and wake
                                          without touching the lanes (read-only; exit 1 when a check fails)
+  cc-parallel plan [show|check|go CODE]  one goal split across lanes: list, show, check or queue a plan in
+                                         $PLANS/CODE (docs/PLANS.md)
   cc-parallel send LANE FILE             relay: type "read FILE and follow it" into a lane's running session
   cc-parallel queue LANE FILE [MODEL] [MODE] [--exit|--after-done]   relay: launch FILE in a lane once it is free
                                          (--after-done: once the lane's current task runs "cc-parallel done")
@@ -1477,6 +1607,7 @@ case "$sub" in
   restore) cmd_restore "$@" ;;
   hook) cmd_hook "$@" ;;
   status) cmd_status "$@" ;;
+  plan) cmd_plan "$@" ;;
   doctor) cmd_doctor "$@" ;;
   done) cmd_done "$@" ;;
   gc) cmd_gc "$@" ;;

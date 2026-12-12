@@ -158,6 +158,14 @@ cc-parallel queue B next-task.md opus sprint --after-done
 The kickoff templates tell each agent to run `cc-parallel done` as its last action, but only when its task has fully
 landed. A lane that stops for a decision never runs it, so its follow-on waits for you.
 
+Split one goal across several lanes as a plan, check that no two lanes touch the same files, then queue it all at
+once ([docs/PLANS.md](docs/PLANS.md)):
+
+```
+cc-parallel plan show Q910
+cc-parallel plan go Q910
+```
+
 Hand a running lane a follow-up file (a review, a ruling, a correction):
 
 ```
@@ -198,6 +206,7 @@ change:
 | `LAUNCH_SETTINGS_EXTRA` | empty | JSON object members, without the braces, put first in the `--settings` each launch passes, e.g. `'"enabledPlugins":{"some-plugin@marketplace":false}'` to turn a plugin off for lanes only. Empty: the settings are only the hooks. |
 | `ON_CHANGE` | empty | A command to run when a lane turns idle or waiting. `init` writes an example for your system: `notify-send` on Linux, `osascript` on macOS, a beep on WSL. |
 | `CC_PROCS` | `claude` and a version number | What tmux calls a pane while Claude Code runs in it (globs). The relay types into a lane only when its pane matches. |
+| `PLAN_MAX_LANES` | `8` | A plan may use at most this many lanes. |
 | `METRICS_DAYS` | `30` | `status` counts the sprints that ended in the last N days. |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. |
 | `LANE_DIR_<X>` | — | Put one lane anywhere. |

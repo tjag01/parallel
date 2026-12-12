@@ -2,6 +2,15 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.16 (12 Dec 2026)
+
+- **Plans: one goal split across lanes.** A plan is a directory `$STATE_DIR/plans/<CODE>/` with `plan.md` (lines
+  `lane <LANE> <file> <model> <mode> touch=<globs>`) and its sprint files. `cc-parallel plan check` refuses a plan
+  whose lanes may touch the same files, that names an unknown lane or a model outside `MODELS`, uses more than
+  `PLAN_MAX_LANES` lanes, or needs a lane that is not free. `plan go` copies the sprint files to `PROMPT_DIR` and
+  queues them through the inbox (a lane's later sprints `--after-done`), so the relay's rules all hold; it goes once.
+  `plan show` and `status` give each sprint's state. Nothing launches without `plan go`. docs/PLANS.md.
+
 ## 0.2.15 (12 Dec 2026)
 
 - **Sprint metrics in `cc-parallel status`.** A table per lane: the tasks that ended in the last `METRICS_DAYS` (30)
