@@ -224,6 +224,10 @@ risk, and give your task files hard limits, for example "never delete", "no netw
 anything unexpected". [docs/SUPERVISOR.md](docs/SUPERVISOR.md) describes the discipline that kept this safe in
 practice.
 
+A safer way to run lanes with few prompts is Claude Code's auto mode (`CLAUDE_FLAGS="--permission-mode auto"`),
+with your hard rules written as `permissions.deny` and `autoMode` rules in `LAUNCH_SETTINGS_EXTRA`.
+[docs/GUARDRAILS.md](docs/GUARDRAILS.md) shows how, and how to move long grounding files into skills.
+
 ## How it compares
 
 Running agents in parallel worktrees is a well-trodden idea, and Parallel borrows from the tools that made it popular:

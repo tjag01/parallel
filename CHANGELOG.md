@@ -12,6 +12,8 @@ Earlier versions are described in their commit messages (`git log`).
   hooks list every session of a task in `status/<lane>.sessions`, so a `/clear` or a resume is counted too. Tokens
   are read from those sessions' transcripts, each API message once. `status` still writes nothing. A task launched
   before this version counts only its last session.
+- **docs/GUARDRAILS.md:** running lanes in Claude Code's auto mode with the hard rules as `permissions.deny` and
+  `autoMode` rules through `LAUNCH_SETTINGS_EXTRA`, and moving long grounding files into skills. Docs only.
 
 ## 0.2.14 (12 Dec 2026)
 

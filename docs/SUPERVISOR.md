@@ -66,7 +66,8 @@ option 1; if Y, stop again". That way one ruling covers the likely outcomes and 
 ## 6. Hard limits belong in every kickoff
 
 If you run lanes unattended, the kickoff templates are where you put the rules that must hold whatever the task
-says. Examples from the original project:
+says. Rules that settings can express (commands never to run, actions to block even when asked) are firmer
+there than in a kickoff, which compaction can drop: [GUARDRAILS.md](GUARDRAILS.md) shows them as auto mode rules. Examples from the original project:
 
 - never delete files (move them aside instead);
 - never touch the development database, and never plug a hardware key in;
