@@ -565,7 +565,8 @@ check "status: one line per plan that went" bash -c "CC_PARALLEL_CONF='$PC' '$CC
 cat >"$WORK/fake-planner" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$@" >"$HOME/planner-args"; cat >"$HOME/planner-stdin"
-while [ $# -gt 0 ]; do [ "$1" = --add-dir ] && d="$2"; shift; done
+d=""; while [ $# -gt 0 ]; do [ "$1" = --add-dir ] && [ -z "$d" ] && d="$2"; shift; done
+if grep -q 'closing report of cc-parallel plan P1' "$HOME/planner-stdin"; then printf '# P1 report\n' >"$d/P1_REPORT.md"; exit 0; fi
 printf '# G1-C · part one\n' >"$d/G1-C.md"; printf '# G1-D · part two\n' >"$d/G1-D.md"
 printf '# Plan G1: two parts\nlane C G1-C.md opus task touch=one/**\nlane D G1-D.md opus task touch=two/**\n' >"$d/plan.md"
 EOF
@@ -579,6 +580,23 @@ check "plan new: the planner is told the free lanes and the busy ones" bash -c "
 check "plan new: the planner runs headless on PLAN_MODEL, allowed to write only the plan's directory" bash -c "grep -qx -- '-p' '$HOME/planner-args' && grep -A1 -x -- '--model' '$HOME/planner-args' | grep -qx opus && grep -A1 -x -- '--permission-mode' '$HOME/planner-args' | grep -qx dontAsk && grep -qx 'Read,Grep,Glob,Edit(/$PS/plans/G1/\*\*),Write(/$PS/plans/G1/\*\*)' '$HOME/planner-args'"
 check "plan new: launches nothing" test "$(ls "$PS"/relay/inbox/*.txt | wc -l)" -eq "$n_inbox"
 check "plan new: never writes over a plan" bash -c "! CC_PARALLEL_CONF='$PC2' '$CCP' plan new GOAL_G1.md 2>/dev/null"
+# A plan whose every sprint landed is finished: the relay logs it, gives the wake a PLAN_DONE event, and starts the
+# closing round, which writes the plan's report.
+read -r p1since _ <"$PS/plans/P1/go"; rm -f "$PS/status/A.sprint"
+{ printf '%s A P1-A1 opus task done %s 0 0 0 0\n' $((p1since + 5)) $((p1since + 1))
+  printf '%s A P1-A2 opus task done %s 0 0 0 0\n' $((p1since + 9)) $((p1since + 5)); } >>"$PS/status/sprints.log"
+PC3="$XDG_CONFIG_HOME/cc-parallel/config-plan3"; cp "$PC2" "$PC3"; printf 'PLAN_REPORT=off\nWAKE_CMD=true\n' >>"$PC3"
+CC_PARALLEL_CONF="$PC3" "$CCP" plan watch
+check "plan watch: a plan with a sprint still queued is not finished" test ! -e "$PS/plans/P1/finished"
+printf '%s B P1-B sonnet sprint left %s 0 0 0 0\n' $((p1since + 9)) $((p1since + 2)) >>"$PS/status/sprints.log"
+CC_PARALLEL_CONF="$PC3" "$CCP" plan watch
+check "plan watch: once every sprint landed, the plan is finished and the relay log says so" bash -c "[ -e '$PS/plans/P1/finished' ] && grep -q 'PLAN P1 finished: 3 sprint(s), 2 done, 1 left' '$PS/relay/log/relay.log'"
+check "plan watch: the wake gets a PLAN_DONE event" grep -q "EVENT - PLAN_DONE $PS/plans/P1" "$PS/relay/log/wake.log"
+CC_PARALLEL_CONF="$PC3" "$CCP" plan watch
+check "plan watch: a plan finishes once" test "$(grep -c 'PLAN P1 finished' "$PS/relay/log/relay.log")" -eq 1
+CC_PARALLEL_CONF="$PC2" "$CCP" plan close P1 >"$WORK/plan-close.out" 2>&1
+check "plan close: the closing round writes the plan's report" bash -c "[ -f '$PS/plans/P1/P1_REPORT.md' ] && grep -q 'P1-A2 (P1-A2.md): lane A, .*, done' '$PS/plans/P1/close-prompt.txt'"
+check "plan close: it may write only the report" grep -qx "Read,Grep,Glob,Bash(git log \*),Bash(git show \*),Write(/$PS/plans/P1/P1_REPORT.md)" "$HOME/planner-args"
 mkdir -p "$WORK/gone"; cp "$CCP" "$WORK/gone/cc-parallel"
 wait_for "[ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = bash ]"
 tmux send-keys -t parallel:D "'$WORK/gone/cc-parallel' launch D t1.md opus task" Enter

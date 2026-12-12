@@ -110,6 +110,7 @@ WAKE_RETRY_MAX_GAP=1800            # ... but never longer than this
 RESTORE_SESSIONS="on"              # on: when `up` recreates a lost lane window, resume that lane's Claude Code session in it
 PLAN_MAX_LANES=8                   # a plan may use at most this many lanes
 PLAN_MODEL="opus"                  # the model of the planner round (plan new) and the closing round
+PLAN_REPORT="on"                   # on: when every sprint of a plan has landed, the relay starts its closing round (plan close)
 PLAN_TIMEOUT=1800                  # a planner or closing round is stopped after this many seconds
 METRICS_DAYS=30                    # status's sprint metrics count the sprints that ended in the last N days
 
@@ -706,6 +707,8 @@ status_metrics() { # the sprints section of status
 #   plan show CODE      the split, and each sprint's state once it is launched
 #   plan check CODE     refuse a plan that cannot run as written (exit 1)
 #   plan go CODE        copy its sprint files to PROMPT_DIR and queue them through the inbox; nothing else launches
+#   plan close CODE     a headless closing round merges the sprints' reports into <CODE>_REPORT.md (the relay starts
+#                       it, PLAN_REPORT, when every sprint has landed; the wake then gets a PLAN_DONE event)
 # ---------------------------------------------------------------------------------------------------------------
 plan_dir() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "plan: bad plan code '$1'"; printf '%s' "$PLANS/$1"; }
 plan_lines() { # plan.md -> its lane lines, one per row: lane file model mode touch-globs (comma separated)
@@ -828,6 +831,66 @@ plan_new() { # GOAL file in PROMPT_DIR -> a planner round writes $PLANS/<code>/ 
   [ -f "$d/plan.md" ] || { echo "plan $code: the planner wrote no plan.md (see $d/planner.log)" >&2; return 1; }
   cmd_plan show "$code"
 }
+write_close_prompt() { # the closing round's prompt template, once; edit it in $CONF_DIR/plan-close-prompt.txt
+  local f="$CONF_DIR/plan-close-prompt.txt"; [ -f "$f" ] && return 0
+  cat >"$f" <<'EOF'
+You are writing the closing report of cc-parallel plan {code}. Its goal is {goal}; the plan is {dir}/plan.md.
+Its sprints, with the lane each ran in, that lane's directory and how it ended:
+{sprints}
+
+For each sprint, find its report (search {prompts} and the lane's directory for files naming the sprint's code)
+and its commits (git log in the lane's directory). Then write {dir}/{code}_REPORT.md and nothing else:
+1. One paragraph: is the goal met, and what is left.
+2. Deviations, STOPs, refuted predictions and anything unverified, from every lane, first.
+3. Per sprint: what landed (commits), the tests it says it ran and their result, open items.
+Cite the report file and commit for every claim. Do not edit the repository, run builds, commit or push, and do
+not propose next sprints.
+EOF
+}
+plan_close() { # code: a headless closing round reads each sprint's report and writes $PLANS/<code>/<code>_REPORT.md
+  local code="${1:-}" d since l f m mo t c sp="" prompt rc
+  [ -n "$code" ] || die "plan: usage: cc-parallel plan close CODE"; d="$(plan_dir "$code")"
+  [ -f "$d/go" ] || die "plan: $code has not gone"
+  need_repo; read -r since _ <"$d/go"
+  while read -r l f m mo t; do c="$(task_code "$d/$f")"; sp="$sp
+- $c ($f): lane $l, $(lane_dir "$l"), $(plan_sprint_state "$l" "$c" "$since")"; done < <(plan_lines "$d/plan.md")
+  local said=""; while machine_hold; do [ -n "$said" ] || { echo "plan: waiting, $HOLD_WHY"; said=1; }; sleep "$POLL"; done
+  write_close_prompt; prompt="$(<"$CONF_DIR/plan-close-prompt.txt")"
+  prompt="${prompt//\{code\}/$code}"; prompt="${prompt//\{dir\}/$d}"; prompt="${prompt//\{prompts\}/$PROMPT_DIR}"
+  prompt="${prompt//\{goal\}/$([ -f "$d/goal.md" ] && echo "$d/goal.md" || echo "in plan.md")}"; prompt="${prompt//\{sprints\}/${sp#$'\n'}}"
+  printf '%s\n' "$prompt" >"$d/close-prompt.txt"
+  local dirs=() x; for l in $LANES; do x="$(lane_dir "$l")"; [ -d "$x" ] && [ "$x" != "$REPO" ] && dirs+=(--add-dir "$x"); done
+  echo "plan $code: closing round ($PLAN_MODEL), writing only $d/${code}_REPORT.md"
+  ( cd "$REPO" && run_timeout "$PLAN_TIMEOUT" bash -c '"$@" <"$0"' "$d/close-prompt.txt" "$CLAUDE_BIN" -p --model "$PLAN_MODEL" \
+      --permission-mode dontAsk --add-dir "$d" --add-dir "$PROMPT_DIR" ${dirs[@]+"${dirs[@]}"} \
+      --allowedTools "Read,Grep,Glob,Bash(git log *),Bash(git show *),Write(/$d/${code}_REPORT.md)" >"$d/close.log" 2>&1 )
+  rc=$?; [ "$rc" = 0 ] && [ -f "$d/${code}_REPORT.md" ] || { echo "plan $code: the closing round wrote no report (rc=$rc; see $d/close.log)" >&2; return 1; }
+  echo "plan $code: $d/${code}_REPORT.md"
+}
+plan_watch() { # the relay, now and then: a plan whose every sprint landed (done, or left for another) is finished
+  local g d code since l f m mo t st left fin
+  for g in "$PLANS"/*/go; do
+    [ -e "$g" ] || continue; d="$(dirname -- "$g")"; code="$(basename -- "$d")"
+    [ -e "$d/finished" ] && continue
+    read -r since _ <"$g"; left=0; fin=0
+    while read -r l f m mo t; do
+      st="$(plan_sprint_state "$l" "$(task_code "$d/$f")" "$since")"
+      case "$st" in done|left) fin=$((fin + 1)) ;; *) left=$((left + 1)) ;; esac
+    done < <(plan_lines "$d/plan.md")
+    [ "$left" = 0 ] && [ "$fin" -gt 0 ] || continue
+    printf '%s %s\n' "$(date +%s)" "$(now)" >"$d/finished"
+    printf '%s PLAN %s finished: %s\n' "$(now)" "$code" "$(plan_summary "$code")" >>"$RELAY/log/relay.log"
+    if [ -n "$WAKE_CMD" ] && wake_lock; then
+      printf '%s - PLAN_DONE %s\n' "$(now)" "$d" >>"$WAKE/pending"; wlog "EVENT - PLAN_DONE $d"; wake_unlock
+      wake_scan ""   # starts a batch for it
+    fi
+    if [ "${PLAN_REPORT,,}" = on ]; then
+      if command -v setsid >/dev/null 2>&1; then setsid -f "$SELF" plan close "$code" </dev/null >>"$d/close-run.log" 2>&1
+      else nohup "$SELF" plan close "$code" </dev/null >>"$d/close-run.log" 2>&1 & fi
+    fi
+  done
+  return 0
+}
 cmd_plan() {
   local sub="${1:-list}" code="${2:-}" d
   case "$sub" in
@@ -875,7 +938,9 @@ cmd_plan() {
       printf '%s\n' "${out[@]}" >>"$d/go"
       echo "plan $code went: cc-parallel plan show $code" ;;
     new) plan_new "$code" ;;
-    *) die "plan: usage: cc-parallel plan [list | new GOAL | show CODE | check CODE | go CODE]" ;;
+    close) plan_close "$code" ;;
+    watch) mkdir -p "$RELAY/log" "$WAKE"; plan_watch ;;   # what the relay runs now and then
+    *) die "plan: usage: cc-parallel plan [list | new GOAL | show CODE | check CODE | go CODE | close CODE]" ;;
   esac
 }
 
@@ -1351,6 +1416,7 @@ cmd_relay() {
       log "GC start (free $(free_gb) GB)"; cmd_gc 2>&1 | while IFS= read -r line; do log "$line"; done; log "GC end (free $(free_gb) GB)"; GC_DUE=0
     fi
     for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] || continue; handle "$(basename -- "$p")"; done
+    [ $((n % 6)) -eq 3 ] && plan_watch
     now >"$RELAY/log/heartbeat"
     n=$((n + 1)); sleep "$POLL"
   done

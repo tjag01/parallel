@@ -14,6 +14,9 @@ Earlier versions are described in their commit messages (`git log`).
   plan and its sprint files, told which lanes are free. It runs with `--permission-mode dontAsk`, allowed only to
   read and to write the plan's own directory, waits while `HOLD_FILE` holds, stops after `PLAN_TIMEOUT`, and
   launches nothing.
+- **A finished plan reports itself.** When every sprint of a plan has landed, the relay logs `PLAN <CODE> finished`,
+  gives the wake a `PLAN_DONE` event, and (`PLAN_REPORT="on"`) starts `cc-parallel plan close`: a headless closing
+  round that merges the sprints' reports and commits into `<CODE>_REPORT.md`, allowed to write only that file.
 
 ## 0.2.15 (12 Dec 2026)
 

@@ -82,3 +82,20 @@ repository, run commands, commit or push. It stops after `PLAN_TIMEOUT` (1800) s
 writes over an existing plan.
 
 Read the plan and its sprint files before `plan go`: the planner proposes, you (or the supervisor) approve.
+
+## When a plan finishes
+
+Every minute or so the relay looks at each plan that went. Once every sprint has landed (`done`, or `left` for a
+later task), the plan is finished, once:
+
+- the relay log says `PLAN <CODE> finished: ...`, and the plan directory gets a `finished` marker;
+- with `WAKE_CMD` set, the wake gets a `PLAN_DONE` event whose path is the plan's directory;
+- with `PLAN_REPORT="on"` (the default), the relay starts `cc-parallel plan close <CODE>` detached: a headless
+  closing round on `PLAN_MODEL` that finds each sprint's report (in `PROMPT_DIR` and the lanes' directories) and its
+  commits, and writes `<CODE>_REPORT.md` in the plan's directory: deviations and STOPs first, then per sprint what
+  landed and what is left. It may read, run `git log` and `git show`, and write that one file; nothing else. Its
+  prompt is `$CONF_DIR/plan-close-prompt.txt`.
+
+A plan with a sprint that stopped is not finished: the STOP waits for a ruling as any lane's does, and the plan
+finishes once that sprint lands. Run `plan close <CODE>` by hand for a report at any time.
+

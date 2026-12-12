@@ -162,6 +162,7 @@ Split one goal across several lanes as a plan, check that no two lanes touch the
 once ([docs/PLANS.md](docs/PLANS.md)):
 
 ```
+cc-parallel plan new GOAL_Q910.md   # optional: a planner round writes the plan for you to read
 cc-parallel plan show Q910
 cc-parallel plan go Q910
 ```
@@ -207,6 +208,9 @@ change:
 | `ON_CHANGE` | empty | A command to run when a lane turns idle or waiting. `init` writes an example for your system: `notify-send` on Linux, `osascript` on macOS, a beep on WSL. |
 | `CC_PROCS` | `claude` and a version number | What tmux calls a pane while Claude Code runs in it (globs). The relay types into a lane only when its pane matches. |
 | `PLAN_MAX_LANES` | `8` | A plan may use at most this many lanes. |
+| `PLAN_MODEL` | `opus` | The model of a plan's planner round (`plan new`) and closing round (`plan close`). |
+| `PLAN_TIMEOUT` | `1800` | Seconds before a planner or closing round is stopped. |
+| `PLAN_REPORT` | `on` | `on`: when every sprint of a plan has landed, the relay starts its closing round, which writes the plan's report. |
 | `METRICS_DAYS` | `30` | `status` counts the sprints that ended in the last N days. |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. |
 | `LANE_DIR_<X>` | — | Put one lane anywhere. |
