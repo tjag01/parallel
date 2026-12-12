@@ -32,7 +32,13 @@ One bash script (`cc-parallel`), tmux and git. No daemon, no account, no network
 - **State from hooks:** each launch passes Claude Code hooks through `--settings`, nothing written into your
   settings files. Each lane reports `working`, `waiting` (Claude Code needs you), `idle` (its turn is over) or
   `ended`.
-  - `cc-parallel status` shows all lanes at a glance.
+  - `cc-parallel status` shows all lanes at a glance (state, how long, pane, task), then the relay (version, last
+    poll), the machine hold, each launch waiting in the inbox with the relay's reason for holding it, the last
+    rejects with why, and the wake (queued events, a running batch, the last run). It only reads.
+  - `cc-parallel doctor` checks the tools, the config and worktrees, each running lane's hooks (read from its Claude
+    Code process: is the `cc-parallel` they call still there?), the relay (alive, same version, polling), the inbox
+    (half-made files, stale markers, launches waiting over an hour), the hold file and the wake. It only reads,
+    prints no command line from the config, and exits 1 when a check fails.
   - Each lane's tmux status line shows the lane as a chip, then its state, model, sprint and how long it has run:
     green `● working`, amber `● waiting`, red `■ STOP` when the lane has written a stop file (`STOP_GLOB`) since its
     last launch or relay, blue `✓ done` once it ran `cc-parallel done`, grey `○ ended`. The state is always written
@@ -152,10 +158,16 @@ Hand a running lane a follow-up file (a review, a ruling, a correction):
 cc-parallel send B review-notes.md
 ```
 
-See every lane's state:
+See every lane's state, the relay, the hold and what is waiting:
 
 ```
 cc-parallel status
+```
+
+Check that everything is wired up, without touching the lanes:
+
+```
+cc-parallel doctor
 ```
 
 With `WAKE_CMD` set, check the wake end to end (one `TEST` event, one run now):

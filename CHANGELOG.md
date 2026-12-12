@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## Unreleased
+## 0.2.14 (12 Dec 2026)
 
 - **A failed wake run is retried.** A `WAKE_CMD` run that exits non-zero puts its events back in `wake/pending`, and
   the batch tries again with a doubling backoff (`WAKE_RETRIES` 6, `WAKE_RETRY_BACKOFF` 120 s, `WAKE_RETRY_MAX_GAP`
@@ -10,6 +10,26 @@ Earlier versions are described in their commit messages (`git log`).
   next new event. A run stopped by `WAKE_TIMEOUT` is not retried. The relay's start runs events left pending, a batch
   stopped during a run gives its events back, and a relay that wakes from sleep (`RESUME` in its log) checks
   `WAKE_GLOBAL_GLOBS` and pending events. tests/smoke.sh covers it (T12 to T16).
+
+## 0.2.13 (11 Dec 2026)
+
+- **`cc-parallel status` shows the whole machine.** After the lane table (now with each lane's task, `+STOP` when it
+  wrote a stop file), it shows the relay's pid, version and last poll (and says when the relay runs an older version
+  than the command, or has stopped polling), the hold file's state, every file waiting in the inbox with the relay's
+  last reason for holding it and for how long, the rejects of the last 24 hours with their full reason (so a launch
+  refused because its file changed while held is seen without reading the log), and the wake: queued events, a
+  running batch, retries where the wake has them, the last run. It only reads.
+- **`cc-parallel doctor`.** Checks this command and the one on PATH, its checkout (local changes, behind its
+  upstream as last fetched), bash, tmux, git and Claude Code, the config, REPO and each lane's worktree, PROMPT_DIR,
+  the kickoff templates, the state directories, the tmux session's windows, the relay (alive, same version, polling;
+  a `relay.pid` left by a dead relay fails), each running lane's hooks (read from its Claude Code process: hooks that
+  call a `cc-parallel` that is gone fail, hooks from another copy warn), the inbox (half-made files, `.armed-*` or
+  `.exit-sent-*` markers without their launch, launches waiting over an hour and why, recent rejects), the hold file,
+  `WAKE_CMD` and `ON_CHANGE` (by command name only: their words are never printed, as they may hold a token), the
+  wake's lock, token and last run, and free disk against `GC_MIN_FREE_GB`. It changes nothing, types into no
+  window, and exits 1 when a check fails.
+- tests/smoke.sh covers both, including a dead relay, a half-made inbox file, a stale marker, a long-held launch, a
+  lane whose hooks' `cc-parallel` was removed, and that neither command changes the state it reads.
 
 ## 0.2.12 (11 Dec 2026)
 
