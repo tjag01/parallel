@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.18"
+VERSION="0.2.19"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -1386,6 +1386,13 @@ cmd_relay() {
       local flag=""; case "$ex" in exit) flag=" --exit" ;; next) flag=" --after-done" ;; esac
       stale "$f" "$file" "$s8" "cc-parallel queue $lane $file $model $mode$flag"; return
     fi
+    # A lane's launches go in the order they were queued: none starts, arms or sends /exit while an earlier one for
+    # the same lane still waits. The relay walks the inbox once per poll, so without this a `done` that lands after
+    # it held the first of a chain but before it reached the second would start the second first.
+    local e; for e in "$RELAY/inbox/$lane"-*-launch.txt; do
+      [ -e "$e" ] || break; e="${e##*/}"; [[ "$e" < "$f" ]] || break
+      hold "$f" "waits for $e, queued earlier for lane $lane"; return
+    done
     machine_hold && { hold "$f" "$HOLD_WHY"; return; }   # before arming and /exit: under a hold, a lane is not ended either
     if [ "$ex" = next ] && [ ! -e "$RELAY/inbox/.armed-$f" ]; then
       # One armed follow-on per lane at a time, and only once the current task has said it is done.

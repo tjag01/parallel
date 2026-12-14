@@ -469,6 +469,15 @@ printf 'r1.md %s\n' "$R1" >"$IN/C-20260101T000004-relay.txt"
 check "a file whose name is taken in sent/ still leaves the inbox" wait_for "[ ! -e '$IN/C-20260101T000004-relay.txt' ] && ls '$SENT'/C-20260101T000004-relay.txt.* >/dev/null 2>&1"
 sleep 3
 check "and it is typed once, not on every poll" test "$(grep -c 'SENT C-20260101T000004-relay.txt' "$XDG_STATE_HOME/cc-parallel/relay/log/relay.log")" -eq 1
+# A later launch never jumps an earlier one for the same lane: here the earlier one waits for lane C to be free, and
+# the later --exit one must not end lane C's session meanwhile.
+T6S="$(sha256 "$HOME/Downloads/t6.md" | cut -c1-8)"; nx="$(grep -cx /exit "$HOME/claude-input-C")"
+printf 't6.md opus task %s\n' "$T6S" >"$IN/.o0" && mv "$IN/.o0" "$IN/C-20260101T000005-00-launch.txt"
+printf 't6.md opus task %s exit\n' "$T6S" >"$IN/.o1" && mv "$IN/.o1" "$IN/C-20260101T000005-01-launch.txt"
+check "a launch waits while an earlier one for its lane is in the inbox" wait_for "grep -q 'HOLD C-20260101T000005-01-launch.txt: waits for C-20260101T000005-00-launch.txt' '$XDG_STATE_HOME/cc-parallel/relay/log/relay.log'"
+sleep 2
+check "and sends no /exit meanwhile" test "$(grep -cx /exit "$HOME/claude-input-C")" -eq "$nx"
+rm -f "$IN/C-20260101T000005-01-launch.txt" "$IN/C-20260101T000005-00-launch.txt"
 
 # status and doctor: read-only views of everything above.
 "$CCP" status >"$WORK/status.out" 2>&1

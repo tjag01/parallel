@@ -51,6 +51,8 @@ The fields are the file, the model, the mode and the sha8, plus an optional `exi
 - With `next` (`cc-parallel queue … --after-done`), the launch waits until the lane's current task runs
   `cc-parallel done`. Then the relay consumes that marker, sends `/exit` and launches. Only one follow-on per lane is
   armed at a time, and a lane that stopped for a ruling never says done, so nothing starts behind its back.
+- A lane's launches go in the order they were queued. While an earlier launch for the lane waits in the inbox, a
+  later one is held (`waits for <file>, queued earlier`): it neither arms, nor sends `/exit`, nor launches.
 
 ## The checks
 
