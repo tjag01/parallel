@@ -126,12 +126,29 @@ STOP events always wake unless you name them. `cc-parallel status` lists the tru
 **Batches.** Each event is one line in `wake/pending`. When a pending event is not quiet (`WAKE_QUIET_NAMES`, default
 `PAUSED`), the relay starts a detached batch and goes straight back to its loop. The batch:
 
-1. sleeps `WAKE_BATCH_SLEEP` seconds, so events that come together make one run;
-2. waits for `WAKE_MIN_GAP` and `WAKE_MAX_PER_HOUR`, at most `WAKE_MAX_DEFER` seconds (past that it logs
+1. gathers events (see *Adaptive cadence* below; with `WAKE_ADAPTIVE="off"` it just sleeps `WAKE_BATCH_SLEEP`
+   seconds), so events that come together make one run;
+2. waits for `WAKE_MIN_GAP` (`WAKE_URGENT_GAP` when it hurries) and `WAKE_MAX_PER_HOUR`, at most `WAKE_MAX_DEFER` seconds (past that it logs
    `WAKE deferred` and leaves the events for the next batch);
 3. moves `pending` to `wake/batches/<time>.events` and runs `sh -c "$WAKE_CMD"` with `WAKE_EVENTS_FILE` naming it,
    under `WAKE_TIMEOUT`, with its output in `wake/runs/<time>.log`;
 4. logs `WAKE ran rc=<rc> events=<n> log=<path>` to `log/wake.log` and `log/relay.log`.
+
+**Adaptive cadence** (`WAKE_ADAPTIVE="on"`, the default). An idle lane is time lost until the supervisor answers;
+a working lane is not. So the batch's pace follows the lanes, and still nothing polls: a batch exists only because an
+event came in, and while it gathers it reads the lanes' state files every few seconds.
+
+- *Lanes sit idle:* when `WAKE_URGENT_IDLE` (50) % or more of the live lanes (working, idle or waiting; a lane whose
+  session ended, or that never ran, does not count) are idle or waiting with no launch or relay queued for them in the
+  inbox, the batch runs `WAKE_URGENT_SLEEP` (20) seconds after it started, and the gap since the last run need only be
+  `WAKE_URGENT_GAP` (60) seconds. It logs `WAKE hurries: <n> of <m> live lanes sit idle with nothing queued`.
+- *Lanes still work:* each new event gives the batch another `WAKE_BATCH_SLEEP` (90) seconds, so a burst of events
+  (several lanes finishing within minutes) becomes one run, up to `WAKE_BATCH_MAX` (600) seconds from its start. The
+  usual `WAKE_MIN_GAP` holds. A batch that gathered longer than usual logs `WAKE gathered a burst for <n>s`.
+
+If lanes turn idle while a batch gathers, it hurries from then on. The short wait and gap never exceed the normal
+ones, and `WAKE_MAX_PER_HOUR` and `WAKE_MAX_DEFER` hold either way. `cc-parallel status` shows which pace applies now.
+The trusted-lane rules above still decide whether an event starts a batch at all.
 
 **Retries.** A run that exits non-zero (a network outage, say) puts its events back at the head of `wake/pending`, and
 the same batch tries again: after `WAKE_RETRY_BACKOFF` seconds (120), then twice as long each time, at most

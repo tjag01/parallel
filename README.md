@@ -3,6 +3,10 @@
 Run several Claude Code agents at once, each in its own git worktree ("lane"), all visible on one screen, with a safe
 inbox that lets a supervisor (you, from any device, or another agent) hand each lane its next task.
 
+![How Parallel works: lanes, the inbox, the relay, the wall and the wake, in 50 seconds](docs/img/how-parallel-works.gif)
+
+<sub>[Full-quality video (MP4, 1440p)](docs/img/how-parallel-works.mp4)</sub>
+
 ```
 ┌ lane A ───────────────┬ lane B ───────────────┬ lane C ───────────────┐
 │ ✻ Running tests…      │ ● Step 2 committed    │ ❯ waiting for you     │
@@ -224,6 +228,7 @@ change:
 | `TRUST_STREAK` | `3` | Tasks in a row that must run done (no stop) before a lane is trusted. |
 | `TRUST_MAX_QUIET` | `14400` | Seconds a trusted lane's quiet event waits before it starts a wake on its own. |
 | `WAKE_BATCH_SLEEP`, `WAKE_MIN_GAP`, `WAKE_MAX_PER_HOUR`, `WAKE_MAX_DEFER`, `WAKE_TIMEOUT` | 90, 180, 20, 900, 2700 | A batch gathers events for `WAKE_BATCH_SLEEP` seconds before its run. Runs start at least `WAKE_MIN_GAP` seconds apart and at most `WAKE_MAX_PER_HOUR` in any hour; a batch that would wait longer than `WAKE_MAX_DEFER` seconds for that leaves its events for the next one. A run is stopped after `WAKE_TIMEOUT` seconds. |
+| `WAKE_ADAPTIVE`, `WAKE_BATCH_MAX`, `WAKE_URGENT_IDLE`, `WAKE_URGENT_SLEEP`, `WAKE_URGENT_GAP` | on, 600, 50, 20, 60 | Adaptive cadence: while lanes still work, each new event gives the batch another `WAKE_BATCH_SLEEP` (up to `WAKE_BATCH_MAX` seconds), so a burst becomes one run; once `WAKE_URGENT_IDLE` % of the live lanes sit idle with nothing queued, the batch runs after `WAKE_URGENT_SLEEP` seconds and runs may come `WAKE_URGENT_GAP` seconds apart. `off`: a fixed `WAKE_BATCH_SLEEP`. See [docs/RELAY.md](docs/RELAY.md). |
 | `WAKE_RETRIES`, `WAKE_RETRY_BACKOFF`, `WAKE_RETRY_MAX_GAP` | 6, 120, 1800 | A run that exits non-zero gives its events back and is tried again, up to `WAKE_RETRIES` times: first after `WAKE_RETRY_BACKOFF` seconds, then twice as long each time, at most `WAKE_RETRY_MAX_GAP`. The rate limits still apply, and a retry waits while `HOLD_FILE` holds. After the last, the events wait for the next new event. A run stopped by `WAKE_TIMEOUT` is not retried. `0`: no retries. |
 
 The kickoff templates are in `~/.config/cc-parallel/kickoff/*.txt`, with `{path}`, `{file}`, `{lane}` and `{code}`
