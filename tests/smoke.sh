@@ -612,6 +612,39 @@ check "wake: a trusted lane's DONE alone starts no wake" test ! -d "$CS/wake/bat
 printf '%s E DONE %s\n' "$(date -u -d "@$(( $(date +%s) - 20000 ))" +%FT%TZ 2>/dev/null || date -u -r $(( $(date +%s) - 20000 )) +%FT%TZ)" "$CS/status/E.done" >"$CS/wake/pending"
 CC_PARALLEL_CONF="$CC3" "$CCP" wake-scan E
 check "wake: ... until it has waited TRUST_MAX_QUIET" test -d "$CS/wake/batch.d"
+# Adaptive cadence (WAKE_ADAPTIVE): idle lanes with nothing queued make the batch hurry; while lanes work, a burst of
+# events keeps the batch gathering, up to WAKE_BATCH_MAX. Its own state dir, lanes A-D, and a WAKE_CMD that logs.
+AS="$WORK/ad-state"; mkdir -p "$AS/status" "$AS/wake" "$AS/relay/inbox"; CC4="$XDG_CONFIG_HOME/cc-parallel/config-ad"
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$CC4"
+printf 'STATE_DIR=%q\nLANES="A B C D"\nWAKE_LANE_GLOBS=\nWAKE_GLOBAL_GLOBS=\nWAKE_TRUSTED_QUIET=\nHOLD_FILE=\nWAKE_RETRIES=0\n' "$AS" >>"$CC4"
+printf 'WAKE_CMD=%q\n' 'date +%s >>"$HOME/ad-runs"; grep -c "" "$WAKE_EVENTS_FILE" >>"$HOME/ad-events"' >>"$CC4"
+printf 'WAKE_BATCH_SLEEP=6\nWAKE_BATCH_MAX=12\nWAKE_URGENT_SLEEP=1\nWAKE_MIN_GAP=600\nWAKE_URGENT_GAP=4\nWAKE_URGENT_IDLE=50\n' >>"$CC4"
+ad() { CC_PARALLEL_CONF="$CC4" "$CCP" "$@"; }
+ad_state() { local l s; for l in A B C D; do read -r s; [ "$s" = - ] && rm -f "$AS/status/$l" || echo "$s 0" >"$AS/status/$l"; done <<<"$(printf '%s\n' "$@")"; }
+ad_event() { printf '%s %s STOP %s\n' "$(date -u +%FT%TZ)" "$1" "$AS/x" >>"$AS/wake/pending"; }
+ad_runs() { grep -c '' "$HOME/ad-runs" 2>/dev/null || echo 0; }
+ad_state working idle idle -; : >"$AS/relay/inbox/C-20261214T000000-launch.txt"   # C has a launch queued
+ad status >"$WORK/status-ad.out" 2>&1
+check "status: adaptive cadence counts only idle lanes with nothing queued, and only live lanes" grep -q '^  cadence: adaptive; 1 of 3 live lanes idle with nothing queued, so a batch gathers 6s after its last event (at most 12s), runs 600s apart' "$WORK/status-ad.out"
+rm -f "$AS/relay/inbox/C-"*
+ad status >"$WORK/status-ad.out" 2>&1
+check "status: half the live lanes idle: the wake hurries" grep -q '^  cadence: adaptive; 2 of 3 live lanes sit idle with nothing queued, so a batch runs after 1s, runs 4s apart' "$WORK/status-ad.out"
+date +%s >"$AS/wake/fires"   # a run just now: WAKE_MIN_GAP (600) would hold the next back; WAKE_URGENT_GAP (4) does not
+t0=$(date +%s); ad_event B; ad wake-scan B
+check "cadence: with lanes idle a batch runs soon, within WAKE_URGENT_GAP of the last run" wait_for "[ \"\$(ad_runs)\" = 1 ]" 40
+check "... and logs why it hurried" grep -q 'WAKE hurries: 2 of 3 live lanes sit idle with nothing queued' "$AS/relay/log/wake.log"
+check "... after the short gap, not the long one" test $(( $(tail -n 1 "$HOME/ad-runs") - t0 )) -le 8
+wait_for "[ ! -d '$AS/wake/batch.d' ]"
+ad_state working idle working working; : >"$AS/wake/fires"   # one of four idle: busy
+t0=$(date +%s); ad_event B; ad wake-scan B
+sleep 4; ad_event C; sleep 4; ad_event D   # each event would push the run 6 s on; WAKE_BATCH_MAX stops it at 12
+check "cadence: while lanes work, a burst of events becomes one run" wait_for "[ \"\$(ad_runs)\" = 2 ] && [ ! -d '$AS/wake/batch.d' ]" 80
+t1=$(tail -n 1 "$HOME/ad-runs")
+check "... that waited past WAKE_BATCH_SLEEP for the later events, but no longer than WAKE_BATCH_MAX" bash -c "[ $((t1 - t0)) -ge 11 ] && [ $((t1 - t0)) -le 15 ] && [ \"\$(tail -n 1 '$HOME/ad-events')\" = 3 ]"
+check "... and logs the burst" grep -q 'WAKE gathered a burst for 1[0-9]s' "$AS/relay/log/wake.log"
+printf 'WAKE_ADAPTIVE=off\n' >>"$CC4"
+ad status >"$WORK/status-ad.out" 2>&1
+check "status: WAKE_ADAPTIVE=off shows the fixed cadence" grep -q '^  cadence: fixed; a batch gathers 6s, runs 600s apart' "$WORK/status-ad.out"
 mkdir -p "$WORK/gone"; cp "$CCP" "$WORK/gone/cc-parallel"
 wait_for "[ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = bash ]"
 tmux send-keys -t parallel:D "'$WORK/gone/cc-parallel' launch D t1.md opus task" Enter
