@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.19"
+VERSION="0.2.20"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -630,21 +630,50 @@ cmd_done() {
 # outcome: done (it ran cc-parallel done; its end is then), stop (no done, but a STOP file newer than its start; its
 # end is the newest such file), left (neither: it was replaced, or ended some other way; its end is the next launch).
 # Tokens are summed from the transcripts of every session the task's hooks saw ($STATUS/<lane>.sessions), each API
-# message once. Subagents' own transcripts are not counted. status reads all this; it writes nothing.
+# message once, with the transcripts of their subagents. status reads all this; it writes nothing.
 # ---------------------------------------------------------------------------------------------------------------
 tokens_of() { # transcript files -> "<input> <cache write> <cache read> <output>"; missing files count 0
-  local f have=()
-  for f in "$@"; do [ -n "$f" ] && [ -f "$f" ] && have+=("$f"); done
+  # A transcript's subagents count too: Claude Code writes theirs beside it, in <session>/subagents/agent-*.jsonl.
+  local f s have=()
+  for f in "$@"; do
+    [ -n "$f" ] && [ -f "$f" ] || continue; have+=("$f")
+    for s in "${f%.jsonl}"/subagents/*.jsonl; do [ -f "$s" ] && have+=("$s"); done
+  done
   [ ${#have[@]} -gt 0 ] || { echo "0 0 0 0"; return 0; }
+  # Each line is read as JSON, not searched: only a line whose own "type" is "assistant" counts, and only the usage
+  # object of its own message. Claude Code writes usage before content, and a tool call's input (raw JSON, not a
+  # string) can hold a "usage" or an "id" of its own. Escapes are dropped, then the line is split on its quotes: odd
+  # parts are structure, even parts are strings. One API message is written as several lines (one per content block)
+  # under one id, and messages a resumed session copies keep theirs: each id counts once, each count its largest.
   awk '
-    function num(u, k) { if (match(u, "\"" k "\":[0-9]+")) return substr(u, RSTART + length(k) + 3, RLENGTH - length(k) - 3) + 0; return 0 }
-    index($0, "\"type\":\"assistant\"") && index($0, "\"usage\":{") {
-      u = $0; while ((i = index(u, "\"usage\":{")) > 0) { last = substr(u, i); u = substr(u, i + 1) }   # the message'"'"'s own, the last
-      id = (match($0, /"id":"msg_[A-Za-z0-9_-]+"/)) ? substr($0, RSTART + 6, RLENGTH - 7) : FILENAME ":" FNR
-      a[id] = num(last, "input_tokens"); b[id] = num(last, "cache_creation_input_tokens")   # a streamed message repeats:
-      c[id] = num(last, "cache_read_input_tokens"); d[id] = num(last, "output_tokens")      # its last line counts
+    index($0, "\"usage\"") && index($0, "assistant") {
+      s = $0; gsub(/\\./, "", s); n = split(s, p, "\""); d = 0; key = ""; typ = ""; id = ""; got = 0; u1 = u2 = u3 = u4 = 0
+      for (i = 1; i <= n; i++) {
+        if (i % 2 == 0) {                                     # a string: a key when a colon follows, else a value
+          nx = p[i + 1]; sub(/^[ \t]+/, "", nx)
+          if (substr(nx, 1, 1) == ":") { key = p[i]; continue }
+          if (d == 1 && key == "type") typ = p[i]
+          if (d == 2 && st[2] == "message" && key == "id") id = p[i]
+          key = ""; continue
+        }
+        seg = p[i]; m = length(seg)
+        for (j = 1; j <= m; j++) {
+          c = substr(seg, j, 1)
+          if (c == "{" || c == "[") { d++; st[d] = (c == "[") ? "[" : key; key = "" }
+          else if (c == "}" || c == "]") { d--; key = "" }
+          else if (c == ",") key = ""
+          else if (c == ":" && key != "" && d == 3 && st[2] == "message" && st[3] == "usage" && match(substr(seg, j + 1), /^[ \t]*[0-9]+/)) {
+            v = substr(seg, j + 1, RLENGTH) + 0; got = 1
+            if (key == "input_tokens") u1 = v; else if (key == "cache_creation_input_tokens") u2 = v
+            else if (key == "cache_read_input_tokens") u3 = v; else if (key == "output_tokens") u4 = v
+          }
+        }
+      }
+      if (typ != "assistant" || !got) next
+      k = (id != "") ? id : FILENAME ":" FNR; seen[k] = 1
+      if (u1 > a[k]) a[k] = u1; if (u2 > b[k]) b[k] = u2; if (u3 > c3[k]) c3[k] = u3; if (u4 > o[k]) o[k] = u4
     }
-    END { for (k in a) { A += a[k]; B += b[k]; C += c[k]; D += d[k] }; printf "%.0f %.0f %.0f %.0f\n", A, B, C, D }' "${have[@]}"
+    END { for (k in seen) { A += a[k]; B += b[k]; C += c3[k]; D += o[k] }; printf "%.0f %.0f %.0f %.0f\n", A, B, C, D }' "${have[@]}"
 }
 sprint_transcripts() { # lane -> the transcripts of its current task, one per line
   if [ -s "$STATUS/$1.sessions" ]; then awk '{ $1 = ""; sub(/^ /, ""); if ($0 != "") print }' "$STATUS/$1.sessions"

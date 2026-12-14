@@ -536,6 +536,19 @@ check "metrics: and opens the new one" grep -q ' T1 opus task$' "$MS/status/A.sp
 printf '{"session_id":"s-9","transcript_path":"/tmp/s9.jsonl"}' | CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$MS/status" "$CCP" hook working
 printf '{"session_id":"s-9","transcript_path":"/tmp/s9.jsonl"}' | CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$MS/status" "$CCP" hook idle
 check "metrics: the hooks list each session of the task once" test "$(grep -c '^s-9 /tmp/s9.jsonl$' "$MS/status/A.sessions")" -eq 1
+# A sanitized transcript in Claude Code's own format (2.1: usage before content, one line per content block, a tool
+# call whose raw JSON input holds "usage", "id" and "type", a synthetic error, a cost-state line), its subagent's
+# transcript beside it, and a resumed session that copies one message. Expected: each API message once, at its largest.
+FX="$WORK/fx"; cp -R "$ROOT/tests/fixtures/transcript" "$FX"; FX1="$FX/0b9c7f1e-1111-4a2b-9c3d-000000000001.jsonl"; FX2="$FX/0b9c7f1e-2222-4a2b-9c3d-000000000002.jsonl"
+FS="$WORK/fx-state"; mkdir -p "$FS/status"; printf '%s F1 opus task\n' "$n0" >"$FS/status/A.sprint"; printf 's1 %s\ns2 %s\n' "$FX1" "$FX2" >"$FS/status/A.sessions"
+sed "s|^STATE_DIR=.*|STATE_DIR=$FS|" "$XDG_CONFIG_HOME/cc-parallel/config-met" >"$XDG_CONFIG_HOME/cc-parallel/config-fx"
+CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-fx" "$CCP" status >"$WORK/status-fx.out" 2>&1
+check "metrics: a real-format transcript counts only its messages' own usage, with its subagents" grep -Eq '^  A .* F1 opus running 1h30m 4k/48k/597$' "$WORK/status-fx.out"
+CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-fx" "$CCP" launch A t1.md opus task >/dev/null 2>&1
+check "metrics: a real-format transcript closes with exact counts" grep -Eq " A F1 opus task left $n0 12 3900 47800 597\$" "$FS/status/sprints.log"
+rm -rf -- "$FX/0b9c7f1e-1111-4a2b-9c3d-000000000001"; printf '%s F2 opus task\n' "$n0" >"$FS/status/A.sprint" && printf 's1 %s\n' "$FX1" >"$FS/status/A.sessions"
+CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-fx" "$CCP" launch A t1.md opus task >/dev/null 2>&1
+check "metrics: a transcript without subagents counts its own messages" grep -Eq " A F2 opus task left $n0 4 1600 31200 407\$" "$FS/status/sprints.log"
 # plan: one goal split across lanes. Its own state, prompt dir and a tmux session that does not exist (no lane busy).
 PC="$XDG_CONFIG_HOME/cc-parallel/config-plan"; PS="$WORK/plan-state"; PP="$WORK/plan-prompts"; mkdir -p "$PS/status" "$PP"
 cp "$XDG_CONFIG_HOME/cc-parallel/config" "$PC"; printf 'STATE_DIR=%q\nPROMPT_DIR=%q\nSESSION=no-such-session\nSTOP_GLOB=plan-stop/STOP.md\n' "$PS" "$PP" >>"$PC"
