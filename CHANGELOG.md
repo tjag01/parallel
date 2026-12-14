@@ -2,6 +2,15 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.18 (14 Dec 2026)
+
+- **Sprint token counts checked against Claude Code's real transcript format.** The counter now reads each
+  transcript line as JSON and takes only the usage of the line's own message. Claude Code 2.1 writes `usage` before
+  `content`, so a tool call whose input held a `"usage"` object (a JSON file being written, say) was counted in place
+  of the message's own. Subagents' transcripts (`<session>/subagents/agent-*.jsonl`) now count too; before, a lane
+  that used subagents showed only the tokens of its main session. A message written over several lines counts each
+  number at its largest. Smoke tests use a sanitized transcript in the real format (`tests/fixtures/transcript/`).
+
 ## 0.2.17 (12 Dec 2026)
 
 - **Fewer check-ins for lanes that keep landing.** A lane whose last `TRUST_STREAK` (3) tasks ran done with no stop is

@@ -39,8 +39,8 @@ One bash script (`cc-parallel`), tmux and git. No daemon, no account, no network
     (`done`: it ran `cc-parallel done`; `stop`: it wrote a STOP file and never ran done; `left`: replaced without
     either), the average time and tokens of a landed one, and its current task's time and tokens so far; then each
     model's landing rate. Each launch closes the lane's last task with a line in `status/sprints.log`. Tokens come
-    from the transcripts of every session the task's hooks saw, each API message once (subagents' own transcripts
-    are not counted), as fresh input + cache writes / cache reads / output.
+    from the transcripts of every session the task's hooks saw and of their subagents, each API message once, as
+    fresh input + cache writes / cache reads / output.
   - `cc-parallel doctor` checks the tools, the config and worktrees, each running lane's hooks (read from its Claude
     Code process: is the `cc-parallel` they call still there?), the relay (alive, same version, polling), the inbox
     (half-made files, stale markers, launches waiting over an hour), the hold file and the wake. It only reads,
