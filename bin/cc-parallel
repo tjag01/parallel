@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.17"
+VERSION="0.2.18"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -104,6 +104,14 @@ WAKE_TRUSTED_QUIET=""              # event names that are quiet only for a trust
 TRUST_STREAK=3                     # a lane is trusted after this many tasks in a row ran done (a stop resets it)
 TRUST_MAX_QUIET=14400              # ... and its quiet events still start a wake once they have waited this many seconds
 WAKE_BATCH_SLEEP=90                # seconds a batch gathers events before its run
+WAKE_ADAPTIVE="on"                 # on: the wake's pace follows the lanes. While most live lanes still work, each new event
+                                   # gives the batch another WAKE_BATCH_SLEEP to gather (a burst becomes one run), up to
+                                   # WAKE_BATCH_MAX; once WAKE_URGENT_IDLE % of them sit idle with nothing queued, the batch
+                                   # runs after WAKE_URGENT_SLEEP and the gap between runs drops to WAKE_URGENT_GAP
+WAKE_BATCH_MAX=600                 # the longest a batch gathers while lanes are busy
+WAKE_URGENT_IDLE=50                # percent of live lanes (working, idle or waiting) that are idle or waiting with no launch queued
+WAKE_URGENT_SLEEP=20               # a batch's wait when that many lanes sit idle (never longer than WAKE_BATCH_SLEEP)
+WAKE_URGENT_GAP=60                 # ... and the gap between runs then (never longer than WAKE_MIN_GAP)
 WAKE_MIN_GAP=180                   # seconds between the starts of two runs
 WAKE_MAX_PER_HOUR=20               # runs in any rolling hour
 WAKE_MAX_DEFER=900                 # a batch waits at most this long for the two limits above, then leaves its events for the next
@@ -1027,6 +1035,12 @@ cmd_status() {
   if [ -n "$bp" ] && kill -0 "$bp" 2>/dev/null; then printf ', a batch is running (pid %s)' "$bp"
   elif [ -d "$WAKE/batch.d" ]; then printf ', a batch token is left by a run that is gone (the next event takes it over)'; fi
   echo
+  case "${WAKE_ADAPTIVE,,}" in
+    on|1|true|yes) wake_idle
+      if wake_urgent; then echo "  cadence: adaptive; $IDLE_N of $LIVE_N live lanes sit idle with nothing queued, so a batch runs after $(( WAKE_URGENT_SLEEP < WAKE_BATCH_SLEEP ? WAKE_URGENT_SLEEP : WAKE_BATCH_SLEEP ))s, runs $(( WAKE_URGENT_GAP < WAKE_MIN_GAP ? WAKE_URGENT_GAP : WAKE_MIN_GAP ))s apart"
+      else echo "  cadence: adaptive; $IDLE_N of $LIVE_N live lanes idle with nothing queued, so a batch gathers ${WAKE_BATCH_SLEEP}s after its last event (at most ${WAKE_BATCH_MAX}s), runs ${WAKE_MIN_GAP}s apart"; fi ;;
+    *) echo "  cadence: fixed; a batch gathers ${WAKE_BATCH_SLEEP}s, runs ${WAKE_MIN_GAP}s apart" ;;
+  esac
   if [ -f "$WAKE/retry" ]; then   # written by the wake's retries
     read -r r t <"$WAKE/retry"
     if [ "$r" = gaveup ]; then echo "  retries: gave up after $t failed run(s); the next new event starts a fresh batch"
@@ -1567,19 +1581,59 @@ run_timeout() { # SECONDS CMD...: timeout(1) where it exists (not on macOS)
   ( i=0; while kill -0 "$p" 2>/dev/null; do [ "$i" -ge "$t" ] && { kill -TERM "$p" 2>/dev/null; break; }; sleep 1; i=$((i + 1)); done ) &
   wait "$p"; rc=$?; wait 2>/dev/null; return "$rc"
 }
-wake_limits() { # wait for WAKE_MIN_GAP and WAKE_MAX_PER_HOUR; 1 if that would take longer than WAKE_MAX_DEFER
-  local start now last cnt old w
+wake_idle() { # sets IDLE_N (live lanes idle or waiting with no launch or relay queued) and LIVE_N (live lanes)
+  local l st
+  IDLE_N=0; LIVE_N=0
+  for l in $LANES; do
+    st=""; [ -f "$STATUS/$l" ] && read -r st _ <"$STATUS/$l"
+    case "$st" in working|starting) LIVE_N=$((LIVE_N + 1)) ;;
+      idle|waiting) LIVE_N=$((LIVE_N + 1)); compgen -G "$RELAY/inbox/$l-*.txt" >/dev/null || IDLE_N=$((IDLE_N + 1)) ;;
+    esac   # ended or never started: a lane nobody uses does not make the wake hurry
+  done
+}
+wake_urgent() { # 0 when WAKE_URGENT_IDLE % of the live lanes sit idle with nothing queued
+  case "${WAKE_ADAPTIVE,,}" in on|1|true|yes) ;; *) return 1 ;; esac
+  wake_idle; [ "$IDLE_N" -gt 0 ] && [ $((IDLE_N * 100)) -ge $((WAKE_URGENT_IDLE * LIVE_N)) ]
+}
+wake_gather() { # the batch's wait before its run; sets URGENT (1 or "") for wake_limits
+  local start now last n seen w step lo hi
+  URGENT=""
+  case "${WAKE_ADAPTIVE,,}" in on|1|true|yes) ;; *) sleep "$WAKE_BATCH_SLEEP"; return 0 ;; esac
+  lo="$WAKE_URGENT_SLEEP"; [ "$lo" -le "$WAKE_BATCH_SLEEP" ] || lo="$WAKE_BATCH_SLEEP"
+  hi="$WAKE_BATCH_MAX"; [ "$hi" -ge "$WAKE_BATCH_SLEEP" ] || hi="$WAKE_BATCH_SLEEP"
+  start="$(date +%s)"; last="$start"; seen="$(grep -c '' "$WAKE/pending" 2>/dev/null)"; seen="${seen:-0}"
+  while :; do   # re-reads the lanes' state files every few seconds: no lane is asked anything, no run starts from here
+    now="$(date +%s)"
+    n="$(grep -c '' "$WAKE/pending" 2>/dev/null)"; n="${n:-0}"
+    [ "$n" -gt "$seen" ] && last="$now"; seen="$n"
+    if wake_urgent; then
+      [ -n "$URGENT" ] || wlog "WAKE hurries: $IDLE_N of $LIVE_N live lanes sit idle with nothing queued (wait ${lo}s, gap ${WAKE_URGENT_GAP}s)"
+      URGENT=1; w=$((start + lo - now))
+    else
+      URGENT=""; w=$((last + WAKE_BATCH_SLEEP - now))   # each new event gives the batch another WAKE_BATCH_SLEEP
+      [ $((now + w - start)) -le "$hi" ] || w=$((start + hi - now))
+    fi
+    [ "$w" -gt 0 ] || break
+    step=5; [ "$w" -ge "$step" ] || step="$w"; sleep "$step"
+  done
+  [ $(( $(date +%s) - start )) -le $((WAKE_BATCH_SLEEP + 5)) ] || [ -n "$URGENT" ] ||
+    wlog "WAKE gathered a burst for $(( $(date +%s) - start ))s (lanes still working; WAKE_BATCH_MAX $hi s)"
+  return 0
+}
+wake_limits() { # wait for WAKE_MIN_GAP (WAKE_URGENT_GAP when URGENT) and WAKE_MAX_PER_HOUR; 1 if that would take longer than WAKE_MAX_DEFER
+  local start now last cnt old w gap="$WAKE_MIN_GAP"
+  [ -n "${URGENT:-}" ] && [ "$WAKE_URGENT_GAP" -lt "$gap" ] && gap="$WAKE_URGENT_GAP"
   start="$(date +%s)"
   while :; do
     now="$(date +%s)"; touch "$WAKE/fires"
     awk -v c="$((now - 3600))" '$1 > c' "$WAKE/fires" >"$WAKE/fires.new" && mv -f "$WAKE/fires.new" "$WAKE/fires"
     last="$(tail -n 1 "$WAKE/fires")"; old="$(head -n 1 "$WAKE/fires")"; cnt="$(grep -c '' "$WAKE/fires")"
     w=0
-    [ -n "$last" ] && [ $((now - last)) -lt "$WAKE_MIN_GAP" ] && w=$((last + WAKE_MIN_GAP - now))
+    [ -n "$last" ] && [ $((now - last)) -lt "$gap" ] && w=$((last + gap - now))
     [ "$cnt" -ge "$WAKE_MAX_PER_HOUR" ] && [ -n "$old" ] && [ $((old + 3600 - now)) -gt "$w" ] && w=$((old + 3600 - now))
     [ "$w" -le 0 ] && return 0
     [ $((now + w - start)) -le "$WAKE_MAX_DEFER" ] || return 1
-    wlog "WAKE waits ${w}s (WAKE_MIN_GAP $WAKE_MIN_GAP s, WAKE_MAX_PER_HOUR $WAKE_MAX_PER_HOUR)"
+    wlog "WAKE waits ${w}s ($([ "$gap" = "$WAKE_MIN_GAP" ] && echo WAKE_MIN_GAP || echo WAKE_URGENT_GAP) $gap s, WAKE_MAX_PER_HOUR $WAKE_MAX_PER_HOUR)"
     sleep "$w"
   done
 }
@@ -1598,8 +1652,7 @@ cmd_wake_batch() { # the caller holds $WAKE/batch.d
   RUN_EV=""
   while :; do
     [ -n "$WAKE_CMD" ] || { wlog "WAKE disabled (WAKE_CMD is empty); events stay in $WAKE/pending"; return 0; }
-    sleep "$WAKE_BATCH_SLEEP"
-    [ -n "${CC_PARALLEL_WAKE_TEST:-}" ] || wake_retry_wait
+    if [ -n "${CC_PARALLEL_WAKE_TEST:-}" ]; then URGENT=""; sleep "$WAKE_BATCH_SLEEP"; else wake_gather; wake_retry_wait; fi
     wake_limits || { wlog "WAKE deferred: the limits allow no run within ${WAKE_MAX_DEFER}s; the next event starts a new batch"; return 0; }
     wake_lock 100 || { wlog "WAKE deferred: $WAKE/pending stays locked"; return 0; }
     k=$((k + 1)); ts="$(date -u +%Y%m%dT%H%M%SZ)-$$-$k"; ev="$WAKE/batches/$ts.events"   # unique: two runs can share a second

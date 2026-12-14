@@ -2,6 +2,14 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.18 (14 Dec 2026)
+
+- **Adaptive wake cadence.** The wake's pace follows the lanes (`WAKE_ADAPTIVE="on"`). When `WAKE_URGENT_IDLE` (50) %
+  of the live lanes sit idle or waiting with nothing queued for them, a batch runs after `WAKE_URGENT_SLEEP` (20 s)
+  and runs may come `WAKE_URGENT_GAP` (60 s) apart. While lanes still work, each new event gives the batch another
+  `WAKE_BATCH_SLEEP`, up to `WAKE_BATCH_MAX` (600 s), so a burst becomes one run. No polling is added: a batch still
+  starts only from an event. `status` shows the pace that applies now. `WAKE_ADAPTIVE="off"` keeps the fixed 90 s.
+
 ## 0.2.17 (12 Dec 2026)
 
 - **Fewer check-ins for lanes that keep landing.** A lane whose last `TRUST_STREAK` (3) tasks ran done with no stop is
