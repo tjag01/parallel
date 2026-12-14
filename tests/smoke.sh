@@ -190,7 +190,7 @@ check "status lists every lane" test "$("$CCP" status | grep -c '^[A-F] ')" -eq 
 RL="$XDG_STATE_HOME/cc-parallel/relay/log/relay.log"
 check "the relay's START line names the hold file" grep -q "START relay .*hold file: $WORK/hold" "$RL"
 check "the relay logs the machine as FREE" wait_for "grep -q 'MACHINE FREE' '$RL'"
-printf ' HOLD \r\nLuMaOS is building\r\n' >"$WORK/hold"
+printf ' HOLD \r\na build is running\r\n' >"$WORK/hold"
 check "the relay logs MACHINE HOLD when the file says HOLD" wait_for "grep -q 'MACHINE HOLD: machine hold ($WORK/hold says HOLD)' '$RL'"
 tmux send-keys -t parallel:F "CC_PARALLEL_LANE=F '$WORK/bin/claude'" Enter   # Claude Code running in lane F
 wait_for "[ \"\$(tmux display-message -p -t parallel:F '#{pane_current_command}')\" = claude ]"
