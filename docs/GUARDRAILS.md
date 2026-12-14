@@ -63,7 +63,7 @@ needs it; then its `SKILL.md` loads.
 
 - Put a skill in the lanes' repo at `.claude/skills/<name>/SKILL.md` (every worktree has it, since each lane is a
   worktree of one repo), or in `~/.claude/skills/<name>/SKILL.md` on the laptop for all sessions there.
-- The `description` decides when a lane loads it: say when, not what ("Use when touching the gateway's sign-in
+- The `description` decides when a lane loads it: say when, not what ("Use when touching the API's sign-in
   flow"). Keep `SKILL.md` under about 500 lines and move reference tables into files beside it, linked from it.
 - `disable-model-invocation: true` keeps a skill out of the lane's context until a sprint file names it
   (`/skill-name`). Use that for procedures a lane must run only when told to.

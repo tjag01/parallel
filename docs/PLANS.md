@@ -14,9 +14,9 @@ prose for whoever reviews it:
 # Plan Q910: sign-in rework, split three ways
 Why the split falls where it does, and what each lane must not touch.
 
-lane C Q910-C1.md opus task touch=gateway/src/auth/**,gateway/tests/auth/**
-lane C Q910-C2.md opus task touch=gateway/src/auth/**
-lane D Q910-D.md opus task touch=console/src/signin/**
+lane C Q910-C1.md opus task touch=api/src/auth/**,api/tests/auth/**
+lane C Q910-C2.md opus task touch=api/src/auth/**
+lane D Q910-D.md opus task touch=web/src/signin/**
 lane E Q910-E.md opus ground touch=docs/auth/**
 ```
 

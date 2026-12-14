@@ -3,6 +3,10 @@
 Run several Claude Code agents at once, each in its own git worktree ("lane"), all visible on one screen, with a safe
 inbox that lets a supervisor (you, from any device, or another agent) hand each lane its next task.
 
+![How Parallel works: lanes, the inbox, the relay, the wall and the wake, in 50 seconds](docs/img/how-parallel-works.gif)
+
+<sub>[Full-quality video (MP4, 1440p)](docs/img/how-parallel-works.mp4)</sub>
+
 ```
 ┌ lane A ───────────────┬ lane B ───────────────┬ lane C ───────────────┐
 │ ✻ Running tests…      │ ● Step 2 committed    │ ❯ waiting for you     │

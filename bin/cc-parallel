@@ -298,12 +298,12 @@ cmd_up() {
   echo "view: cc-parallel wall   ·   attach: tmux attach -t $SESSION"
 }
 # statusbar: each lane's tmux status line shows only: lane · state · model · sprint · time on it, then the time.
-task_code() { # task file -> its code: the first word of its heading ("# Q905 · ..."), else the file's name
+task_code() { # task file -> its code: the first word of its heading ("# T101 · ..."), else the file's name
   local re='^#[ ]*([A-Za-z0-9][A-Za-z0-9_.-]*)( |:|·)' first; first="$(first_line "$1")"
   if [[ $first =~ $re ]]; then printf '%s' "${BASH_REMATCH[1]}"; else basename -- "$1" .md; fi
 }
 label_model() { local v="MODEL_LABEL_$1"; printf '%s' "${!v:-$1}"; }
-sprint_name() { # task file -> "Q391 AND-DEVICE-1" (its first heading up to the colon, without "Sprint"/"·")
+sprint_name() { # task file -> "T102 FIX-LOGIN" (its first heading up to the colon, without "Sprint"/"·")
   local t; t="$(first_line "$1")"
   [[ $t == \#* ]] && { t="${t#\#}"; t="${t#"${t%%[! ]*}"}"; }       # the heading's "# "
   t="${t%%:*}"; t="${t//·/ }"; while [[ $t == *"  "* ]]; do t="${t//  / }"; done
