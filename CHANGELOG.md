@@ -2,6 +2,13 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.20 (14 Dec 2026)
+
+- **A chain runs in the order it was queued, always.** The relay walks the inbox once per poll. When it held the first
+  of two `--after-done` launches (the lane had not run `done` yet) and `done` landed before it reached the second, the
+  second armed and launched first. A launch is now held while an earlier launch for the same lane still waits in the
+  inbox. This was the smoke test that failed now and then ("the first of a chain launches after done").
+
 ## 0.2.19 (14 Dec 2026)
 
 - **Sprint token counts checked against Claude Code's real transcript format.** The counter now reads each
