@@ -45,7 +45,8 @@ cc-parallel plan go CODE          check, copy the sprint files into PROMPT_DIR, 
 
 `plan check` refuses a plan when:
 
-- a line names a lane that does not exist, a model outside `MODELS`, a mode other than task, sprint, ground or
+- a line names a lane that does not exist, a model outside `MODELS` (or `auto`, which picks by the sprint file's
+  tag, [MODELS.md](MODELS.md)), a model `MODEL_FLOOR` refuses, a mode other than task, sprint, ground or
   resume, a sprint file that is not in the plan's directory, or no `touch=`;
 - two lanes may touch the same files;
 - it uses more than `PLAN_MAX_LANES` (8) lanes;
