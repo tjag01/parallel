@@ -86,6 +86,10 @@ Every check runs before anything is typed. A file that fails one is moved to `re
   missing file or an empty or unknown first line holds too). Relay lines are not held. When the file says `FREE`
   again, every held launch goes in the next poll, so several lanes can start at once.
 
+- With a machine-pressure threshold set (`HOLD_MIN_FREE_MB`, `HOLD_MAX_LOAD`, `HOLD_MAX_TEMP_C`), a launch also
+  waits while the machine is busy, then through a cooldown, and launches go one `HOLD_LAUNCH_GAP` apart. See
+  "Machine pressure" below.
+
 Before it types, the relay clears the lane's input line (Ctrl-U), so a half-typed draft or a ghost suggestion in the
 prompt never merges with the delivered sentence.
 
@@ -95,8 +99,41 @@ prompt never merges with the delivered sentence.
   `kill $(cat ~/.local/state/cc-parallel/relay/log/relay.pid)`.
 - Every start and exit is logged, so a supervisor can tell a stopped relay (a stale `heartbeat`) from a quiet one.
 - `cc-parallel up` starts it again if it is not running.
-- The log says `MACHINE HOLD` / `MACHINE FREE` each time the hold file changes, and the `START relay` line names the
-  hold file when one is set.
+- The log says `MACHINE HOLD` / `MACHINE FREE` each time the hold file or the machine's pressure changes, and the
+  `START relay` line names the hold file when one is set.
+
+## Machine pressure
+
+`HOLD_FILE` is a hold that a person or a build script sets. Machine pressure is one the relay sets for itself, from
+the machine's own readings, so a launch never piles onto a laptop that is short of memory, overloaded or hot.
+
+| Setting | Holds while | Linux and WSL read | macOS reads |
+| --- | --- | --- | --- |
+| `HOLD_MIN_FREE_MB` | available RAM is under this many MB | `MemAvailable` in `/proc/meminfo` | `vm_stat`: free, inactive and speculative pages |
+| `HOLD_MAX_LOAD` | the 1-minute load average per CPU core is over this | `/proc/loadavg` | `sysctl vm.loadavg` |
+| `HOLD_MAX_TEMP_C` | the hottest sensor reads over this many °C | `/sys/class/thermal/thermal_zone*/temp` | nothing (needs root): ignored |
+
+- Each threshold is off while empty, and all are off by default. A starting point:
+  `HOLD_MIN_FREE_MB=4096`, `HOLD_MAX_LOAD=1.5`, `HOLD_MAX_TEMP_C=90`.
+- A reading this machine does not have (temperature on macOS, and usually in WSL) is skipped, never held on: the
+  `START relay` log is followed by a `MACHINE checks:` line that names what is ignored, and `doctor` warns for it.
+  A sensor that reads 0, below 0 or 150 °C and over is one that is not wired up, and is skipped too.
+- A threshold that is not a number holds every launch, as a broken `HOLD_FILE` does, and `doctor` fails on it.
+- After the last reading over a threshold, launches stay held for `HOLD_COOLDOWN` (120) seconds ("machine cooling
+  down"), so a launch that brings the load back up does not make the hold flap. The time of that reading is kept in
+  `$STATE_DIR/machine-busy`.
+- With any threshold set, two launches go at least `HOLD_LAUNCH_GAP` (30) seconds apart, so the reading before the
+  second already sees the first one's Claude Code loaded. Without thresholds, held launches still all go in one poll.
+- Machine pressure gates what `HOLD_FILE` gates (relay launches with their `/exit`, `plan` rounds and wake retries),
+  except resumes: `up` and `restore` resume sessions whatever the readings say, because a reboot's load would
+  otherwise leave every lane at a shell. Relay lines are never held for it.
+- The log says `MACHINE HOLD: machine busy (free RAM under 4096 MB) · free RAM 3120 MB · load 0.40/core · temp 71°C`
+  when it starts and `MACHINE FREE · ...` when it ends, logged only, never passed to `ON_CHANGE`. Each held launch
+  logs its `HOLD` once per cause, not once per reading.
+- `cc-parallel status` shows a `machine:` line with the readings and the thresholds; `doctor` shows each threshold
+  with this machine's reading. Neither writes anything.
+- The reading paths are settings too (`MEMINFO`, `LOADAVG`, `THERMAL_GLOB`), which the smoke tests use to feed
+  readings on every platform.
 
 ## Lane states
 

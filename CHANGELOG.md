@@ -2,6 +2,17 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.22 (15 Dec 2026)
+
+- **Machine-aware launch holds.** The relay can hold launches on its own while the machine is busy:
+  `HOLD_MIN_FREE_MB` (available RAM), `HOLD_MAX_LOAD` (1-minute load per CPU core) and `HOLD_MAX_TEMP_C` (hottest
+  sensor), alongside `HOLD_FILE`. All are off by default. Linux and WSL read `/proc` and `/sys/class/thermal`; macOS
+  reads `vm_stat` and `sysctl`. A reading the machine lacks (temperature on macOS) is skipped and named by `doctor`;
+  a threshold that is not a number holds. After a busy reading, launches stay held `HOLD_COOLDOWN` (120 s), and with
+  thresholds set two launches go `HOLD_LAUNCH_GAP` (30 s) apart, so held launches no longer all start in one poll.
+  Resumes by `up` and `restore` are not held for it. The relay logs `MACHINE HOLD`/`FREE` with the readings,
+  `status` gains a `machine:` line and `doctor` checks each threshold. Smoke tests feed readings from files.
+
 ## 0.2.21 (15 Dec 2026)
 
 - **The relay sees Claude Code in a lane `up` resumed.** After a reboot, `up` resumes each lane's session as the

@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.21"
+VERSION="0.2.22"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -94,6 +94,18 @@ MODEL_LABEL_sonnet="Sonnet"
 STOP_GLOB="target/*-scratch/drafts/STOP_QUESTIONS.md"   # a lane is "stopped" (red) when such a file, under its dir, is newer than its last launch or relay
 WALL_MAX="${WALL_MAX:-9}"                         # lanes per wall before cc-parallel asks you to pick a subset
 HOLD_FILE=""                       # a file whose first line says HOLD or FREE; while it says anything but FREE the relay starts no launch
+# Machine pressure: the relay also holds launches while the machine itself is busy (docs/RELAY.md, "Machine
+# pressure"). Each threshold is off while empty. A sensor this machine lacks (no temperature on macOS or in WSL)
+# is skipped, and doctor says so; a threshold that is not a number holds, as a broken HOLD_FILE does.
+HOLD_MIN_FREE_MB=""                # hold while available RAM is under this many MB, e.g. 4096
+HOLD_MAX_LOAD=""                   # hold while the 1-minute load average per CPU core is over this, e.g. 1.5
+HOLD_MAX_TEMP_C=""                 # hold while the hottest CPU temperature sensor reads over this many °C, e.g. 90
+HOLD_COOLDOWN=120                  # after the last reading over a threshold, keep holding this many seconds (no flapping)
+HOLD_LAUNCH_GAP=30                 # with any threshold set: at least this many seconds between two launches, so the
+                                   # next reading sees the last one's Claude Code loaded before another starts
+MEMINFO="/proc/meminfo"            # where the readings come from on Linux and WSL (macOS uses vm_stat and sysctl)
+LOADAVG="/proc/loadavg"
+THERMAL_GLOB="/sys/class/thermal/thermal_zone*/temp"
 # The wake: run WAKE_CMD once per batch of lane events, so a supervisor agent can act when a lane stops or finishes.
 WAKE_CMD=""                        # a command (run with sh -c) given WAKE_EVENTS_FILE; empty: no wake
 WAKE_LANE_GLOBS=""                 # NAME=glob pairs under each lane dir; a new or changed match is an event, e.g. "STOP=target/*-scratch/drafts/STOP_QUESTIONS.md"
@@ -216,6 +228,10 @@ DEFAULT_MODEL="$DEFAULT_MODEL"
 DEFAULT_MODE="$DEFAULT_MODE"
 CLAUDE_FLAGS=""
 # ON_CHANGE='$onchange'
+# Hold launches while the machine is busy (docs/RELAY.md, "Machine pressure"); each is off while unset:
+# HOLD_MIN_FREE_MB=4096            # available RAM, MB
+# HOLD_MAX_LOAD=1.5                # 1-minute load average per CPU core
+# HOLD_MAX_TEMP_C=90               # hottest temperature sensor, °C (none on macOS)
 EOF
     echo "wrote $CONF"
   fi
@@ -289,7 +305,9 @@ cmd_up() {
   local l d why sid held=""
   # Under a machine hold no session is resumed (a resumed session can start work, as a launch does): the lanes come
   # back at a shell, and `cc-parallel restore LANE` brings each back once HOLD_FILE says FREE.
-  [ "$restore" = on ] && machine_hold && held="$HOLD_WHY"
+  # A busy machine (HOLD_MIN_FREE_MB and the rest) does not stop a restore: a reboot's load would leave every lane at a
+  # shell for good. Only HOLD_FILE, which a person or a build script sets, does.
+  [ "$restore" = on ] && file_hold && held="$HOLD_WHY"
   for l in $LANES; do
     d="$(lane_dir "$l")"; [ -d "$d" ] || { echo "lane $l: $d does not exist (run cc-parallel init)" >&2; continue; }
     [ -n "$(win "$l")" ] && continue
@@ -448,7 +466,12 @@ cmd_statusbar() {
 relay_running() { # a relay that died but was never reaped (a zombie: kill -0 still answers) is not running
   local p; [ -f "$RELAY/log/relay.pid" ] && p="$(cat "$RELAY/log/relay.pid")" && kill -0 "$p" 2>/dev/null || return 1
   case "$(ps -o stat= -p "$p" 2>/dev/null)" in *Z*) return 1 ;; esac; return 0; }
-machine_hold() { # 0 = held (why in HOLD_WHY); 1 = free. No HOLD_FILE: always free. Fail-closed: missing, empty or unknown holds.
+machine_hold() { # 0 = held (why in HOLD_WHY): HOLD_FILE holds or the machine is busy; 1 = free. Gates every launch.
+  file_hold && return 0
+  machine_busy && { HOLD_WHY="$BUSY_WHY"; return 0; }
+  HOLD_WHY=""; return 1
+}
+file_hold() { # 0 = held (why in HOLD_WHY); 1 = free. No HOLD_FILE: always free. Fail-closed: missing, empty or unknown holds.
   HOLD_WHY=""; [ -n "$HOLD_FILE" ] || return 1
   [ -f "$HOLD_FILE" ] && [ -r "$HOLD_FILE" ] || { HOLD_WHY="machine hold ($HOLD_FILE missing or unreadable)"; return 0; }
   local w; read -r w _ <<<"$(first_line "$HOLD_FILE")"
@@ -458,6 +481,66 @@ machine_hold() { # 0 = held (why in HOLD_WHY); 1 = free. No HOLD_FILE: always fr
     *) HOLD_WHY="machine hold ($HOLD_FILE line 1 is neither HOLD nor FREE)" ;;
   esac
   return 0
+}
+
+# Machine pressure. machine_read sets M_FREE_MB (available RAM), M_LOAD (1-minute load per core, two decimals) and
+# M_TEMP (hottest sensor, whole °C); each is empty when this machine has no such reading. Cached for 2 seconds.
+pressure_on() { [ -n "$HOLD_MIN_FREE_MB$HOLD_MAX_LOAD$HOLD_MAX_TEMP_C" ]; }
+M_AT=""
+machine_read() {
+  [ -n "$M_AT" ] && [ $((SECONDS - M_AT)) -lt 2 ] && return 0
+  M_AT="$SECONDS"; M_FREE_MB=""; M_LOAD=""; M_TEMP=""
+  local cores l1 f t v best=""
+  if [ -r "$MEMINFO" ]; then
+    M_FREE_MB="$(awk '$1 == "MemAvailable:" { print int($2 / 1024); exit }' "$MEMINFO" 2>/dev/null)"
+  elif command -v vm_stat >/dev/null 2>&1; then   # macOS: free + inactive + speculative pages are there for the taking
+    M_FREE_MB="$(vm_stat 2>/dev/null | awk '/page size of/ { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) ps = $i }
+      /^Pages (free|inactive|speculative):/ { gsub(/\./, "", $NF); n += $NF } END { if (ps && n) print int(n * ps / 1048576) }')"
+  fi
+  cores="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null)"
+  [[ "$cores" =~ ^[1-9][0-9]*$ ]] || cores=1
+  if [ -r "$LOADAVG" ]; then read -r l1 _ <"$LOADAVG"
+  else l1="$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{ print $1 }')"; fi   # macOS: "{ 1.23 1.45 1.67 }"
+  [[ "${l1:-}" =~ ^[0-9]+([.,][0-9]+)?$ ]] && M_LOAD="$(awk -v l="${l1/,/.}" -v c="$cores" 'BEGIN { printf "%.2f", l / c }')"
+  for f in $THERMAL_GLOB; do   # millidegrees; 0, negative and over 150 °C are a sensor that is not wired up
+    [ -r "$f" ] || continue; v=""; read -r v <"$f" 2>/dev/null || continue
+    [[ "$v" =~ ^[0-9]+$ ]] || continue; t=$((v / 1000))
+    [ "$t" -gt 0 ] && [ "$t" -lt 150 ] && { [ -z "$best" ] || [ "$t" -gt "$best" ]; } && best="$t"
+  done
+  M_TEMP="$best"
+}
+pressure_limits() { # "holds under 4096 MB free, over 1.5 load/core" for the thresholds that are set
+  local o=""
+  [ -z "$HOLD_MIN_FREE_MB" ] || o+="${o:+, }under $HOLD_MIN_FREE_MB MB free"
+  [ -z "$HOLD_MAX_LOAD" ] || o+="${o:+, }over $HOLD_MAX_LOAD load/core"
+  [ -z "$HOLD_MAX_TEMP_C" ] || o+="${o:+, }over $HOLD_MAX_TEMP_C°C"
+  printf 'holds %s' "$o"
+}
+machine_seen() { # the readings, for the log and status: "free RAM 3021 MB · load 0.42/core · temp 64°C"
+  machine_read
+  printf 'free RAM %s · load %s · temp %s' "${M_FREE_MB:-n/a}${M_FREE_MB:+ MB}" "${M_LOAD:-n/a}${M_LOAD:+/core}" "${M_TEMP:-n/a}${M_TEMP:+°C}"
+}
+machine_busy() { # 0 = busy (why in BUSY_WHY, worded the same while the cause lasts, so a hold logs once); 1 = not.
+  # Writes $STATE_DIR/machine-busy ("<epoch> <cause>") on a reading over a threshold, unless READ_ONLY is set (status,
+  # doctor): for HOLD_COOLDOWN seconds after that, still busy ("cooling down"), so a launch does not flap the reading.
+  BUSY_WHY=""; pressure_on || return 1
+  local over="" bad="" k v
+  for k in HOLD_MIN_FREE_MB HOLD_MAX_TEMP_C; do v="${!k}"; [ -z "$v" ] || [[ "$v" =~ ^[0-9]+$ ]] || bad+=" $k=$v"; done
+  [ -z "$HOLD_MAX_LOAD" ] || [[ "$HOLD_MAX_LOAD" =~ ^[0-9]+(\.[0-9]+)?$ ]] || bad+=" HOLD_MAX_LOAD=$HOLD_MAX_LOAD"
+  [ -z "$bad" ] || { BUSY_WHY="machine hold (not a number:$bad)"; return 0; }
+  machine_read
+  [ -n "$HOLD_MIN_FREE_MB" ] && [ -n "$M_FREE_MB" ] && [ "$M_FREE_MB" -lt "$HOLD_MIN_FREE_MB" ] && over+="${over:+, }free RAM under $HOLD_MIN_FREE_MB MB"
+  [ -n "$HOLD_MAX_LOAD" ] && [ -n "$M_LOAD" ] && awk -v l="$M_LOAD" -v m="$HOLD_MAX_LOAD" 'BEGIN { exit !(l > m) }' && over+="${over:+, }load over $HOLD_MAX_LOAD per core"
+  [ -n "$HOLD_MAX_TEMP_C" ] && [ -n "$M_TEMP" ] && [ "$M_TEMP" -gt "$HOLD_MAX_TEMP_C" ] && over+="${over:+, }temperature over $HOLD_MAX_TEMP_C°C"
+  local mf="$STATE_DIR/machine-busy" at cause
+  if [ -n "$over" ]; then
+    BUSY_WHY="machine busy ($over)"
+    [ -n "${READ_ONLY:-}" ] || { mkdir -p "$STATE_DIR" && printf '%s %s\n' "$(date +%s)" "$over" >"$mf"; }
+    return 0
+  fi
+  [ -f "$mf" ] && read -r at cause <"$mf" && [[ "$at" =~ ^[0-9]+$ ]] && [ $(( $(date +%s) - at )) -lt "$HOLD_COOLDOWN" ] &&
+    { BUSY_WHY="machine cooling down (was $cause; free once ${HOLD_COOLDOWN}s pass with every reading under)"; return 0; }
+  return 1
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -593,7 +676,7 @@ cmd_restore() {
   is_lane "$lane" || die "restore: usage: cc-parallel restore <lane>"
   dir="$(lane_dir "$lane")"; [ -d "$dir" ] || die "restore: lane directory not found: $dir"
   why="$(restorable "$lane")" || die "restore: lane $lane has nothing to resume: $why"
-  machine_hold && die "restore: $HOLD_WHY; not resuming lane $lane until it says FREE"
+  file_hold && die "restore: $HOLD_WHY; not resuming lane $lane until it says FREE"
   id="$(session_id "$lane")"
   local model; model="$(lane_model "$lane")"
   printf 'starting %s restore %s\n' "$(date +%s)" "${id:0:8}" >"$STATUS/$lane"
@@ -1062,8 +1145,11 @@ cmd_status() {
     echo
   else echo "relay:  not running (cc-parallel up starts it)"; fi
   if [ -z "$HOLD_FILE" ]; then echo "hold:   no HOLD_FILE set (launches are never held for the machine)"
-  elif machine_hold; then echo "hold:   HOLD, launches wait: $HOLD_WHY"
+  elif file_hold; then echo "hold:   HOLD, launches wait: $HOLD_WHY"
   else echo "hold:   FREE ($HOLD_FILE)"; fi
+  if ! pressure_on; then echo "machine: not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD or HOLD_MAX_TEMP_C set)"
+  elif READ_ONLY=1 machine_busy; then echo "machine: BUSY, launches wait: $BUSY_WHY · $(machine_seen)"
+  else echo "machine: OK · $(machine_seen) ($(pressure_limits))"; fi
   local p f n=0 why t r
   for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] && n=$((n + 1)); done
   echo "inbox:  $n waiting"
@@ -1248,8 +1334,25 @@ cmd_doctor() {
 
   # The hold file.
   if [ -z "$HOLD_FILE" ]; then d_ok "no HOLD_FILE: launches are never held for the machine"
-  elif machine_hold; then d_warn "$HOLD_WHY: launches and resumes wait for FREE"
+  elif file_hold; then d_warn "$HOLD_WHY: launches and resumes wait for FREE"
   else d_ok "HOLD_FILE $HOLD_FILE says FREE"; fi
+
+  # Machine pressure.
+  if ! pressure_on; then d_ok "machine pressure is not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD or HOLD_MAX_TEMP_C)"
+  else
+    machine_read
+    local k v r
+    local u
+    for k in "HOLD_MIN_FREE_MB:M_FREE_MB: MB:free RAM" "HOLD_MAX_LOAD:M_LOAD:/core:load" "HOLD_MAX_TEMP_C:M_TEMP:°C:temperature"; do
+      IFS=: read -r v r u _ <<<"$k"; [ -n "${!v}" ] || continue
+      if [ -n "${!r}" ]; then d_ok "$v=${!v}: this machine reads ${k##*:} ${!r}$u"
+      else d_warn "$v=${!v}: this machine has no ${k##*:} reading, so it is ignored"; fi
+    done
+    if READ_ONLY=1 machine_busy; then
+      case "$BUSY_WHY" in "machine hold (not a number"*) d_fail "$BUSY_WHY: every launch holds until it is fixed" ;;
+        *) d_warn "$BUSY_WHY: launches wait (resumes do not)" ;; esac
+    fi
+  fi
 
   # The wake.
   if [ -z "$WAKE_CMD" ]; then d_ok "the wake is off (WAKE_CMD is empty)"
@@ -1462,6 +1565,9 @@ cmd_relay() {
       hold "$f" "waits for $e, queued earlier for lane $lane"; return
     done
     machine_hold && { hold "$f" "$HOLD_WHY"; return; }   # before arming and /exit: under a hold, a lane is not ended either
+    if pressure_on && [ -n "$LAST_LAUNCH" ] && [ $(( $(date +%s) - LAST_LAUNCH )) -lt "$HOLD_LAUNCH_GAP" ]; then
+      hold "$f" "waits ${HOLD_LAUNCH_GAP}s after the last launch (HOLD_LAUNCH_GAP), so the machine reading sees it"; return
+    fi
     if [ "$ex" = next ] && [ ! -e "$RELAY/inbox/.armed-$f" ]; then
       # One armed follow-on per lane at a time, and only once the current task has said it is done.
       compgen -G "$RELAY/inbox/.armed-$lane-*" >/dev/null && { hold "$f" "another follow-on for $lane is starting"; return; }
@@ -1492,7 +1598,7 @@ cmd_relay() {
       hold "$f" "lane $lane still running Claude Code"; return
     fi
     is_shell "$lane" || { hold "$f" "lane $lane is at '$(pane_cmd "$lane")'"; return; }
-    type_line "$lane" "$(printf '%q' "$SELF") launch $lane $file $model $mode" && { sent "$f" "launched $lane $file $model $mode"; LAUNCHED[$lane]="$(date +%s)"; }
+    type_line "$lane" "$(printf '%q' "$SELF") launch $lane $file $model $mode" && { sent "$f" "launched $lane $file $model $mode"; LAUNCHED[$lane]="$(date +%s)"; LAST_LAUNCH="${LAUNCHED[$lane]}"; }
     [ -e "$RELAY/inbox/.exit-sent-$f" ] && mv -f -- "$RELAY/inbox/.exit-sent-$f" "$RELAY/sent/.exit-sent-$f"
     [ -e "$RELAY/inbox/.armed-$f" ] && mv -f -- "$RELAY/inbox/.armed-$f" "$RELAY/sent/.armed-$f"
     return 0
@@ -1504,6 +1610,15 @@ cmd_relay() {
   trap 'log "EXIT relay (pid $$)"' EXIT
   trap 'log "TERM relay (pid $$)"; exit 143' TERM
   log "START relay $VERSION (pid $$) lanes: $LANES${HOLD_FILE:+ hold file: $HOLD_FILE}${WAKE_CMD:+ wake: on}"
+  local PRESSURE_SEEN="" LAST_LAUNCH=""
+  if pressure_on; then   # say once which thresholds this machine can read; one it cannot is ignored, not held on
+    PRESSURE_SEEN=1; machine_read
+    local miss=""
+    [ -z "$HOLD_MIN_FREE_MB" ] || [ -n "$M_FREE_MB" ] || miss+=" RAM"
+    [ -z "$HOLD_MAX_LOAD" ] || [ -n "$M_LOAD" ] || miss+=" load"
+    [ -z "$HOLD_MAX_TEMP_C" ] || [ -n "$M_TEMP" ] || miss+=" temperature"
+    log "MACHINE checks: $(pressure_limits) · $(machine_seen)${miss:+ · no reading here for:$miss (ignored)}"
+  fi
   [ -z "$WAKE_CMD" ] || { wake_baseline; wake_scan ""; }   # events a stopped relay or a lost batch left in pending
   echo "relay $VERSION watching $RELAY/inbox (Ctrl-C is ignored; stop it with: kill $$)"
   local n=0 p ms MS="" t tick=""
@@ -1515,9 +1630,9 @@ cmd_relay() {
     tick="$t"
     [ $((n % 6)) -eq 0 ] && snapshot
     watch_states
-    if [ -n "$HOLD_FILE" ]; then   # logged once per change; not passed to ON_CHANGE (that hook is per lane)
-      if machine_hold; then ms=HOLD; else ms=FREE; fi
-      [ "$ms" = "${MS:-}" ] || { log "MACHINE $ms${HOLD_WHY:+: $HOLD_WHY}"; MS="$ms"; }
+    if [ -n "$HOLD_FILE" ] || pressure_on; then   # logged once per change; not passed to ON_CHANGE (that hook is per lane)
+      if machine_hold; then ms="HOLD${HOLD_WHY:+: $HOLD_WHY}"; else ms=FREE; fi
+      [ "$ms" = "${MS:-}" ] || { log "MACHINE $ms${PRESSURE_SEEN:+ · $(machine_seen)}"; MS="$ms"; }
     fi
     if [ -n "$GC_GLOBS" ] && { [ "${GC_DUE:-0}" = 1 ] || { [ $((n % 30)) -eq 0 ] && [ "$(free_gb)" -lt "$GC_MIN_FREE_GB" ]; }; }; then
       log "GC start (free $(free_gb) GB)"; cmd_gc 2>&1 | while IFS= read -r line; do log "$line"; done; log "GC end (free $(free_gb) GB)"; GC_DUE=0
