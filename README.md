@@ -45,6 +45,9 @@ One bash script (`cc-parallel`), tmux and git. No daemon, no account, no network
     model's landing rate. Each launch closes the lane's last task with a line in `status/sprints.log`. Tokens come
     from the transcripts of every session the task's hooks saw and of their subagents, each API message once, as
     fresh input + cache writes / cache reads / output.
+  - Models per task: a task's `**Tags:**` line picks its model through `MODEL_TAGS`, `MODEL_FLOOR` keeps anything
+    weaker than a floor from running, and `status` shows each tag's record by model, so a cheaper model earns its
+    tasks by its record ([docs/MODELS.md](docs/MODELS.md)).
   - `cc-parallel doctor` checks the tools, the config and worktrees, each running lane's hooks (read from its Claude
     Code process: is the `cc-parallel` they call still there?), the relay (alive, same version, polling), the inbox
     (half-made files, stale markers, launches waiting over an hour), the hold file and the wake. It only reads,
@@ -184,6 +187,14 @@ Hand a running lane a follow-up file (a review, a ruling, a correction):
 cc-parallel send B review-notes.md
 ```
 
+Cap what a lane or a plan may spend, in tokens or estimated dollars; a lane over its cap gets nothing more from the
+relay until you lift it, and the wake hears of it ([docs/BUDGETS.md](docs/BUDGETS.md)):
+
+```
+cc-parallel budget          # BUDGET_TOKENS="8M" and BUDGET_DAY_USD="40" in the config
+cc-parallel budget lift C
+```
+
 See every lane's state, the relay, the hold and what is waiting:
 
 ```
@@ -213,6 +224,8 @@ change:
 | `REPO` | — | The main checkout. The first lane runs there; the others in `$REPO-lanes/<lane>`. |
 | `PROMPT_DIR` | `~/Downloads` | Where task and follow-up files are read from. |
 | `MODELS`, `DEFAULT_MODEL` | `opus sonnet`, `opus` | What a launch may name. |
+| `MODEL_TAGS` | empty | `tag=model` pairs, e.g. `docs=sonnet tests=sonnet`. A task file's `**Tags:**` line then picks its model when the launch names `auto` (the default). `status` shows each tag's record by model. See [docs/MODELS.md](docs/MODELS.md). |
+| `MODEL_FLOOR`, `MODEL_FLOOR_ACTION` | empty, `raise` | e.g. `opus`: no model ranked below it in `MODEL_RANK` (`haiku sonnet opus fable`) runs, from a tag, by hand, in a plan or on restore. `raise` runs the floor instead; `refuse` launches nothing. |
 | `CLAUDE_FLAGS` | empty | Extra flags for every launch. See "Permissions" below. |
 | `REMOTE_CONTROL` | `off` | `on` connects each lane's Claude Code session to Remote Control as `<SESSION>-<lane>` (e.g. `parallel-A`), so a lane can list and message a supervisor on claude.ai, the Claude app, a cloud session or another computer. Without it a lane sees only sessions on this machine. Needs a claude.ai sign-in; see [docs/SUPERVISOR.md](docs/SUPERVISOR.md#8-reaching-a-supervisor-on-another-device). |
 | `LAUNCH_SETTINGS_EXTRA` | empty | JSON object members, without the braces, put first in the `--settings` each launch passes, e.g. `'"enabledPlugins":{"some-plugin@marketplace":false}'` to turn a plugin off for lanes only. Empty: the settings are only the hooks. |
@@ -223,6 +236,8 @@ change:
 | `PLAN_TIMEOUT` | `1800` | Seconds before a planner or closing round is stopped. |
 | `PLAN_REPORT` | `on` | `on`: when every sprint of a plan has landed, the relay starts its closing round, which writes the plan's report. |
 | `METRICS_DAYS` | `30` | `status` counts the sprints that ended in the last N days. |
+| `BUDGET_TOKENS`, `BUDGET_USD`, `BUDGET_DAY_TOKENS`, `BUDGET_DAY_USD` | empty | Spend caps: a lane's current task, and the lane over any 24 h, in tokens (fresh input + cache writes + output) or estimated dollars (at `PRICE_<model>`). `NAME_<lane>` sets one lane's. A lane over a cap gets no launch or relay until `cc-parallel budget lift`, and the wake a `CAP` event. A plan's cap is a `budget tokens=... usd=...` line in its `plan.md`. See [docs/BUDGETS.md](docs/BUDGETS.md). |
+| `BUDGET_ACTION` | `hold` | `block`: a capped lane's hooks also refuse its tool calls, so its turn winds down. |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. A launch queued for a resumed session nobody has given work to replaces it with a fresh session. |
 | `AUTOSTART_POLL` | `30` | Seconds between two looks at `HOLD_FILE` while `autostart run` waits at boot ([docs/AUTOSTART.md](docs/AUTOSTART.md)). |
 | `HELD_WARN_MIN` | 15 | The relay logs one `WARN HELD` line for an inbox file it has held this many minutes. `0`: no warning. |

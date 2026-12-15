@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.24 (15 Dec 2026)
+## 0.2.26 (15 Dec 2026)
 
 - **Autostart after a boot (optional, off by default).** `cc-parallel autostart install [--now] [--linger] | remove
   | status` writes, per config, a systemd user service `cc-parallel-<SESSION>.service` (a LaunchAgent on macOS). At
@@ -17,6 +17,32 @@ Earlier versions are described in their commit messages (`git log`).
   makes, and the session itself, the `CC_PARALLEL_CONF` it ran with.
 - Smoke test: install, status and remove with stub `systemctl`/`launchctl`; a run that waits on a missing hold file
   and on HOLD, then comes up on FREE; a second run on a session that is up.
+
+## 0.2.24 (15 Dec 2026)
+
+- **Spend caps per lane and per plan.** `BUDGET_TOKENS` and `BUDGET_USD` cap a lane's current task, and
+  `BUDGET_DAY_TOKENS` and `BUDGET_DAY_USD` the lane over any 24 h; `NAME_<lane>` sets one lane's. A plan caps all of
+  its sprints with a `budget tokens=... usd=...` line in `plan.md`. Tokens are fresh input + cache writes + output,
+  from the same transcripts as the sprint metrics; dollars are an estimate at `PRICE_<model>` (API list prices).
+  Every `BUDGET_CHECK` (60) seconds the relay counts, and a lane over a cap is capped: it gets no launch and no
+  relay line, the wake gets a `CAP` event and `ON_CHANGE` runs with `STATE=capped`. `BUDGET_ACTION="block"` also has
+  its hooks refuse tool calls, so the running turn winds down; the relay never types into a lane to pause it.
+  `cc-parallel budget` shows spend against caps (read-only), `budget lift LANE` lifts a lane's caps until its next
+  launch, `budget lift --plan CODE` a plan's. `status` and `doctor` name capped lanes. docs/BUDGETS.md.
+
+## 0.2.23 (15 Dec 2026)
+
+- **Models per task, by tag.** A task file's `**Tags:** docs, small` line (first 12 lines) picks its model through
+  `MODEL_TAGS` (`docs=sonnet tests=sonnet`) when the launch names `auto`: `launch`'s default, and `queue`'s while
+  `MODEL_TAGS` is set; plan lines may name it too. A named model wins over the tag. `cc-parallel model FILE` says
+  what would run and why.
+- **`MODEL_FLOOR`.** No model ranked below it in `MODEL_RANK` (`haiku sonnet opus fable`) runs: not from a tag, by
+  hand, in a plan, on restore, or as `PLAN_MODEL`. A model `MODEL_RANK` does not name counts as below.
+  `MODEL_FLOOR_ACTION=raise` (default) runs the floor instead and says so; `refuse` launches nothing (the relay
+  rejects it, `plan check` refuses the plan). `doctor` checks the floor and every tag against it.
+- **The record by tag.** `sprints.log` lines end with the task's tag; `status` shows each tag's tasks by the model
+  that ran them (ran, done, stop, landing rate, time and tokens per landed task) and marks the better one.
+  docs/MODELS.md.
 
 ## 0.2.22 (15 Dec 2026)
 
