@@ -2,14 +2,24 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.22 (15 Dec 2026)
+## 0.2.23 (15 Dec 2026)
 
 - **The dash: the wall as a read-only web page.** With `DASH="on"` the relay writes a page of every lane's state,
   task and time on it, the relay, the hold, the inbox with why each launch waits, recent rejects, the wake, plans and
   sprint metrics, and serves it with a small `python3` server. Loopback by default; `DASH_BIND="0.0.0.0"` opens it
   to a phone on your network behind a token (`cc-parallel dash url`, opened once, then a cookie). No script, no
   form, `GET`/`HEAD` for `/` only; never a prompt, a pane's screen, a Claude argument, a config command line or a
-  token. `status` and `doctor` report it. See docs/DASH.md.
+  token. `status` and `doctor` report it. Bottom-left it carries the same `PARALLEL v<version>` badge as the status
+  bar (red, with `installed vX: restart relay`, when the relay runs another version). See docs/DASH.md.
+
+## 0.2.22 (15 Dec 2026)
+
+- **The version is always in the bottom-left corner.** Every status line (each lane's, the relay window's and a
+  wall's) starts with `PARALLEL v<version>`: the version the running relay is on, which the relay now writes to
+  `relay/log/relay.version` when it starts (an older relay's version is read from its `START` log line). When it
+  differs from the installed cc-parallel the badge turns red and reads `installed v<new>: restart relay`. With no
+  relay running it shows the installed version.
+- Smoke test: the badge on a lane, the relay window and a wall, and a relay on an older version.
 
 ## 0.2.21 (15 Dec 2026)
 

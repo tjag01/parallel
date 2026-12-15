@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.22"
+VERSION="0.2.23"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -375,12 +375,24 @@ lane_look() {
 # bar LANE            a lane's status line: the lane as a chip in its state's colour, then state · model · sprint · time
 # bar --border LANE   the same, as a wall pane's title
 # bar --wall LANE...  the wall's own status line: one chip per lane, then how many lanes are in each state
+# ver_badge: "PARALLEL v<version>" for the bottom-left corner. The version is the running relay's (relay.version, or
+# its START log line), so a relay left on an old version shows it; red with what is installed when they differ.
+ver_badge() {
+  local rv=""
+  if relay_running; then
+    [ -f "$RELAY/log/relay.version" ] && rv="$(<"$RELAY/log/relay.version")"
+    [ -n "$rv" ] || rv="$(relay_version)"
+  fi
+  if [ -n "$rv" ] && [ "$rv" != "$VERSION" ]; then
+    printf '#[bg=colour203,fg=%s,bold] PARALLEL v%s #[bg=%s,fg=colour203,nobold] installed v%s: restart relay #[fg=%s] ' "$INK" "$rv" "$BAR_BG" "$VERSION" "$BAR_FG"
+  else printf '#[bg=colour75,fg=%s,bold] PARALLEL v%s #[bg=%s,fg=%s,nobold] ' "$INK" "${rv:-$VERSION}" "$BAR_BG" "$BAR_FG"; fi
+}
 cmd_bar() {
   local mode=line; case "${1:-}" in --border) mode=border; shift ;; --wall) mode=wall; shift ;; esac
   local sep=" · "; utf8 || sep=" | "
   if [ "$mode" = wall ]; then
     local l n=0 working=0 waiting=0 stop=0 dn=0 out
-    out="#[bg=colour75,fg=$INK,bold] PARALLEL #[bg=$BAR_BG,fg=$BAR_FG,nobold] "
+    out="$(ver_badge)"
     for l in "$@"; do is_lane "$l" || continue; lane_look "$l"; n=$((n + 1))
       out+="#[bg=$look_col,fg=$INK,bold] $l #[bg=$BAR_BG,fg=$BAR_FG,nobold] "
       case "$look_key" in working) working=$((working + 1)) ;; waiting) waiting=$((waiting + 1)) ;; stop) stop=$((stop + 1)) ;; done) dn=$((dn + 1)) ;; esac
@@ -393,6 +405,7 @@ cmd_bar() {
     printf '%s #[default]' "$out"; return 0
   fi
   local l="${1:-}"
+  [ "$mode" = line ] && ver_badge
   if ! is_lane "$l"; then   # the relay window, or any other
     if [ "$l" = relay ] && relay_running; then printf '#[bg=colour75,fg=%s,bold] relay #[bg=%s,fg=%s,nobold] running #[default]' "$INK" "$BAR_BG" "$BAR_DIM"
     else printf '#[bg=colour245,fg=%s,bold] %s #[default]' "$INK" "$l"; fi
@@ -433,7 +446,7 @@ cmd_statusbar() {
       *) continue ;;
     esac
     tmux set-option -t "=$s:" status-style "bg=$BAR_BG,fg=$BAR_FG" >/dev/null
-    tmux set-option -t "=$s:" status-left-length 160 >/dev/null
+    tmux set-option -t "=$s:" status-left-length 200 >/dev/null
     tmux set-option -t "=$s:" status-left "#($q bar #{window_name})" >/dev/null
     tmux set-option -t "=$s:" status-right "#[fg=$BAR_DIM] %H:%M %d-%b-%y " >/dev/null
     tmux set-option -t "=$s:" status-interval 10 >/dev/null
@@ -1397,9 +1410,12 @@ ul { list-style: none; margin: 0; padding: 0; }
 .box li + li { margin-top: 6px; } .bad { color: var(--stop); font-weight: 600; } .good { color: var(--working); }
 pre { margin: 0; overflow-x: auto; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .stale { background: var(--stop); color: #fff; padding: 8px 12px; border-radius: 8px; margin-top: 12px; font-weight: 600; }
-footer { margin-top: 22px; font-size: 12px; }
+footer { margin-top: 22px; margin-bottom: 40px; font-size: 12px; }
+.badge { position: fixed; left: 0; bottom: 0; margin: 0; padding: 4px 10px; font-size: 13px; background: #2a2a28; color: #e6e6e1; border-top-right-radius: 8px; }
+.badge b { background: var(--done); color: #fff; padding: 1px 6px; border-radius: 4px; margin-right: 4px; }
+.badge.old { color: #ffb3b0; } .badge.old b { background: var(--stop); }
 </style></head><body>
-<header><h1>PARALLEL v$(h "$VERSION") <span>$(h "$SESSION")</span></h1>
+<header><h1>PARALLEL <span>$(h "$SESSION")</span></h1>
 <p class="sum">$sum</p></header>
 <!--STALE-->
 <h2>Lanes</h2>
@@ -1407,7 +1423,7 @@ footer { margin-top: 22px; font-size: 12px; }
 ${cards}</ul>
 EOF
   echo '<h2>Machine</h2><ul class="box">'
-  local rv hb; rv="$(relay_version)"
+  local rv="" hb; [ -f "$RELAY/log/relay.version" ] && rv="$(<"$RELAY/log/relay.version")"; [ -n "$rv" ] || rv="$(relay_version)"
   if relay_running; then
     hb="$(mtime "$RELAY/log/heartbeat")"; hb="${hb:+$(( now_s - hb ))}"
     printf '<li>relay <span class="good">running</span>, version %s, last poll %s ago' "$(h "${rv:-?}")" "$(age_str "${hb:-0}")"
@@ -1458,6 +1474,10 @@ EOF
   done
   [ "$first" = 0 ] && echo '</ul>'
   printf '<h2>Sprints</h2><div class="box"><pre>%s</pre></div>\n' "$(h "$(status_metrics "$now_s" 2>/dev/null)")"
+  local bv=""; relay_running && bv="$rv"   # the badge, as ver_badge: the running relay's version; red when not the installed one
+  if [ -n "$bv" ] && [ "$bv" != "$VERSION" ]; then
+    printf '<p class="badge old"><b>PARALLEL v%s</b> installed v%s: restart relay</p>\n' "$(h "$bv")" "$(h "$VERSION")"
+  else printf '<p class="badge"><b>PARALLEL v%s</b></p>\n' "$(h "${bv:-$VERSION}")"; fi
   printf '<footer class="dim">updated %s · cc-parallel %s · read-only · refreshes every %ss</footer>\n</body></html>\n' \
     "$(date '+%H:%M:%S %Z, %d %b')" "$(h "$VERSION")" "$DASH_REFRESH"
 }
@@ -1805,6 +1825,7 @@ cmd_relay() {
   dash_stop() { [ -n "$DASH_PID" ] && [ "$DASH_PID" != none ] && kill "$DASH_PID" 2>/dev/null; rm -f "$DASH_DIR/server.pid"; return 0; }
   trap 'dash_stop; log "EXIT relay (pid $$)"' EXIT
   trap 'log "TERM relay (pid $$)"; exit 143' TERM
+  echo "$VERSION" >"$RELAY/log/relay.version"
   log "START relay $VERSION (pid $$) lanes: $LANES${HOLD_FILE:+ hold file: $HOLD_FILE}${WAKE_CMD:+ wake: on}"
   [ -z "$WAKE_CMD" ] || { wake_baseline; wake_scan ""; }   # events a stopped relay or a lost batch left in pending
   echo "relay $VERSION watching $RELAY/inbox (Ctrl-C is ignored; stop it with: kill $$)"

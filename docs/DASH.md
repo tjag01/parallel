@@ -3,6 +3,8 @@
 `DASH="on"` in the config gives you the wall in a browser: every lane's state, task and time on it, then the relay,
 the machine hold, what waits in the inbox and why, recent rejects, the wake, running plans and the sprint metrics.
 It is the same picture as `cc-parallel status`, laid out for a phone, in light or dark as the phone is set.
+Bottom-left it carries the status bar's `PARALLEL v<version>` badge: the running relay's version, red with
+`installed vX: restart relay` when that is not the installed one.
 
 It is **read-only**. The page has no script, no form and no button, and the server answers `GET` and `HEAD` for `/`
 alone. Nothing on it can type into a lane, queue a launch or change a file.
