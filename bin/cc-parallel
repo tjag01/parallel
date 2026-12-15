@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.23"
+VERSION="0.2.24"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -69,6 +69,13 @@ WORKTREE_ROOT=""                   # other lanes live at $WORKTREE_ROOT/<lane, l
 PROMPT_DIR="$HOME/Downloads"       # where task, sprint and ruling files are read from
 MODELS="opus sonnet"               # models a launch may name
 DEFAULT_MODEL="opus"
+# Models per task (docs/MODELS.md). A task file's "**Tags:** docs, small" line (in its first 12 lines) picks its model
+# through MODEL_TAGS when a launch names the model "auto" (launch's default, and queue's while MODEL_TAGS is set).
+MODEL_TAGS=""                      # tag=model pairs, e.g. "docs=sonnet tests=sonnet risky=opus"; first mapped tag wins
+MODEL_RANK="haiku sonnet opus fable"   # models from weakest to strongest, for MODEL_FLOOR
+MODEL_FLOOR=""                     # e.g. "opus": no lane, restore or plan round runs a model ranked below it (a model
+                                   # MODEL_RANK does not name counts as below). Empty: no floor
+MODEL_FLOOR_ACTION="raise"         # raise: run MODEL_FLOOR instead, and say so; refuse: launch nothing (the relay rejects it)
 DEFAULT_MODE="task"                # task | sprint | ground | resume (templates in $CONF_DIR/kickoff/)
 CLAUDE_BIN="claude"                # the Claude Code command
 CLAUDE_FLAGS=""                    # extra flags for every launch, e.g. "--dangerously-skip-permissions" (read the README first)
@@ -457,6 +464,8 @@ LANES="$LANES"
 PROMPT_DIR="$PROMPT_DIR"
 MODELS="$MODELS"
 DEFAULT_MODEL="$DEFAULT_MODEL"
+# MODEL_TAGS="docs=sonnet tests=sonnet"   # a task's "**Tags:**" line picks its model (docs/MODELS.md)
+# MODEL_FLOOR="opus"                      # never run a model ranked below this (MODEL_RANK); MODEL_FLOOR_ACTION raise|refuse
 DEFAULT_MODE="$DEFAULT_MODE"
 CLAUDE_FLAGS=""
 # ON_CHANGE='$onchange'
@@ -621,6 +630,41 @@ task_code() { # task file -> its code: the first word of its heading ("# T101 ·
   if [[ $first =~ $re ]]; then printf '%s' "${BASH_REMATCH[1]}"; else basename -- "$1" .md; fi
 }
 label_model() { local v="MODEL_LABEL_$1"; printf '%s' "${!v:-$1}"; }
+# Models per task. pick_model FILE [MODEL|auto] sets PICK_MODEL (what to run), PICK_TAG (the tag the task is counted
+# under in sprints.log: the mapped one, else its first, else -) and PICK_WHY; it returns 1 when MODEL_FLOOR refuses.
+task_tags() { # task file -> its tags, lower case, space separated: from "**Tags:** a, b" or "Tag: a" in its first 12 lines
+  head -n 12 -- "$1" 2>/dev/null | awk '{ l = tolower($0); sub(/\r$/, "", l)
+    if (match(l, /^[ \t]*(\*\*)?tags?(\*\*)?:(\*\*)?[ \t]*/)) { r = substr(l, RLENGTH + 1); gsub(/[,;]/, " ", r)
+      n = split(r, w, /[ \t]+/); o = ""; for (i = 1; i <= n; i++) if (w[i] ~ /^[a-z0-9][a-z0-9_.-]*$/) o = o (o == "" ? "" : " ") w[i]
+      print o; exit } }'
+}
+tag_model() { local p; for p in $MODEL_TAGS; do [ "${p%%=*}" = "$1" ] && [ "$p" != "${p#*=}" ] && { printf '%s' "${p#*=}"; return 0; }; done; return 0; }
+model_rank() { local i=0 x; for x in $MODEL_RANK; do i=$((i + 1)); [ "$x" = "$1" ] && { echo "$i"; return 0; }; done; echo 0; }
+below_floor() { # model -> 0 when MODEL_FLOOR is set and the model ranks below it; a model MODEL_RANK lacks is below any floor
+  [ -n "$MODEL_FLOOR" ] && [ "$1" != "$MODEL_FLOOR" ] || return 1
+  local r f; r="$(model_rank "$1")"; f="$(model_rank "$MODEL_FLOOR")"
+  [ "$r" -eq 0 ] || [ "$f" -eq 0 ] || [ "$r" -lt "$f" ]
+}
+floor_refuses() { [ "${MODEL_FLOOR_ACTION,,}" = refuse ]; }
+floored() { # model -> the model to run under MODEL_FLOOR (stdout); 1 when the floor refuses it
+  if below_floor "$1"; then floor_refuses && return 1; printf '%s' "$MODEL_FLOOR"; else printf '%s' "$1"; fi
+}
+pick_model() {
+  local want="${2:-auto}" tags t m=""
+  PICK_TAG="-"; PICK_WHY=""; tags="$(task_tags "$1")"
+  if [ "$want" = auto ]; then
+    for t in $tags; do m="$(tag_model "$t")"; [ -n "$m" ] && { PICK_TAG="$t"; PICK_WHY="tag $t"; break; }; done
+    [ -n "$m" ] || { m="$DEFAULT_MODEL"; PICK_WHY="DEFAULT_MODEL"; }
+  else m="$want"; PICK_WHY="named"; fi
+  [ "$PICK_TAG" = - ] && [ -n "$tags" ] && PICK_TAG="${tags%% *}"
+  PICK_MODEL="$m"
+  if below_floor "$m"; then
+    floor_refuses && { PICK_WHY="$m ($PICK_WHY) is below MODEL_FLOOR $MODEL_FLOOR"; return 1; }
+    PICK_MODEL="$MODEL_FLOOR"; PICK_WHY="$PICK_WHY; $m raised to MODEL_FLOOR"
+  fi
+  case " $MODELS " in *" $PICK_MODEL "*) ;; *) PICK_WHY="$PICK_MODEL ($PICK_WHY) is not one of MODELS: $MODELS"; return 1 ;; esac
+  return 0
+}
 sprint_name() { # task file -> "T102 FIX-LOGIN" (its first heading up to the colon, without "Sprint"/"·")
   local t; t="$(first_line "$1")"
   [[ $t == \#* ]] && { t="${t#\#}"; t="${t#"${t%%[! ]*}"}"; }       # the heading's "# "
@@ -810,12 +854,14 @@ cmd_wall() {
 # launch: start Claude Code in a lane on a file from PROMPT_DIR, with the kickoff for its mode and the status hooks.
 # ---------------------------------------------------------------------------------------------------------------
 cmd_launch() {
-  local lane="${1:-}" file="${2:-}" model="${3:-$DEFAULT_MODEL}" mode="${4:-}"
-  is_lane "$lane" || die "launch: usage: cc-parallel launch <lane> <file in $PROMPT_DIR> [model] [task|sprint|ground|resume]"
+  local lane="${1:-}" file="${2:-}" model="${3:-auto}" mode="${4:-}"
+  is_lane "$lane" || die "launch: usage: cc-parallel launch <lane> <file in $PROMPT_DIR> [model|auto] [task|sprint|ground|resume]"
   local path="$PROMPT_DIR/$file" dir; dir="$(lane_dir "$lane")"
   [ -n "$file" ] && [ -f "$path" ] || die "launch: not found: $path"
   is_remote "$lane" || [ -d "$dir" ] || die "launch: lane directory not found: $dir"
-  case " $MODELS " in *" $model "*) ;; *) die "launch: model must be one of: $MODELS" ;; esac
+  case " $MODELS auto " in *" $model "*) ;; *) die "launch: model must be auto or one of: $MODELS" ;; esac
+  pick_model "$path" "$model" || die "launch: not launched: $PICK_WHY"
+  local tag="$PICK_TAG" why="$PICK_WHY"; model="$PICK_MODEL"
   if [ -z "$mode" ]; then
     if head -n 12 -- "$path" | grep -qi '^\*\*Kind:\*\* a read-only'; then mode=ground; else mode="$DEFAULT_MODE"; fi
   fi
@@ -845,7 +891,7 @@ cmd_launch() {
   printf '%s\n' "$code" >"$STATUS/$lane.code"                                              # what gc must not touch
   printf '%s\n' "$model" >"$STATUS/$lane.model"                                            # what restore resumes with
   rm -f -- "$STATUS/$lane.session" "$STATUS/$lane.sessions" "$STATUS/$lane.exited" "$STATUS/$lane.restored"  # the new session's hooks record it
-  printf '%s %s %s %s\n' "$(date +%s)" "$code" "$model" "$mode" >"$STATUS/$lane.sprint"  # what sprint_close reads
+  printf '%s %s %s %s %s\n' "$(date +%s)" "$code" "$model" "$mode" "$tag" >"$STATUS/$lane.sprint"  # what sprint_close reads
   printf '%s · %s\n' "$(label_model "$model")" "$(sprint_name "$path")" >"$STATUS/$lane.label"  # the status line's
   { local w; w="$(win "$lane")"; [ -n "$w" ] && tmux set-option -w -t "$w" @cc_label "$(<"$STATUS/$lane.label")"; } >/dev/null 2>&1
   local rc=()
@@ -858,10 +904,10 @@ cmd_launch() {
     # shellcheck disable=SC2086
     sc="$(remote_script "$lane" launch "$REMOTE_CLAUDE_BIN" --model "$model" --settings "$(launch_settings "$bin")" ${rc[@]+"${rc[@]}"} $CLAUDE_FLAGS "$prompt")" \
       && remote_run "$lane" "$sc" || die "launch: could not start lane $lane on $h"
-    echo "lane $lane · $h:$dir · $code · $model · $mode${rc:+ · Remote Control as ${rc[1]}}"
+    echo "lane $lane · $h:$dir · $code · $model ($why) · $mode${rc:+ · Remote Control as ${rc[1]}}"
     return 0
   fi
-  echo "lane $lane · $dir · $code · $model · $mode${rc:+ · Remote Control as ${rc[1]}}"
+  echo "lane $lane · $dir · $code · $model ($why) · $mode${rc:+ · Remote Control as ${rc[1]}}"
   cd "$dir" || die "launch: cannot cd to $dir"
   export CC_PARALLEL_LANE="$lane" CC_PARALLEL_STATUS="$STATUS" CC_PARALLEL_BIN="$SELF"
   # shellcheck disable=SC2086
@@ -926,7 +972,9 @@ cmd_restore() {
   why="$(restorable "$lane")" || die "restore: lane $lane has nothing to resume: $why"
   machine_hold && die "restore: $HOLD_WHY; not resuming lane $lane until it says FREE"
   id="$(session_id "$lane")"
-  local model; model="$(lane_model "$lane")"
+  local model was; was="$(lane_model "$lane")"
+  model="$(floored "$was")" || die "restore: lane $lane ran $was, below MODEL_FLOOR $MODEL_FLOOR (MODEL_FLOOR_ACTION refuse); not resumed"
+  [ "$model" = "$was" ] || echo "restore: lane $lane ran $was; resuming with $model (MODEL_FLOOR)"
   if is_remote "$lane"; then remote_restore "$lane" "$id" "$model"; return; fi
   printf 'starting %s restore %s\n' "$(date +%s)" "${id:0:8}" >"$STATUS/$lane"
   printf '%s\n' "$id" >"$STATUS/$lane.restored"   # until a launch or a relay: a queued launch replaces this session (relay)
@@ -1004,7 +1052,8 @@ cmd_done() {
 # ---------------------------------------------------------------------------------------------------------------
 # Sprint metrics. launch opens a task ($STATUS/<lane>.sprint: start, code, model, mode); the next launch on that lane
 # closes it with one line in $STATUS/sprints.log:
-#   <end epoch> <lane> <code> <model> <mode> <outcome> <start epoch> <input> <cache write> <cache read> <output>
+#   <end epoch> <lane> <code> <model> <mode> <outcome> <start epoch> <input> <cache write> <cache read> <output> <tag>
+# (tag: the task's tag as pick_model counted it, or -; lines before 0.2.23 have none)
 # outcome: done (it ran cc-parallel done; its end is then), stop (no done, but a STOP file newer than its start; its
 # end is the newest such file), left (neither: it was replaced, or ended some other way; its end is the next launch).
 # Tokens are summed from the transcripts of every session the task's hooks saw ($STATUS/<lane>.sessions), each API
@@ -1062,9 +1111,9 @@ stop_after() { # lane epoch -> the newest STOP file's mtime newer than epoch, or
   local f m best=0; for f in $(lane_evdir "$1")/$STOP_GLOB; do [ -e "$f" ] || continue; m="$(mtime "$f" || echo 0)"; [ "$m" -gt "$2" ] && [ "$m" -gt "$best" ] && best="$m"; done
   [ "$best" -gt 0 ] && printf '%s' "$best"; return 0
 }
-sprint_open() { # lane -> sets SP_START SP_CODE SP_MODEL SP_MODE; 1 when the lane has no task on record
-  SP_START=""; SP_CODE=""; SP_MODEL=""; SP_MODE=""
-  if [ -s "$STATUS/$1.sprint" ]; then read -r SP_START SP_CODE SP_MODEL SP_MODE _ <"$STATUS/$1.sprint"
+sprint_open() { # lane -> sets SP_START SP_CODE SP_MODEL SP_MODE SP_TAG; 1 when the lane has no task on record
+  SP_START=""; SP_CODE=""; SP_MODEL=""; SP_MODE=""; SP_TAG=""
+  if [ -s "$STATUS/$1.sprint" ]; then read -r SP_START SP_CODE SP_MODEL SP_MODE SP_TAG _ <"$STATUS/$1.sprint"
   elif [ -f "$STATUS/$1.code" ]; then   # launched before 0.2.15
     SP_START="$(mtime "$STATUS/$1.code")"; SP_CODE="$(tr -d '[:space:]' <"$STATUS/$1.code")"; SP_MODEL="$(lane_model "$1")"; SP_MODE="-"
   fi
@@ -1083,7 +1132,7 @@ sprint_outcome() { # lane -> sets SP_OUT and SP_END for its current task (as it 
 sprint_close() { # lane: append its task's line to sprints.log (launch runs it before it starts the next task)
   sprint_open "$1" || return 0
   local tk; sprint_outcome "$1"; tk="$(sprint_transcripts "$1" | { mapfile -t ts; lane_tokens "$1" ${ts[@]+"${ts[@]}"}; })"
-  printf '%s %s %s %s %s %s %s %s\n' "$SP_END" "$1" "$SP_CODE" "${SP_MODEL:--}" "${SP_MODE:--}" "$SP_OUT" "$SP_START" "$tk" >>"$STATUS/sprints.log"
+  printf '%s %s %s %s %s %s %s %s %s\n' "$SP_END" "$1" "$SP_CODE" "${SP_MODEL:--}" "${SP_MODE:--}" "$SP_OUT" "$SP_START" "$tk" "${SP_TAG:--}" >>"$STATUS/sprints.log"
   rm -f -- "$STATUS/$1.sprint"
 }
 lane_streak() { # lane -> how many of its tasks in a row, newest first, ran done (left ones are skipped; a stop ends it)
@@ -1121,6 +1170,25 @@ status_metrics() { # the sprints section of status
             if (d[m] > 0) line = line sprintf(", %dh%02dm and %.0fk output tokens per done", t[m] / d[m] / 3600, (t[m] / d[m]) % 3600 / 60, u[m] / d[m] / 1000)
             sep = "; " }
           if (line != "") print "by model: " line }' "$STATUS/sprints.log"
+  status_tags "$cut"
+}
+status_tags() { # cut epoch: each tag's tasks by the model that ran them, so a cheaper model's record sits beside opus's
+  local rows; rows="$(awk -v c="$1" '$1 >= c && NF >= 12 && $12 != "-" { k = $12 " " $4; n[k]++; o[k, $6]++
+      if ($6 == "done") { t[k] += $1 - $7; i[k] += $8 + $9; r[k] += $10; u[k] += $11 } }
+    END { for (k in n) { d = o[k, "done"] + 0; printf "%s %d %d %d %d", k, n[k], d, o[k, "stop"] + 0, int(100 * d / n[k] + 0.5)
+            if (d > 0) printf " %.0f %.0f %.0f %.0f\n", t[k] / d, i[k] / d, r[k] / d, u[k] / d; else print " - - - -" } }' "$STATUS/sprints.log" | sort)"
+  [ -n "$rows" ] || return 0
+  # The best choice for a tag: the highest landing rate, then the fewest output tokens per landed task (two or more models).
+  local best; best="$(awk '{ if (!($1 in br) || $6 > br[$1] || ($6 == br[$1] && $10 != "-" && (bo[$1] == "-" || $10 + 0 < bo[$1] + 0))) { br[$1] = $6; bo[$1] = $10; bm[$1] = $2 }; m[$1]++ }
+    END { for (g in m) if (m[g] > 1) print g, bm[g] }' <<<"$rows")"
+  echo "by tag and model (MODEL_TAGS picks the model; tokens per done: fresh input + cache writes / cache reads / output)"
+  printf '  %-14s %-8s %4s %4s %4s %5s  %-9s %-20s\n' TAG MODEL RAN DONE STOP RATE "AVG DONE" "TOKENS PER DONE"
+  local g m n d sp rt ti tin tr tu avg tok mark
+  while read -r g m n d sp rt ti tin tr tu; do
+    avg="-"; tok="-"; [ "$ti" = - ] || { avg="$(dur_str "$ti")"; tok="$(num_str "$tin")/$(num_str "$tr")/$(num_str "$tu")"; }
+    mark=""; grep -qx "$g $m" <<<"$best" && mark="best"
+    printf '  %-14s %-8s %4s %4s %4s %4s%%  %-9s %-20s %s\n' "$g" "$m" "$n" "$d" "$sp" "$rt" "$avg" "$tok" "$mark"
+  done <<<"$rows"
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1166,7 +1234,8 @@ plan_check() { # code -> prints every problem; 0 when none
     n=$((n + 1))
     is_lane "$l" || { echo "line $n: no lane $l (lanes: $LANES)"; bad=1; }
     [[ $f =~ ^[A-Za-z0-9_.-]+$ ]] && [ -f "$d/$f" ] || { echo "line $n: sprint file '$f' is not in $d"; bad=1; }
-    case " $MODELS " in *" $m "*) ;; *) echo "line $n: model '$m' is not one of: $MODELS"; bad=1 ;; esac
+    case " $MODELS auto " in *" $m "*) ;; *) echo "line $n: model '$m' is not auto or one of: $MODELS"; bad=1 ;; esac
+    case " $MODELS auto " in *" $m "*) pick_model "$d/$f" "$m" || { echo "line $n: $PICK_WHY"; bad=1; } ;; esac
     [[ $mo =~ ^(task|sprint|ground|resume)$ ]] || { echo "line $n: mode '$mo' is not task, sprint, ground or resume"; bad=1; }
     [ "$t" != - ] || { echo "line $n: no touch= globs (say which files the sprint may change)"; bad=1; }
     if [ -f "$PROMPT_DIR/$f" ] && [ -f "$d/$f" ] && ! cmp -s "$PROMPT_DIR/$f" "$d/$f"; then echo "line $n: $PROMPT_DIR/$f exists and differs"; bad=1; fi
@@ -1228,12 +1297,22 @@ repository, run builds, commit or push. If the goal cannot be split safely, writ
 say why. The supervisor's method is in {supervisor}.
 EOF
 }
+plan_model_ok() { # PLAN_MODEL under MODEL_FLOOR: raised (and said) or refused
+  local m; m="$(floored "$PLAN_MODEL")" || die "plan: PLAN_MODEL $PLAN_MODEL is below MODEL_FLOOR $MODEL_FLOOR (MODEL_FLOOR_ACTION refuse)"
+  [ "$m" = "$PLAN_MODEL" ] || { echo "plan: PLAN_MODEL $PLAN_MODEL raised to $m (MODEL_FLOOR)"; PLAN_MODEL="$m"; }
+  case " $MODELS " in *" $PLAN_MODEL "*) ;; *) die "plan: PLAN_MODEL $PLAN_MODEL is not one of: $MODELS" ;; esac
+}
+plan_models() { # the models a planner may give a sprint: MODELS less those below MODEL_FLOOR, and auto when MODEL_TAGS is set
+  local m o=""; for m in $MODELS; do below_floor "$m" || o="$o $m"; done
+  [ -n "$MODEL_TAGS" ] && o="$o auto (picks by the sprint's \"**Tags:**\" line: $MODEL_TAGS)"
+  printf '%s' "${o# }"
+}
 plan_new() { # GOAL file in PROMPT_DIR -> a planner round writes $PLANS/<code>/ (plan.md and sprints); nothing launches
   local goal="${1:-}" path code d l why free="" busy="" lab prompt rc
   [ -n "$goal" ] && [ -f "$PROMPT_DIR/$goal" ] || die "plan: usage: cc-parallel plan new <GOAL file in $PROMPT_DIR>"
   need_repo; path="$PROMPT_DIR/$goal"; code="$(task_code "$path")"; d="$(plan_dir "$code")"
   [ -e "$d/plan.md" ] && die "plan: $d/plan.md exists already (move it aside to plan $code again)"
-  case " $MODELS " in *" $PLAN_MODEL "*) ;; *) die "plan: PLAN_MODEL $PLAN_MODEL is not one of: $MODELS" ;; esac
+  plan_model_ok
   for l in $LANES; do
     if why="$(lane_free "$l")"; then free="$free $l"
     else lab=""; [ -f "$STATUS/$l.label" ] && IFS= read -r lab <"$STATUS/$l.label"; busy="$busy; $l (${lab:-busy}: $why)"; fi
@@ -1244,7 +1323,7 @@ plan_new() { # GOAL file in PROMPT_DIR -> a planner round writes $PLANS/<code>/ 
   write_plan_prompt; prompt="$(<"$CONF_DIR/plan-prompt.txt")"
   prompt="${prompt//\{code\}/$code}"; prompt="${prompt//\{goal\}/$d/goal.md}"; prompt="${prompt//\{dir\}/$d}"
   prompt="${prompt//\{free\}/${free# }}"; busy="${busy#; }"; prompt="${prompt//\{busy\}/${busy:-none}}"
-  prompt="${prompt//\{models\}/$MODELS}"; prompt="${prompt//\{max\}/$PLAN_MAX_LANES}"
+  prompt="${prompt//\{models\}/$(plan_models)}"; prompt="${prompt//\{max\}/$PLAN_MAX_LANES}"
   prompt="${prompt//\{template\}/$(dirname -- "$(dirname -- "$SELF")")/examples/sprint-template.md}"
   prompt="${prompt//\{supervisor\}/$(dirname -- "$(dirname -- "$SELF")")/docs/SUPERVISOR.md}"
   printf '%s\n' "$prompt" >"$d/planner-prompt.txt"
@@ -1277,7 +1356,7 @@ plan_close() { # code: a headless closing round reads each sprint's report and w
   local code="${1:-}" d since l f m mo t c sp="" prompt rc
   [ -n "$code" ] || die "plan: usage: cc-parallel plan close CODE"; d="$(plan_dir "$code")"
   [ -f "$d/go" ] || die "plan: $code has not gone"
-  need_repo; read -r since _ <"$d/go"
+  need_repo; plan_model_ok; read -r since _ <"$d/go"
   while read -r l f m mo t; do c="$(task_code "$d/$f")"; sp="$sp
 - $c ($f): lane $l, $(lane_where "$l"), $(plan_sprint_state "$l" "$c" "$since")"; done < <(plan_lines "$d/plan.md")
   local said=""; while machine_hold; do [ -n "$said" ] || { echo "plan: waiting, $HOLD_WHY"; said=1; }; sleep "$POLL"; done
@@ -1529,6 +1608,7 @@ cmd_doctor() {
   local m miss=""; for m in task sprint ground resume; do [ -f "$CONF_DIR/kickoff/$m.txt" ] || miss="$miss $m"; done
   [ -z "$miss" ] && d_ok "kickoff templates for task, sprint, ground and resume" || d_warn "no kickoff template for:$miss (launch writes the defaults)"
   case " $MODELS " in *" $DEFAULT_MODEL "*) d_ok "DEFAULT_MODEL $DEFAULT_MODEL is one of MODELS ($MODELS)" ;; *) d_fail "DEFAULT_MODEL $DEFAULT_MODEL is not one of MODELS ($MODELS)" ;; esac
+  doctor_models
 
   # State.
   local s; for s in "$STATUS" "$RELAY/inbox" "$RELAY/sent" "$RELAY/rejected" "$RELAY/log"; do
@@ -1700,14 +1780,17 @@ cmd_send() {
   echo "queued for lane $lane: $file"
 }
 cmd_queue() {
-  local lane="${1:-}" file="${2:-}" model="${3:-$DEFAULT_MODEL}" mode="${4:-$DEFAULT_MODE}" ex=""
+  local dm="$DEFAULT_MODEL"; [ -n "$MODEL_TAGS" ] && dm=auto   # with tags, the relay's launch picks by the file's tag
+  local lane="${1:-}" file="${2:-}" model="${3:-$dm}" mode="${4:-$DEFAULT_MODE}" ex=""
   local a; for a in "$@"; do case "$a" in --exit) ex="exit" ;; --after-done) ex="next" ;; esac; done
-  case "$model" in --exit|--after-done) model="$DEFAULT_MODEL" ;; esac; case "$mode" in --exit|--after-done) mode="$DEFAULT_MODE" ;; esac
+  case "$model" in --exit|--after-done) model="$dm" ;; esac; case "$mode" in --exit|--after-done) mode="$DEFAULT_MODE" ;; esac
   is_lane "$lane" && [ -f "$PROMPT_DIR/$file" ] || die "queue: usage: cc-parallel queue <lane> <file in $PROMPT_DIR> [model] [mode] [--exit | --after-done]"
+  pick_model "$PROMPT_DIR/$file" "$model" || die "queue: not queued: $PICK_WHY"
   local line; line="$file $model $mode $(sha8 "$PROMPT_DIR/$file") $ex"
   inbox_put "$lane" launch "${line% }" >/dev/null || die "queue: could not write to $RELAY/inbox"
   case "$ex" in exit) ex=", exit first" ;; next) ex=", after the lane's current task runs cc-parallel done" ;; esac
-  echo "queued launch for lane $lane: $file ($model, $mode$ex)"
+  local runs=""; [ "$PICK_MODEL" = "$model" ] || runs=" runs $PICK_MODEL: $PICK_WHY"
+  echo "queued launch for lane $lane: $file ($model$runs, $mode$ex)"
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1833,7 +1916,7 @@ cmd_relay() {
     local file model mode s8 ex extra
     read -r file model mode s8 ex extra <<<"$line"
     [[ "$file" =~ ^[A-Za-z0-9_.-]+$ ]] || { reject "$f" "bad file name"; return; }
-    case " $MODELS " in *" $model "*) ;; *) reject "$f" "model must be one of: $MODELS"; return ;; esac
+    case " $MODELS auto " in *" $model "*) ;; *) reject "$f" "model must be auto or one of: $MODELS"; return ;; esac
     [[ "$mode" =~ ^(task|sprint|ground|resume)$ ]] || { reject "$f" "bad mode"; return; }
     [[ "$s8" =~ ^[0-9a-f]{8}$ ]] || { reject "$f" "4th field must be the file's sha8"; return; }
     { [ -z "$ex" ] || [ "$ex" = exit ] || [ "$ex" = next ]; } && [ -z "$extra" ] || { reject "$f" "5th field must be empty, exit or next"; return; }
@@ -1841,6 +1924,7 @@ cmd_relay() {
       local flag=""; case "$ex" in exit) flag=" --exit" ;; next) flag=" --after-done" ;; esac
       stale "$f" "$file" "$s8" "cc-parallel queue $lane $file $model $mode$flag"; return
     fi
+    pick_model "$PROMPT_DIR/$file" "$model" || { reject "$f" "$PICK_WHY"; return; }   # MODEL_FLOOR refuses, or no such model
     # A lane's launches go in the order they were queued: none starts, arms or sends /exit while an earlier one for
     # the same lane still waits. The relay walks the inbox once per poll, so without this a `done` that lands after
     # it held the first of a chain but before it reached the second would start the second first.
@@ -2248,6 +2332,36 @@ DESK
   echo "installed $d/cc-parallel.desktop"
 }
 
+doctor_models() { # MODEL_TAGS, MODEL_FLOOR and the models that would run under them
+  local p t m bad=""
+  for p in $MODEL_TAGS; do
+    t="${p%%=*}"; m="${p#*=}"
+    if [ "$p" = "$m" ] || [ -z "$m" ] || ! [[ $t =~ ^[a-z0-9][a-z0-9_.-]*$ ]]; then d_fail "MODEL_TAGS: '$p' is not tag=model (tags are lower case)"; bad=1; continue; fi
+    case " $MODELS " in *" $m "*) ;; *) d_fail "MODEL_TAGS: tag $t names $m, which is not one of MODELS ($MODELS)"; bad=1; continue ;; esac
+    if below_floor "$m"; then
+      if floor_refuses; then d_fail "MODEL_TAGS: tag $t names $m, below MODEL_FLOOR $MODEL_FLOOR: its tasks are refused"
+      else d_warn "MODEL_TAGS: tag $t names $m, below MODEL_FLOOR $MODEL_FLOOR: its tasks run $MODEL_FLOOR"; fi; bad=1
+    fi
+  done
+  [ -n "$MODEL_TAGS" ] && [ -z "$bad" ] && d_ok "MODEL_TAGS: $MODEL_TAGS"
+  [ -n "$MODEL_FLOOR" ] || return 0
+  if [ "$(model_rank "$MODEL_FLOOR")" -eq 0 ]; then d_fail "MODEL_FLOOR $MODEL_FLOOR is not in MODEL_RANK ($MODEL_RANK): every other model counts as below it"
+  else case " $MODELS " in *" $MODEL_FLOOR "*) d_ok "MODEL_FLOOR $MODEL_FLOOR ($MODEL_FLOOR_ACTION): nothing ranked below it in MODEL_RANK runs" ;; *) d_fail "MODEL_FLOOR $MODEL_FLOOR is not one of MODELS ($MODELS)" ;; esac; fi
+  case "${MODEL_FLOOR_ACTION,,}" in raise|refuse) ;; *) d_warn "MODEL_FLOOR_ACTION $MODEL_FLOOR_ACTION is not raise or refuse (read as raise)" ;; esac
+  for p in DEFAULT_MODEL PLAN_MODEL; do
+    m="${!p}"; below_floor "$m" || continue
+    if floor_refuses; then d_fail "$p $m is below MODEL_FLOOR $MODEL_FLOOR and is refused"; else d_warn "$p $m is below MODEL_FLOOR $MODEL_FLOOR: $MODEL_FLOOR runs instead"; fi
+  done
+}
+# model FILE [MODEL|auto]: which model a launch of FILE would run, and why (read-only; exit 1 when it would not launch)
+cmd_model() {
+  local file="${1:-}" path; [ -n "$file" ] || die "model: usage: cc-parallel model <file in $PROMPT_DIR> [model|auto]"
+  path="$PROMPT_DIR/$file"; [ -f "$path" ] || path="$file"; [ -f "$path" ] || die "model: not found: $PROMPT_DIR/$file"
+  local tags; tags="$(task_tags "$path")"
+  if pick_model "$path" "${2:-auto}"; then echo "$PICK_MODEL ($PICK_WHY) · tags: ${tags:-none} · counted under: $PICK_TAG"
+  else echo "not launched: $PICK_WHY"; return 1; fi
+}
+
 cmd_help() {
   cat <<EOF
 cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktree, in tmux.
@@ -2257,7 +2371,9 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          recreate resumes that lane's last Claude Code session (RESTORE_SESSIONS)
   cc-parallel restore LANE               resume a lane's last Claude Code session (claude --resume) in this terminal
   cc-parallel wall [LANE...] [--rebuild] every lane (or the ones named) tiled on one screen
-  cc-parallel launch LANE FILE [MODEL] [MODE]   start Claude Code in a lane on a file from PROMPT_DIR
+  cc-parallel launch LANE FILE [MODEL] [MODE]   start Claude Code in a lane on a file from PROMPT_DIR (MODEL auto, the
+                                         default: by the file's "**Tags:**" line through MODEL_TAGS; MODEL_FLOOR holds)
+  cc-parallel model FILE [MODEL]         which model a launch of FILE would run, and why (docs/MODELS.md)
   cc-parallel status                     each lane's state and task, the relay, the hold, what waits in the inbox
                                          and why, recent rejects and the wake (read-only)
   cc-parallel doctor                     check tools, config, the lanes' hooks, the relay, inbox, hold file and wake
@@ -2291,6 +2407,7 @@ case "$sub" in
   up) cmd_up "$@" ;;
   wall) cmd_wall "$@" ;;
   launch) cmd_launch "$@" ;;
+  model) cmd_model "$@" ;;
   restore) cmd_restore "$@" ;;
   hook) cmd_hook "$@" ;;
   status) cmd_status "$@" ;;
