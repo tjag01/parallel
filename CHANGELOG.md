@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.29 (15 Dec 2026)
+## 0.2.30 (15 Dec 2026)
 
 - **Lanes on other machines, over SSH.** `LANE_HOST_<lane>="user@host"` runs that lane on another computer, in a
   clone at its `LANE_DIR_<lane>` there, while one relay, one wall and one inbox stay on this one. Off unless set:
@@ -17,6 +17,24 @@ Earlier versions are described in their commit messages (`git log`).
   is still running and resumes one on a host that rebooted. `status` and `doctor` cover the hosts. See
   [docs/REMOTE.md](docs/REMOTE.md).
 - Tests: `tests/remote-smoke.sh`, with a stand-in `ssh`, on Linux and macOS in CI.
+
+## 0.2.29 (15 Dec 2026)
+
+- **Other coding agents as lanes.** A lane can run OpenAI Codex CLI (`AGENT_C="codex"`) or Google Gemini CLI
+  (`"gemini"`) instead of Claude Code; `AGENT` sets every lane. Each agent has an adapter (docs/AGENTS.md): its
+  launch with the kickoff, the pane commands that mean it is running, where its state comes from, its quit line, and
+  an optional session resume. Codex is launched with cc-parallel as its `notify` program, so a lane turns idle when a
+  turn ends and `up` can resume its thread (`codex resume`). Agents without hooks get their state from the pane:
+  the relay reads the screen each poll (changing: `working`; still for `AGENT_IDLE_SECS`, 45 s: `idle`; agent gone:
+  `ended`). Models are per agent (`MODELS_<agent>`; `default` passes no model flag). Any other terminal agent is a
+  few variables and an `agent_<name>_launch` function in the config. `status` names the lanes that run another
+  agent, and `doctor` checks each one's command.
+- **Claude Code lanes are unchanged:** the same command line, hooks, Remote Control, restore, dialogs and metrics.
+  Its launch and resume now live in `agent_claude_launch` and `agent_claude_resume`. Models by tag, `MODEL_FLOOR`
+  and spend caps apply to Claude Code lanes; another agent's `auto` is its `DEFAULT_MODEL_<agent>`.
+- macOS: a hook or notify program that runs cc-parallel under the system bash 3.2 (a login shell's PATH puts /bin
+  first) now hands over to Homebrew's bash too. The hand-over's marker no longer reaches the agents cc-parallel starts.
+- New smoke test `tests/agents-smoke.sh` with stub `codex` and `gemini`; CI runs it on Linux, macOS and WSL.
 
 ## 0.2.28 (15 Dec 2026)
 

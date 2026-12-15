@@ -18,6 +18,10 @@ inbox that lets a supervisor (you, from any device, or another agent) hand each 
 
 One bash script (`cc-parallel`), tmux and git. No daemon, no account, no network calls of its own.
 
+Lanes run Claude Code by default. A lane can run **OpenAI Codex CLI** or **Google Gemini CLI** instead
+(`AGENT_C="codex"`), and any other terminal coding agent takes a few lines of config. See
+[docs/AGENTS.md](docs/AGENTS.md).
+
 > Parallel is an independent project. It is not made, endorsed or supported by Anthropic. "Claude" and "Claude
 > Code" are Anthropic's trademarks.
 
@@ -82,6 +86,12 @@ One bash script (`cc-parallel`), tmux and git. No daemon, no account, no network
   every lane does while `HOLD_FILE` says anything but `FREE`, and `up` says why. `cc-parallel up --no-restore` (or `RESTORE_SESSIONS="off"`) skips it; `cc-parallel restore B` resumes
   lane B's session by hand from that lane's shell. A launch queued for a lane whose resumed session nobody has given
   work to yet ends that session and starts a fresh one; a relay line goes into it as into any running session.
+- **Other agents:** `AGENT="codex"` (every lane) or `AGENT_<lane>="gemini"` (one lane) runs that agent instead of
+  Claude Code. The worktrees, inbox, queue, holds, `done`, plans, the wake and the wall work the same. Each agent has
+  an adapter: how to launch it with the kickoff, how to tell it is running in the pane, how its state is read (its
+  hooks, or the pane: changing means working, still for `AGENT_IDLE_SECS` means idle), the line that quits it, and
+  whether it can resume a session. Codex resumes its thread after a reboot; token metrics are Claude Code's only.
+  Add your own agent in the config: [docs/AGENTS.md](docs/AGENTS.md).
 - **Back after a boot (optional):** `cc-parallel autostart install` writes a systemd user service (a LaunchAgent on
   macOS) that, when the machine starts, waits for `HOLD_FILE` to say `FREE` and then runs `up`, so a reboot or a
   power cut needs nobody at the keyboard. Off by default; one service per config. See [docs/AUTOSTART.md](docs/AUTOSTART.md).
@@ -245,6 +255,7 @@ change:
 | `REMOTE_CONTROL` | `off` | `on` connects each lane's Claude Code session to Remote Control as `<SESSION>-<lane>` (e.g. `parallel-A`), so a lane can list and message a supervisor on claude.ai, the Claude app, a cloud session or another computer. Without it a lane sees only sessions on this machine. Needs a claude.ai sign-in; see [docs/SUPERVISOR.md](docs/SUPERVISOR.md#8-reaching-a-supervisor-on-another-device). |
 | `LAUNCH_SETTINGS_EXTRA` | empty | JSON object members, without the braces, put first in the `--settings` each launch passes, e.g. `'"enabledPlugins":{"some-plugin@marketplace":false}'` to turn a plugin off for lanes only. Empty: the settings are only the hooks. |
 | `ON_CHANGE` | empty | A command to run when a lane turns idle or waiting. `init` writes an example for your system: `notify-send` on Linux, `osascript` on macOS, a beep on WSL. |
+| `AGENT`, `AGENT_<X>` | `claude` | The coding agent of every lane, or of lane X: `claude`, `codex`, `gemini`, or one you define. `MODELS_<agent>` and `DEFAULT_MODEL_<agent>` (`default`: the agent's own model), `CODEX_BIN`/`CODEX_FLAGS`, `GEMINI_BIN`/`GEMINI_FLAGS`, `AGENT_IDLE_SECS` (45). See [docs/AGENTS.md](docs/AGENTS.md). |
 | `CC_PROCS` | `claude` and a version number | What Claude Code's process is called (globs). The relay types into a lane only when its pane's command, or a process in the pane's foreground group, matches. |
 | `PLAN_MAX_LANES` | `8` | A plan may use at most this many lanes. |
 | `PLAN_MODEL` | `opus` | The model of a plan's planner round (`plan new`) and closing round (`plan close`). |
@@ -318,6 +329,14 @@ This runs an end-to-end check against a stub `claude` in a throwaway HOME and tm
 launch, send, the rejections, exit-then-launch, the hooks, `ON_CHANGE`, the hold file, the wake on lane events
 (with a stub `WAKE_CMD`), status, the walls and autostart (with stub `systemctl` and `launchctl`). Set `TMPDIR` to keep its files (and, when the path is short enough
 for a socket, its tmux sockets) out of `/tmp`.
+
+```
+bash tests/agents-smoke.sh
+```
+
+This runs lanes on stub `codex` and `gemini` beside a stub `claude`: each agent's launch flags, state from Codex's
+notify and from the pane, relays, `done` and `--after-done`, each agent's quit line, a Codex resume after a lost
+window, `status` and `doctor`.
 
 ```
 bash tests/bsd-smoke.sh

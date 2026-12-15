@@ -69,6 +69,7 @@ host's file is missing, unreadable, not FREE, or the host cannot be reached.
   pushed commits and copied-back report.
 - The "replace a resumed session nobody used" rule (0.2.21) applies to local lanes only.
 - The conflict radar compares local lanes only.
+- A remote lane runs Claude Code only (no `AGENT_<lane>` adapters there yet).
 - The machine-pressure holds (RAM, load, temperature) read this machine, and hold remote lanes' launches too.
 - Spend caps (docs/BUDGETS.md) count a remote lane's tokens on its host and hold its launches and relays at the cap;
   `BUDGET_ACTION=block` cannot stop a turn already running there (the host's hooks have no config).

@@ -17,6 +17,8 @@ jobs:
         run: bash tests/smoke.sh
       - name: lanes on another machine (stand-in ssh)
         run: bash tests/remote-smoke.sh
+      - name: agents smoke test (stub codex and gemini)
+        run: bash tests/agents-smoke.sh
       - name: smoke test with BSD-style tools (a GNU-only flag fails here before it reaches a Mac)
         run: bash tests/bsd-smoke.sh
 
@@ -34,6 +36,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/smoke.sh
       - name: lanes on another machine (stand-in ssh)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/remote-smoke.sh
+      - name: agents smoke test (stub codex and gemini)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/agents-smoke.sh
 
   windows-wsl:
     runs-on: windows-latest
@@ -46,3 +50,6 @@ jobs:
       - name: smoke test inside WSL (stub claude)
         shell: wsl-bash {0}
         run: bash tests/smoke.sh
+      - name: agents smoke test inside WSL
+        shell: wsl-bash {0}
+        run: bash tests/agents-smoke.sh
