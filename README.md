@@ -71,6 +71,9 @@ One bash script (`cc-parallel`), tmux and git. No daemon, no account, no network
   every lane does while `HOLD_FILE` says anything but `FREE`, and `up` says why. `cc-parallel up --no-restore` (or `RESTORE_SESSIONS="off"`) skips it; `cc-parallel restore B` resumes
   lane B's session by hand from that lane's shell. A launch queued for a lane whose resumed session nobody has given
   work to yet ends that session and starts a fresh one; a relay line goes into it as into any running session.
+- **Back after a boot (optional):** `cc-parallel autostart install` writes a systemd user service (a LaunchAgent on
+  macOS) that, when the machine starts, waits for `HOLD_FILE` to say `FREE` and then runs `up`, so a reboot or a
+  power cut needs nobody at the keyboard. Off by default; one service per config. See [docs/AUTOSTART.md](docs/AUTOSTART.md).
 - **Kickoff templates:** `task`, `sprint`, `ground` (read-only investigation) and `resume`. Each is a text file you
   can edit, sent as the session's first prompt.
 
@@ -221,6 +224,7 @@ change:
 | `PLAN_REPORT` | `on` | `on`: when every sprint of a plan has landed, the relay starts its closing round, which writes the plan's report. |
 | `METRICS_DAYS` | `30` | `status` counts the sprints that ended in the last N days. |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. A launch queued for a resumed session nobody has given work to replaces it with a fresh session. |
+| `AUTOSTART_POLL` | `30` | Seconds between two looks at `HOLD_FILE` while `autostart run` waits at boot ([docs/AUTOSTART.md](docs/AUTOSTART.md)). |
 | `HELD_WARN_MIN` | 15 | The relay logs one `WARN HELD` line for an inbox file it has held this many minutes. `0`: no warning. |
 | `LANE_DIR_<X>` | — | Put one lane anywhere. |
 | `GC_GLOBS` | empty | Build caches the relay may remove, as globs under each lane, e.g. `target/*-scratch/clone/target`. It runs after a lane says done, and whenever free disk falls below `GC_MIN_FREE_GB` (100). It never touches a lane's current task, anything used in the last `GC_MIN_AGE_MIN` (60) minutes, or a lane's own `target/`. `cc-parallel gc --dry-run` shows what it would remove. |
@@ -274,7 +278,7 @@ bash tests/smoke.sh
 
 This runs an end-to-end check against a stub `claude` in a throwaway HOME and tmux server. It covers six lanes:
 launch, send, the rejections, exit-then-launch, the hooks, `ON_CHANGE`, the hold file, the wake on lane events
-(with a stub `WAKE_CMD`), status, and the walls. Set `TMPDIR` to keep its files (and, when the path is short enough
+(with a stub `WAKE_CMD`), status, the walls and autostart (with stub `systemctl` and `launchctl`). Set `TMPDIR` to keep its files (and, when the path is short enough
 for a socket, its tmux sockets) out of `/tmp`.
 
 ```
