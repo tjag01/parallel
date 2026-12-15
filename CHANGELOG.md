@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.23 (15 Dec 2026)
+## 0.2.24 (15 Dec 2026)
 
 - **The dash: the wall as a read-only web page.** With `DASH="on"` the relay writes a page of every lane's state,
   task and time on it, the relay, the hold, the inbox with why each launch waits, recent rejects, the wake, plans and
@@ -11,6 +11,20 @@ Earlier versions are described in their commit messages (`git log`).
   form, `GET`/`HEAD` for `/` only; never a prompt, a pane's screen, a Claude argument, a config command line or a
   token. `status` and `doctor` report it. Bottom-left it carries the same `PARALLEL v<version>` badge as the status
   bar (red, with `installed vX: restart relay`, when the relay runs another version). See docs/DASH.md.
+
+## 0.2.23 (15 Dec 2026)
+
+- **Models per task, by tag.** A task file's `**Tags:** docs, small` line (first 12 lines) picks its model through
+  `MODEL_TAGS` (`docs=sonnet tests=sonnet`) when the launch names `auto`: `launch`'s default, and `queue`'s while
+  `MODEL_TAGS` is set; plan lines may name it too. A named model wins over the tag. `cc-parallel model FILE` says
+  what would run and why.
+- **`MODEL_FLOOR`.** No model ranked below it in `MODEL_RANK` (`haiku sonnet opus fable`) runs: not from a tag, by
+  hand, in a plan, on restore, or as `PLAN_MODEL`. A model `MODEL_RANK` does not name counts as below.
+  `MODEL_FLOOR_ACTION=raise` (default) runs the floor instead and says so; `refuse` launches nothing (the relay
+  rejects it, `plan check` refuses the plan). `doctor` checks the floor and every tag against it.
+- **The record by tag.** `sprints.log` lines end with the task's tag; `status` shows each tag's tasks by the model
+  that ran them (ran, done, stop, landing rate, time and tokens per landed task) and marks the better one.
+  docs/MODELS.md.
 
 ## 0.2.22 (15 Dec 2026)
 
