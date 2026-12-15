@@ -967,5 +967,64 @@ sed_i -E '/^(HOLD_MIN_FREE_MB|HOLD_MAX_LOAD|HOLD_MAX_TEMP_C|HOLD_COOLDOWN|HOLD_L
 
 check "nothing in the inbox was deleted: every file is in sent/ or rejected/" test "$(ls "$XDG_STATE_HOME/cc-parallel/relay/inbox"/*.txt 2>/dev/null | wc -l)" -eq 0
 
+# Autostart: install writes a user service (a LaunchAgent on macOS) for this config and enables it; run waits while
+# HOLD_FILE says anything but FREE (fail-closed: a missing file waits too), then brings the session up; remove takes
+# the file away. systemctl, loginctl and launchctl are stubs that record their arguments.
+for t in systemctl loginctl launchctl; do
+  cat >"$WORK/bin/$t" <<STUB
+#!/bin/sh
+echo "$t \$*" >>"\$HOME/svc-args"
+case "\$*" in *is-enabled*) echo enabled ;; *is-active*) echo inactive ;; *show-user*) echo no ;; esac
+exit 0
+STUB
+  chmod +x "$WORK/bin/$t"
+done
+"$CCP" autostart status >"$WORK/as-status0.out" 2>&1
+check "autostart: off by default" grep -q '^autostart: off for session parallel' "$WORK/as-status0.out"
+TMUX_TMPDIR="$TMUX_TMPDIR" "$CCP" autostart install >"$WORK/as-install.out" 2>&1; arc=$?
+if [ "$(uname -s)" = Darwin ]; then
+  AF="$HOME/Library/LaunchAgents/io.github.tjag01.cc-parallel-parallel.plist"
+  check "autostart install (macOS): writes a LaunchAgent that runs autostart run at login" bash -c "[ $arc = 0 ] && grep -q '<string>$CCP</string><string>autostart</string><string>run</string>' '$AF' && grep -q '<key>RunAtLoad</key><true/>' '$AF'"
+  check "autostart install (macOS): the agent carries this config and PATH" bash -c "grep -q '<key>CC_PARALLEL_CONF</key><string>$XDG_CONFIG_HOME/cc-parallel/config</string>' '$AF' && grep -q '<key>PATH</key>' '$AF'"
+  if command -v plutil >/dev/null; then check "autostart install (macOS): the plist is valid" plutil -lint "$AF"; fi
+else
+  AF="$XDG_CONFIG_HOME/systemd/user/cc-parallel-parallel.service"
+  check "autostart install: writes a user service that runs autostart run" bash -c "[ $arc = 0 ] && grep -qx 'ExecStart=\"$CCP\" autostart run' '$AF'"
+  check "autostart install: the service carries this config, PATH and tmux socket dir" bash -c "grep -qx 'Environment=\"CC_PARALLEL_CONF=$XDG_CONFIG_HOME/cc-parallel/config\"' '$AF' && grep -q '^Environment=\"PATH=' '$AF' && grep -qx 'Environment=\"TMUX_TMPDIR=$TMUX_TMPDIR\"' '$AF'"
+  check "autostart install: stopping the unit never kills tmux, and a long hold does not block boot" bash -c "grep -qx KillMode=process '$AF' && grep -qx Type=simple '$AF' && grep -qx RemainAfterExit=yes '$AF' && grep -qx WantedBy=default.target '$AF'"
+  check "autostart install: enables it with systemctl --user, and does not start it" bash -c "grep -qx 'systemctl --user enable cc-parallel-parallel.service' '$HOME/svc-args' && ! grep -q 'systemctl --user start' '$HOME/svc-args'"
+  check "autostart install: says lingering is off and how to turn it on" grep -q 'lingering is off' "$WORK/as-install.out"
+  if command -v systemd-analyze >/dev/null 2>&1 && systemd-analyze --help 2>/dev/null | grep -q verify; then
+    check "autostart install: systemd-analyze verify accepts the unit" bash -c "systemd-analyze --user verify '$AF' 2>&1 | grep -v -i 'not found\|bus\|executable' | { ! grep -qi 'error\|invalid\|unknown'; }"
+  fi
+fi
+check "autostart status: installed" bash -c "'$CCP' autostart status | grep -q '^autostart: installed for session parallel'"
+
+# A second config, session "boot", whose hold file is missing at first: autostart run waits, then comes up on FREE.
+BC="$WORK/boot.conf"; HF="$WORK/boot-hold.txt"; rm -f "$HF"
+{ grep -v '^SESSION=\|^STATE_DIR=\|^HOLD_FILE=' "$XDG_CONFIG_HOME/cc-parallel/config"
+  printf 'SESSION=boot\nSTATE_DIR=%s\nHOLD_FILE=%s\nRESTORE_SESSIONS=off\nAUTOSTART_POLL=1\n' "$WORK/boot-state" "$HF"; } >"$BC"
+CC_PARALLEL_CONF="$BC" "$CCP" autostart run >"$WORK/as-run.out" 2>&1 &
+apid=$!
+sleep 3
+check "autostart run: a missing hold file waits (fail-closed)" bash -c "! tmux has-session -t =boot 2>/dev/null && kill -0 $apid && grep -q 'waiting: machine hold ($HF missing' '$WORK/boot-state/relay/log/autostart.log'"
+echo HOLD >"$HF"; sleep 3
+check "autostart run: HOLD waits" bash -c "! tmux has-session -t =boot 2>/dev/null && kill -0 $apid && grep -q 'waiting: machine hold ($HF says HOLD)' '$WORK/boot-state/relay/log/autostart.log'"
+echo FREE >"$HF"
+check "autostart run: FREE brings the session up" wait_for "tmux has-session -t =boot 2>/dev/null" 40
+wait "$apid"; arc=$?
+check "autostart run: up ran and exited 0, logged" bash -c "[ $arc = 0 ] && grep -q 'up exited 0' '$WORK/boot-state/relay/log/autostart.log' && grep -q 'up: created session boot' '$WORK/boot-state/relay/log/autostart.log'" || sed 's/^/     /' "$WORK/boot-state/relay/log/autostart.log"
+check "autostart run: the session's relay runs on its own config (one tmux server, two configs)" wait_for "[ -f '$WORK/boot-state/relay/log/relay.pid' ] && kill -0 \$(cat '$WORK/boot-state/relay/log/relay.pid')"
+check "autostart run: the session carries CC_PARALLEL_CONF for windows made later" bash -c "tmux show-environment -t =boot CC_PARALLEL_CONF | grep -qx 'CC_PARALLEL_CONF=$BC'"
+check "autostart run: every lane window and the relay are there" bash -c "for l in A B C D E F relay; do tmux list-windows -t =boot -F '#{window_name}' | grep -qx \$l || exit 1; done"
+CC_PARALLEL_CONF="$BC" "$CCP" autostart run >/dev/null 2>&1; arc=$?
+check "autostart run: a second run on a session that is up is harmless" bash -c "[ $arc = 0 ] && [ \"\$(tmux list-windows -t =boot | wc -l)\" -eq \"\$(tmux list-windows -t =boot -F '#{window_name}' | sort -u | wc -l)\" ]"
+tmux kill-session -t =boot; kill "$(cat "$WORK/boot-state/relay/log/relay.pid")" 2>/dev/null
+
+"$CCP" autostart remove >"$WORK/as-remove.out" 2>&1
+check "autostart remove: the file is gone" bash -c "[ ! -e '$AF' ] && grep -q 'keep running' '$WORK/as-remove.out'"
+[ "$(uname -s)" = Darwin ] || check "autostart remove: disables the unit" grep -qx 'systemctl --user disable cc-parallel-parallel.service' "$HOME/svc-args"
+check "autostart: unknown subcommand fails" bash -c "! '$CCP' autostart bogus 2>/dev/null"
+
 echo; echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

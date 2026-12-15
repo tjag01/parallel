@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.26"
+VERSION="0.2.27"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -336,10 +336,13 @@ cmd_up() {
       on_windows_drive "$(lane_dir "$x")" && { echo "note: lane $x is on a Windows drive ($(lane_dir "$x")); git and builds are much faster in your WSL home (~). See docs/WINDOWS.md" >&2; break; }
     done
   fi
+  # A config named by CC_PARALLEL_CONF goes with the session: its windows (relay, lanes, and a launch typed in one)
+  # read the same config even when the tmux server was started by another config's session (one server, two configs).
+  local te=(); [ -n "${CC_PARALLEL_CONF:-}" ] && te=(-e "CC_PARALLEL_CONF=$CC_PARALLEL_CONF")
   if ! tmux has-session -t "=$SESSION" 2>/dev/null; then
     relay_running || mkdir -p "$RELAY/log"
-    if relay_running; then tmux new-session -d -s "$SESSION" -n shell -c "$HOME"
-    else tmux new-session -d -s "$SESSION" -n relay -c "$HOME" "$(printf '%q' "$SELF") relay; exec \"\${SHELL:-bash}\""; fi
+    if relay_running; then tmux new-session -d ${te[@]+"${te[@]}"} -s "$SESSION" -n shell -c "$HOME"
+    else tmux new-session -d ${te[@]+"${te[@]}"} -s "$SESSION" -n relay -c "$HOME" "$(printf '%q' "$SELF") relay; exec \"\${SHELL:-bash}\""; fi
     local w; for w in 1 2 3 4 5 6 7 8 9 10; do relay_running && break; sleep 0.3; done
     echo "created session $SESSION"
   fi
@@ -360,19 +363,20 @@ cmd_up() {
       # The session runs as the window's own command, never typed into a pane; when it ends the window keeps a shell,
       # as a fresh window has, so the relay can launch there again.
       sid="$(session_id "$l")"
-      tmux new-window -d -t "$SESSION" -n "$l" -c "$d" "$(printf '%q' "$SELF") restore $l; exec \"\${SHELL:-bash}\""
+      tmux new-window -d ${te[@]+"${te[@]}"} -t "$SESSION" -n "$l" -c "$d" "$(printf '%q' "$SELF") restore $l; exec \"\${SHELL:-bash}\""
       echo "created window $l, resuming its session ${sid:0:8}"
     else
-      tmux new-window -d -t "$SESSION" -n "$l" -c "$d"
+      tmux new-window -d ${te[@]+"${te[@]}"} -t "$SESSION" -n "$l" -c "$d"
       [ "$why" = off ] && why=""
       echo "created window $l${why:+ (at a shell: $why)}"
     fi
   done
   tmux set-option -t "=$SESSION:" history-limit 20000 >/dev/null
+  [ -n "${CC_PARALLEL_CONF:-}" ] && tmux set-environment -t "=$SESSION" CC_PARALLEL_CONF "$CC_PARALLEL_CONF"
   if relay_running; then echo "relay already running"
   else
     # The relay runs as its window's own command, never typed into a pane, so a busy pane cannot swallow it.
-    tmux new-window -d -t "=$SESSION:" -n relay "$(printf '%q' "$SELF") relay; exec \"\${SHELL:-bash}\""
+    tmux new-window -d ${te[@]+"${te[@]}"} -t "=$SESSION:" -n relay "$(printf '%q' "$SELF") relay; exec \"\${SHELL:-bash}\""
     local i; for i in 1 2 3 4 5 6 7 8 9 10; do relay_running && break; sleep 0.3; done
     if relay_running; then echo "relay started (pid $(cat "$RELAY/log/relay.pid"))"; else echo "relay did not start; see: tmux attach -t $SESSION" >&2; fi
   fi
@@ -2452,6 +2456,168 @@ cmd_gc() {
 free_gb() { df -Pk -- "$(lane_dir "$(first_lane)")" 2>/dev/null | awk 'NR==2 { print int($4 / 1048576) }'; }
 
 # ---------------------------------------------------------------------------------------------------------------
+# ---------------------------------------------------------------------------------------------------------------
+# autostart: bring this config's Parallel back when the machine starts. Off until `autostart install`.
+#   Linux (and WSL with systemd): a systemd user service, cc-parallel-<SESSION>.service, one per config.
+#   macOS: a LaunchAgent, which runs at login.
+# The service runs `cc-parallel autostart run`: it waits while HOLD_FILE says anything but FREE (fail-closed, as a
+# launch does), and while the first lane's directory is missing, then runs `up` without attaching. `up` is a no-op
+# for a session that is already up, so a manual `up` before or after does no harm.
+# ---------------------------------------------------------------------------------------------------------------
+AUTOSTART_POLL="${AUTOSTART_POLL:-30}"   # seconds between two looks at the hold file while autostart waits
+autostart_name() { printf 'cc-parallel-%s' "${SESSION//[^A-Za-z0-9_.-]/_}"; }
+autostart_file() {
+  if [ "$OS" = Darwin ]; then printf '%s/Library/LaunchAgents/io.github.tjag01.%s.plist' "$HOME" "$(autostart_name)"
+  else printf '%s/systemd/user/%s.service' "${XDG_CONFIG_HOME:-$HOME/.config}" "$(autostart_name)"; fi
+}
+autostart_env() { # NAME=value lines the service runs with: this config, and the PATH and tmux socket dir of this shell
+  local c; c="$(abs_path "$CONF" 2>/dev/null || printf '%s' "$CONF")"
+  printf 'CC_PARALLEL_CONF=%s\n' "$c"
+  printf 'PATH=%s\n' "$PATH"
+  local v; for v in TMUX_TMPDIR XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME SHELL; do
+    [ -n "${!v:-}" ] && printf '%s=%s\n' "$v" "${!v}"
+  done
+  return 0
+}
+sd_quote() { local s="${1//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//%/%%}"; printf '"%s"' "$s"; }   # a systemd unit word
+xml_esc() { local s="${1//&/&amp;}"; s="${s//</&lt;}"; s="${s//>/&gt;}"; printf '%s' "$s"; }
+alog() { mkdir -p "$RELAY/log"; printf '%s %s\n' "$(now)" "$*" | tee -a "$RELAY/log/autostart.log"; }
+have_user_systemd() { command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; }
+linger_state() { command -v loginctl >/dev/null 2>&1 || return 1; loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null; }
+
+autostart_unit() {
+  local line
+  cat <<UNIT
+# Written by cc-parallel $VERSION (cc-parallel autostart install). Remove with: cc-parallel autostart remove
+[Unit]
+Description=Parallel (cc-parallel) session $SESSION: tmux lanes and relay, back after boot
+Documentation=https://github.com/tjag01/parallel/blob/main/docs/AUTOSTART.md
+StartLimitIntervalSec=3600
+StartLimitBurst=5
+
+[Service]
+# simple, not oneshot: a long hold must not keep default.target waiting. RemainAfterExit keeps the unit active once
+# up has run, and KillMode=process means stopping the unit stops only a run still waiting, never tmux or the lanes.
+Type=simple
+RemainAfterExit=yes
+KillMode=process
+Restart=on-failure
+RestartSec=60
+UNIT
+  while IFS= read -r line; do printf 'Environment=%s\n' "$(sd_quote "$line")"; done < <(autostart_env)
+  printf 'ExecStart=%s autostart run\n\n[Install]\nWantedBy=default.target\n' "$(sd_quote "$SELF")"
+}
+autostart_plist() {
+  local line
+  cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Written by cc-parallel $VERSION (cc-parallel autostart install). Remove with: cc-parallel autostart remove -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>io.github.tjag01.$(xml_esc "$(autostart_name)")</string>
+  <key>ProgramArguments</key><array><string>$(xml_esc "$SELF")</string><string>autostart</string><string>run</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>$(xml_esc "$RELAY/log/autostart.out")</string>
+  <key>StandardErrorPath</key><string>$(xml_esc "$RELAY/log/autostart.out")</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+PLIST
+  while IFS= read -r line; do
+    printf '    <key>%s</key><string>%s</string>\n' "$(xml_esc "${line%%=*}")" "$(xml_esc "${line#*=}")"
+  done < <(autostart_env)
+  printf '  </dict>\n</dict>\n</plist>\n'
+}
+
+cmd_autostart() {
+  local sub="${1:-status}"; shift || true
+  local f; f="$(autostart_file)"
+  local name; name="$(autostart_name)"
+  case "$sub" in
+    install)
+      local now="" linger=""
+      while [ $# -gt 0 ]; do case "$1" in --now) now=1 ;; --linger) linger=1 ;; *) die "autostart install: unknown argument $1 (cc-parallel autostart install [--now] [--linger])" ;; esac; shift; done
+      need_repo
+      mkdir -p "$(dirname "$f")" "$RELAY/log"
+      if [ "$OS" = Darwin ]; then
+        autostart_plist >"$f.new" && mv "$f.new" "$f" || die "autostart: could not write $f"
+        echo "wrote $f: at each login it waits for HOLD_FILE to say FREE, then runs cc-parallel up"
+        if [ -n "$now" ]; then
+          launchctl bootout "gui/$(id -u)/io.github.tjag01.$name" >/dev/null 2>&1
+          launchctl bootstrap "gui/$(id -u)" "$f" && echo "started it now"
+        fi
+        [ -n "$linger" ] && echo "note: --linger is for Linux; a macOS LaunchAgent runs once you log in"
+        return 0
+      fi
+      autostart_unit >"$f.new" && mv "$f.new" "$f" || die "autostart: could not write $f"
+      echo "wrote $f"
+      if have_user_systemd; then
+        systemctl --user daemon-reload
+        systemctl --user enable "$name.service" >/dev/null 2>&1 || die "autostart: systemctl --user enable $name.service failed"
+        echo "enabled $name.service: at each start it waits for HOLD_FILE to say FREE, then runs cc-parallel up"
+        if [ -n "$now" ]; then systemctl --user start --no-block "$name.service" && echo "started it now"; fi
+      else
+        echo "no systemd user manager here, so nothing is enabled yet.$([ "$IS_WSL" = 1 ] && printf ' On WSL, turn systemd on (docs/WINDOWS.md),') Then run:" >&2
+        echo "  systemctl --user daemon-reload && systemctl --user enable $name.service" >&2
+      fi
+      if [ -n "$linger" ]; then
+        loginctl enable-linger "$(id -un)" && echo "lingering on: the service starts at boot, before anyone logs in"
+      elif [ "$(linger_state)" != yes ]; then
+        echo "note: lingering is off, so it starts when you log in, not at boot. For boot: cc-parallel autostart install --linger"
+        echo "      (or: loginctl enable-linger $(id -un))"
+      fi
+      ;;
+    remove)
+      [ $# -eq 0 ] || die "autostart remove: no arguments"
+      if [ "$OS" = Darwin ]; then
+        # bootout ends only a run still waiting: tmux left the job's process group (AbandonProcessGroup), so lanes stay.
+        launchctl bootout "gui/$(id -u)/io.github.tjag01.$name" >/dev/null 2>&1
+      elif have_user_systemd; then
+        # KillMode=process: stop ends only a run still waiting for FREE; tmux, the relay and the lanes keep running.
+        systemctl --user disable "$name.service" >/dev/null 2>&1
+        systemctl --user stop "$name.service" >/dev/null 2>&1
+      fi
+      if [ -f "$f" ]; then rm -f "$f"; echo "removed $f (the session and its lanes keep running)"; else echo "no autostart installed for session $SESSION ($f)"; fi
+      [ "$OS" != Darwin ] && have_user_systemd && systemctl --user daemon-reload
+      return 0
+      ;;
+    status)
+      [ $# -eq 0 ] || die "autostart status: no arguments"
+      if [ -f "$f" ]; then echo "autostart: installed for session $SESSION ($f)"; else echo "autostart: off for session $SESSION (cc-parallel autostart install turns it on)"; fi
+      if [ "$OS" = Darwin ]; then
+        [ -f "$f" ] && { launchctl print "gui/$(id -u)/io.github.tjag01.$name" >/dev/null 2>&1 && echo "launchd: loaded" || echo "launchd: not loaded (it loads at next login)"; }
+      elif have_user_systemd; then
+        [ -f "$f" ] && echo "systemd: $(systemctl --user is-enabled "$name.service" 2>/dev/null || echo unknown), $(systemctl --user is-active "$name.service" 2>/dev/null || echo unknown)"
+      else
+        echo "systemd: no user manager here"
+      fi
+      [ "$OS" = Darwin ] || { local lg; lg="$(linger_state)"; echo "lingering: ${lg:-unknown}$([ "$lg" = yes ] && echo ' (starts at boot)' || echo ' (starts at login)')"; }
+      if machine_hold; then echo "hold: $HOLD_WHY: a boot now would wait"; else echo "hold: free"; fi
+      if [ -f "$RELAY/log/autostart.log" ]; then echo "last runs:"; tail -n 5 "$RELAY/log/autostart.log" | sed 's/^/  /'; fi
+      ;;
+    run)
+      [ $# -eq 0 ] || die "autostart run: no arguments"
+      unset TMUX
+      local said="" first; first="$(lane_dir "$(first_lane)")"
+      alog "autostart $VERSION: session $SESSION, config $CONF"
+      while :; do
+        if machine_hold; then :
+        elif [ -z "$REPO" ] || [ ! -d "$first" ]; then HOLD_WHY="lane $(first_lane)'s directory ${first:-(no REPO)} is not there yet"
+        else break; fi
+        [ "$said" = "$HOLD_WHY" ] || { alog "waiting: $HOLD_WHY"; said="$HOLD_WHY"; }
+        sleep "$AUTOSTART_POLL"
+      done
+      alog "free: running cc-parallel up"
+      local out rc; out="$(CC_PARALLEL_NO_ATTACH=1 "$SELF" up 2>&1)"; rc=$?
+      printf '%s\n' "$out" | sed 's/^/  up: /' | tee -a "$RELAY/log/autostart.log"
+      alog "up exited $rc"
+      return "$rc"
+      ;;
+    *) die "autostart: usage: cc-parallel autostart install [--now] [--linger] | remove | status" ;;
+  esac
+}
+
 cmd_install_app() {
   if [ "$OS" = Darwin ]; then     # macOS: a file Terminal opens with a double-click (or from the Dock)
     local m="$HOME/Applications" f
@@ -2542,6 +2708,9 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
   cc-parallel relay                      the watcher (cc-parallel up runs it in the relay window)
   cc-parallel gc [--dry-run]             remove old build caches named by GC_GLOBS (the relay also runs it when disk is low)
   cc-parallel install-app                a desktop launcher that opens the wall
+  cc-parallel autostart install [--now] [--linger] | remove | status
+                                         bring this session back after a boot (a systemd user service; a LaunchAgent
+                                         on macOS): it waits for HOLD_FILE to say FREE, then runs up. Off by default
   cc-parallel wake-test                  one TEST event and one run of WAKE_CMD now (the wake on lane events)
   cc-parallel statusbar                  each lane's status line and every open wall's look: lane, state, model, sprint, time on it,
                                          coloured by state (up and wall run it)
@@ -2574,6 +2743,7 @@ case "$sub" in
   queue) cmd_queue "$@" ;;
   relay) cmd_relay "$@" ;;
   install-app) cmd_install_app "$@" ;;
+  autostart) cmd_autostart "$@" ;;
   wake-test) cmd_wake_test "$@" ;;
   wake-scan) is_lane "${1:-}" || die "wake-scan: usage: cc-parallel wake-scan LANE"; wake_scan "$1" ;;   # what the relay runs when a lane turns idle or waiting
   wake-batch) cmd_wake_batch "$@" ;;   # internal: started detached by wake-scan
