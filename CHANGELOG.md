@@ -2,6 +2,21 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.22 (15 Dec 2026)
+
+- **Other coding agents as lanes.** A lane can run OpenAI Codex CLI (`AGENT_C="codex"`) or Google Gemini CLI
+  (`"gemini"`) instead of Claude Code; `AGENT` sets every lane. Each agent has an adapter (docs/AGENTS.md): its
+  launch with the kickoff, the pane commands that mean it is running, where its state comes from, its quit line, and
+  an optional session resume. Codex is launched with cc-parallel as its `notify` program, so a lane turns idle when a
+  turn ends and `up` can resume its thread (`codex resume`). Agents without hooks get their state from the pane:
+  the relay reads the screen each poll (changing: `working`; still for `AGENT_IDLE_SECS`, 45 s: `idle`; agent gone:
+  `ended`). Models are per agent (`MODELS_<agent>`; `default` passes no model flag). Any other terminal agent is a
+  few variables and an `agent_<name>_launch` function in the config. `status` names the lanes that run another
+  agent, and `doctor` checks each one's command.
+- **Claude Code lanes are unchanged:** the same command line, hooks, Remote Control, restore, dialogs and metrics.
+  Its launch and resume now live in `agent_claude_launch` and `agent_claude_resume`.
+- New smoke test `tests/agents-smoke.sh` with stub `codex` and `gemini`; CI runs it on Linux, macOS and WSL.
+
 ## 0.2.21 (15 Dec 2026)
 
 - **The relay sees Claude Code in a lane `up` resumed.** After a reboot, `up` resumes each lane's session as the
