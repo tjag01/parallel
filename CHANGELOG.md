@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.26 (15 Dec 2026)
+## 0.2.27 (15 Dec 2026)
 
 - **The dash: the wall as a read-only web page.** With `DASH="on"` the relay writes a page of every lane's state,
   task and time on it, the relay, the hold, the inbox with why each launch waits, recent rejects, the wake, plans and
@@ -11,6 +11,22 @@ Earlier versions are described in their commit messages (`git log`).
   form, `GET`/`HEAD` for `/` only; never a prompt, a pane's screen, a Claude argument, a config command line or a
   token. `status` and `doctor` report it. Bottom-left it carries the same `PARALLEL v<version>` badge as the status
   bar (red, with `installed vX: restart relay`, when the relay runs another version). See docs/DASH.md.
+
+## 0.2.26 (15 Dec 2026)
+
+- **Autostart after a boot (optional, off by default).** `cc-parallel autostart install [--now] [--linger] | remove
+  | status` writes, per config, a systemd user service `cc-parallel-<SESSION>.service` (a LaunchAgent on macOS). At
+  boot (or login, without lingering) it runs `cc-parallel autostart run`: it waits while `HOLD_FILE` says anything
+  but `FREE` (fail-closed: a missing file waits too) and while the first lane's directory is missing, then runs
+  `CC_PARALLEL_NO_ATTACH=1 cc-parallel up`, which resumes the lanes' sessions. The service carries the config path
+  and the `PATH` and `TMUX_TMPDIR` of the shell `install` ran in. `KillMode=process`: stopping or removing it never
+  stops tmux or a lane. Logged in `relay/log/autostart.log`. See docs/AUTOSTART.md.
+- **`up` passes `CC_PARALLEL_CONF` on to the session.** When two configs share one tmux server, a window inherits
+  the server's environment, not the caller's, so the second session's relay started with the first config, found
+  that relay running and quit, and a launch typed in its lanes read the wrong config. `up` now gives each window it
+  makes, and the session itself, the `CC_PARALLEL_CONF` it ran with.
+- Smoke test: install, status and remove with stub `systemctl`/`launchctl`; a run that waits on a missing hold file
+  and on HOLD, then comes up on FREE; a second run on a session that is up.
 
 ## 0.2.25 (15 Dec 2026)
 
