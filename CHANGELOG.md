@@ -2,6 +2,22 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.22 (15 Dec 2026)
+
+- **Lanes on other machines, over SSH.** `LANE_HOST_<lane>="user@host"` runs that lane on another computer, in a
+  clone at its `LANE_DIR_<lane>` there, while one relay, one wall and one inbox stay on this one. Off unless set:
+  with no `LANE_HOST_*`, nothing changes. The lane's Claude Code runs in a tmux session on the host, so it keeps
+  working when SSH drops; its window here attaches to that session and reattaches by itself. The relay launches
+  there (the task file copied to the host's prompt dir), types relay lines, `/exit` and dialog answers into the
+  host's session, pulls the hooks' state, `done`, STOP files and the wake's lane files each poll, and copies new
+  reports back into `PROMPT_DIR` (local files always win). The host needs ssh with a key, bash 4, tmux, git and
+  Claude Code; the relay copies cc-parallel there itself. A host that cannot be reached is logged once
+  (`HOST <host> down`), shown as `offline`, gives the wake an `OFFLINE` event, and holds that lane's launches
+  until it is back. `REMOTE_HOLD_FILE` is a hold file read on each host. `up` reattaches a remote session that
+  is still running and resumes one on a host that rebooted. `status` and `doctor` cover the hosts. See
+  [docs/REMOTE.md](docs/REMOTE.md).
+- Tests: `tests/remote-smoke.sh`, with a stand-in `ssh`, on Linux and macOS in CI.
+
 ## 0.2.21 (15 Dec 2026)
 
 - **The relay sees Claude Code in a lane `up` resumed.** After a reboot, `up` resumes each lane's session as the

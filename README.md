@@ -190,6 +190,13 @@ Check that everything is wired up, without touching the lanes:
 cc-parallel doctor
 ```
 
+Run some lanes on a second machine, under the same relay and wall ([docs/REMOTE.md](docs/REMOTE.md)):
+
+```
+LANE_HOST_E="you@box"               # in the config: lane E runs on box ...
+LANE_DIR_E="/home/you/proj-lanes/e" # ... in this clone there
+```
+
 With `WAKE_CMD` set, check the wake end to end (one `TEST` event, one run now):
 
 ```
@@ -220,6 +227,8 @@ change:
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. A launch queued for a resumed session nobody has given work to replaces it with a fresh session. |
 | `HELD_WARN_MIN` | 15 | The relay logs one `WARN HELD` line for an inbox file it has held this many minutes. `0`: no warning. |
 | `LANE_DIR_<X>` | — | Put one lane anywhere. |
+| `LANE_HOST_<X>` | — | Run lane X on another machine over SSH (`user@host`); its `LANE_DIR_<X>` is then a path on that host, where you keep a clone. One relay, one wall and one inbox stay here. Off unless set. See [docs/REMOTE.md](docs/REMOTE.md). |
+| `SSH_OPTS`, `SSH_CONTROL`, `REMOTE_PROMPT_DIR`, `REMOTE_CLAUDE_BIN`, `REMOTE_HOLD_FILE`, `REMOTE_PULL_GLOBS` | empty, `on`, empty, `claude`, empty, `*.md` | For lanes on other machines: extra ssh options, one shared connection per host, the host's prompt dir (default: `PROMPT_DIR`'s place under the home there), Claude Code's command there, a hold file read on each host (HOLD/FREE, fail-closed), and which new files in the host's prompt dir come back to `PROMPT_DIR`. See [docs/REMOTE.md](docs/REMOTE.md). |
 | `GC_GLOBS` | empty | Build caches the relay may remove, as globs under each lane, e.g. `target/*-scratch/clone/target`. It runs after a lane says done, and whenever free disk falls below `GC_MIN_FREE_GB` (100). It never touches a lane's current task, anything used in the last `GC_MIN_AGE_MIN` (60) minutes, or a lane's own `target/`. `cc-parallel gc --dry-run` shows what it would remove. |
 | `HOLD_FILE` | empty | A file that another program owns, whose first line says `HOLD` or `FREE`. While it says anything but `FREE` (or is missing or empty), the relay starts no launch, `ground` included, and sends no `/exit` for one: launch records wait in the inbox and go on the first poll after it says `FREE`. **Every launch held during a hold then goes in that one poll, so lanes start together.** Relay lines still go, so a pause note reaches a lane during a hold. The relay reads it every poll, never writes it, and logs `MACHINE HOLD` / `MACHINE FREE` at each change (logged only, never passed to `ON_CHANGE`). A hand-typed `cc-parallel launch` is not held. Empty: no gate. Restart the relay after setting it. |
 | `WAKE_CMD` | empty | A command run once per batch of lane events, so a supervising agent can act when a lane stops or finishes, without polling. It gets `WAKE_EVENTS_FILE`, a file of `<UTC time> <lane or -> <NAME> <path>` lines. See "Waking an agent on lane events" in [docs/RELAY.md](docs/RELAY.md). Empty: no wake. Restart the relay after setting it. |
@@ -281,6 +290,14 @@ bash tests/bsd-smoke.sh
 This runs the same test with BSD-style tools, as on macOS: GNU-only flags are refused and GNU-only tools are absent,
 so a Linux-only habit fails before it reaches a Mac. CI runs the smoke test on Linux, on macOS and inside WSL on
 Windows.
+
+```
+bash tests/remote-smoke.sh
+```
+
+This checks lanes on another machine with a stand-in `ssh`: the "host" runs each command here, as another home with
+its own tmux server. It covers the launch there, the hooks' state, a relay line, STOP files, reports coming back,
+`done` and a follow-on, the host's hold file, a host that goes away and comes back, and restore after both reboot.
 
 ## Licence
 

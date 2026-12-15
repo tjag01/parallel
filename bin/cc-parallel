@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.21"
+VERSION="0.2.22"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -126,6 +126,16 @@ PLAN_MODEL="opus"                  # the model of the planner round (plan new) a
 PLAN_REPORT="on"                   # on: when every sprint of a plan has landed, the relay starts its closing round (plan close)
 PLAN_TIMEOUT=1800                  # a planner or closing round is stopped after this many seconds
 METRICS_DAYS=30                    # status's sprint metrics count the sprints that ended in the last N days
+# Lanes on other machines (docs/REMOTE.md). Off unless a lane has LANE_HOST_<lane>="user@host"; its LANE_DIR_<lane> is
+# then a path on that host. One relay, one wall and one inbox stay here.
+SSH_BIN="ssh"                      # the ssh command
+SSH_OPTS=""                        # extra ssh options, e.g. "-p 2222 -i ~/.ssh/lanes"
+SSH_CONTROL="on"                   # on: one shared connection per host (ControlMaster), sockets under $STATE_DIR/ssh
+REMOTE_ROOT=".local/state/cc-parallel-remote"   # under the host's home: <SESSION>/bin, status, launch, prompts
+REMOTE_PROMPT_DIR=""               # the host's prompt dir; empty: PROMPT_DIR's place under the home, there too
+REMOTE_CLAUDE_BIN="claude"         # the Claude Code command on the hosts
+REMOTE_HOLD_FILE=""                # a path read on each host (HOLD/FREE, fail-closed): launches there wait unless FREE
+REMOTE_PULL_GLOBS="*.md"           # new files in the host's prompt dir that are copied back into PROMPT_DIR (empty: none)
 
 # shellcheck source=/dev/null
 [ -f "$CONF" ] && . "$CONF"
@@ -152,6 +162,7 @@ is_cc_name() { local p pats; [ -n "$1" ] || return 1; read -r -a pats <<<"$CC_PR
   for p in "${pats[@]}"; do case "$1" in $p) return 0 ;; esac; done; return 1; }
 lane_cmd() { # lane -> the command its pane runs in front ("" with no window)
   local w c pp fg g n
+  if is_remote "$1"; then rtm "$1" display-message -p '#{pane_current_command}' 2>/dev/null; return 0; fi
   w="$(win "$1")" && [ -n "$w" ] || return 0
   read -r pp c <<<"$(tmux display-message -p -t "$w" '#{pane_pid} #{pane_current_command}' 2>/dev/null)"   # tmux shows a tab as _
   if ! is_cc_name "$c" && [[ $pp =~ ^[0-9]+$ ]]; then
@@ -172,6 +183,239 @@ RELAY="$STATE_DIR/relay"
 STATUS="$STATE_DIR/status"
 WAKE="$STATE_DIR/wake"
 PLANS="$STATE_DIR/plans"
+REMOTE="$STATE_DIR/remote"
+
+# ---------------------------------------------------------------------------------------------------------------
+# Remote lanes (docs/REMOTE.md). A lane with LANE_HOST_<lane> runs on that host: its tmux session
+# (<SESSION>-lane-<lane>) and Claude Code live there; the relay reaches them with ssh, pulls the hook state the host's
+# copy of this script writes, and mirrors the files STOP_GLOB and WAKE_LANE_GLOBS match. Nothing here runs without one.
+# ---------------------------------------------------------------------------------------------------------------
+declare -A HOST_DOWN=() RHOME=() RINSTALLED=()
+lane_host() { local v="LANE_HOST_$1"; printf '%s' "${!v:-}"; }
+is_remote() { local v="LANE_HOST_$1"; [ -n "${!v:-}" ]; }
+any_remote() { local l; for l in $LANES; do is_remote "$l" && return 0; done; return 1; }
+remote_hosts() { local l h seen=" "; for l in $LANES; do h="$(lane_host "$l")"; [ -n "$h" ] || continue; case "$seen" in *" $h "*) ;; *) seen="$seen$h "; printf '%s\n' "$h" ;; esac; done; }
+lane_where() { if is_remote "$1"; then printf '%s:%s' "$(lane_host "$1")" "$(lane_dir "$1")"; else lane_dir "$1"; fi; }
+host_key() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' _; }
+shq() { local s="${1//\'/\'\\\'\'}"; printf "'%s'" "$s"; }       # one word for any POSIX shell (and fish)
+rsess() { printf '%s-lane-%s' "$SESSION" "$1"; }                  # the lane's tmux session on its host
+# shellcheck disable=SC2016  # expanded on the host
+RPATH='PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"; export PATH; '   # where tmux and claude often are
+ssh_base() { # sets SSH_ARGS: never prompt, give up on a dead host fast, share one connection per host
+  SSH_ARGS=(-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=2)
+  if [ "${SSH_CONTROL,,}" = on ]; then
+    mkdir -p "$STATE_DIR/ssh" 2>/dev/null && chmod 700 "$STATE_DIR/ssh" 2>/dev/null
+    SSH_ARGS+=(-o ControlMaster=auto -o "ControlPath=$STATE_DIR/ssh/%C" -o ControlPersist=600)
+  fi
+  local extra=(); read -r -a extra <<<"$SSH_OPTS"; SSH_ARGS+=(${extra[@]+"${extra[@]}"})
+}
+rsh() { # HOST SCRIPT: run SCRIPT with sh on HOST, stdin passed through. 255: the host cannot be reached (kept for
+  local h="$1" rc                 # the rest of this process, or of this relay poll, so a dead host costs one timeout)
+  [[ $h =~ ^[A-Za-z0-9_][A-Za-z0-9._@:%-]*$ ]] || { echo "cc-parallel: bad host name '$h' (LANE_HOST_*)" >&2; return 255; }
+  [ -z "${HOST_DOWN[$h]:-}" ] || return 255
+  ssh_base
+  "$SSH_BIN" "${SSH_ARGS[@]}" -- "$h" "sh -c $(shq "$RPATH$2")"; rc=$?
+  [ "$rc" = 255 ] && HOST_DOWN[$h]=1
+  return "$rc"
+}
+rhome() { # HOST -> its home directory (asked once, then kept in $REMOTE/<host>.home)
+  local h="$1" f x; f="$REMOTE/$(host_key "$1").home"
+  if [ -z "${RHOME[$h]:-}" ]; then
+    if [ -s "$f" ]; then RHOME[$h]="$(<"$f")"
+    else
+      # shellcheck disable=SC2016
+      x="$(rsh "$h" 'printf %s "$HOME"')" && [[ $x == /* ]] || return 1
+      mkdir -p "$REMOTE" && printf '%s' "$x" >"$f"; RHOME[$h]="$x"
+    fi
+  fi
+  printf '%s' "${RHOME[$h]}"
+}
+rroot() { local h; h="$(rhome "$1")" || return 1; printf '%s/%s/%s' "$h" "${REMOTE_ROOT%/}" "$SESSION"; }
+rprompts() { # HOST -> its prompt dir: REMOTE_PROMPT_DIR, else PROMPT_DIR's place under the home, else <root>/prompts
+  local h; h="$(rhome "$1")" || return 1
+  if [ -n "$REMOTE_PROMPT_DIR" ]; then
+    case "$REMOTE_PROMPT_DIR" in /*) printf '%s' "$REMOTE_PROMPT_DIR" ;; *) printf '%s/%s' "$h" "${REMOTE_PROMPT_DIR#\~/}" ;; esac
+  else
+    case "$PROMPT_DIR" in "$HOME"/*) printf '%s/%s' "$h" "${PROMPT_DIR#"$HOME"/}" ;; *) printf '%s/prompts' "$(rroot "$1")" ;; esac
+  fi
+}
+rtm() { # LANE TMUX-SUBCOMMAND ARGS...: that tmux command on the active pane of the lane's session on its host
+  local l="$1" sub="$2" s a; shift 2
+  s="tmux $sub -t $(shq "=$(rsess "$l"):")"; for a in "$@"; do s+=" $(shq "$a")"; done
+  rsh "$(lane_host "$l")" "$s"
+}
+lt() { # LANE TMUX-SUBCOMMAND ARGS...: a tmux command on the lane's pane, here or on its host
+  local l="$1" sub="$2" w; shift 2
+  if is_remote "$l"; then rtm "$l" "$sub" "$@"; return; fi
+  w="$(win "$l")" && [ -n "$w" ] || return 1
+  tmux "$sub" -t "$w" "$@"
+}
+lane_has() { # LANE -> 0 when its session is there to type into (255: its host cannot be reached)
+  if is_remote "$1"; then rsh "$(lane_host "$1")" "tmux has-session -t $(shq "=$(rsess "$1")") 2>/dev/null"; else [ -n "$(win "$1")" ]; fi
+}
+lane_unmode() { [ "$(lt "$1" display-message -p '#{pane_in_mode}' 2>/dev/null)" = 1 ] && lt "$1" send-keys -X cancel; }  # 0: it left copy mode
+lane_type() { lt "$1" send-keys -l -- "$2" && sleep 0.7 && lt "$1" send-keys Enter; }
+lane_evdir() { if is_remote "$1"; then printf '%s/lanes/%s' "$REMOTE" "$1"; else lane_dir "$1"; fi; }   # where STOP and wake globs look
+lane_file_exists() { # LANE PATH: on the lane's machine
+  if is_remote "$1"; then rsh "$(lane_host "$1")" "test -f $(shq "$2")"; else [ -f "$2" ]; fi
+}
+remote_install() { # HOST: put this script (for the hooks and done) on the host when the copy there differs
+  local h="$1" r s cur rc
+  [ -n "${RINSTALLED[$h]:-}" ] && return 0
+  r="$(rroot "$h")" || return 1; s="$(sha256 "$SELF" | cut -c1-64)"
+  cur="$(rsh "$h" "cat $(shq "$r/bin/cc-parallel.sha") 2>/dev/null")"; rc=$?; [ "$rc" = 255 ] && return 1
+  if [ "$cur" != "$s" ]; then
+    rsh "$h" "mkdir -p $(shq "$r/bin") $(shq "$r/status") $(shq "$r/launch") && { [ -e $(shq "$r/since") ] || : >$(shq "$r/since"); } \
+      && cat >$(shq "$r/bin/.cc-parallel.new") && chmod +x $(shq "$r/bin/.cc-parallel.new") \
+      && mv -f $(shq "$r/bin/.cc-parallel.new") $(shq "$r/bin/cc-parallel") && printf %s $(shq "$s") >$(shq "$r/bin/cc-parallel.sha")" <"$SELF" || return 1
+  fi
+  RINSTALLED[$h]=1
+}
+remote_session_up() { # LANE: make the lane's tmux session on its host when it is missing (a shell, in the lane dir)
+  local rs; rs="$(rsess "$1")"
+  rsh "$(lane_host "$1")" "tmux has-session -t $(shq "=$rs") 2>/dev/null || { tmux new-session -d -s $(shq "$rs") -c $(shq "$(lane_dir "$1")") && tmux set-option -t $(shq "=$rs:") status off >/dev/null; }"
+}
+remote_script() { # LANE KIND ARGS...: write the host's script for KIND (launch|restore) that execs ARGS there; print its path
+  local l="$1" kind="$2" h r s a; shift 2
+  h="$(lane_host "$l")"; r="$(rroot "$h")" || return 1
+  s="#!/usr/bin/env bash
+# cc-parallel $VERSION, $(now): lane $l, $kind
+cd $(printf '%q' "$(lane_dir "$l")") || exit 1
+export CC_PARALLEL_LANE=$(printf '%q' "$l") CC_PARALLEL_STATUS=$(printf '%q' "$r/status") CC_PARALLEL_BIN=$(printf '%q' "$r/bin/cc-parallel") CC_PARALLEL_REMOTE=1 CC_PARALLEL_CONF=$(printf '%q' "$r/no-config")
+exec"
+  for a in "$@"; do s+=" $(printf '%q' "$a")"; done
+  printf '%s\n' "$s" | rsh "$h" "mkdir -p $(shq "$r/launch") && cat >$(shq "$r/launch/$l.sh")" || return 1
+  printf '%s' "$r/launch/$l.sh"
+}
+remote_state() { # LANE LINE [keep]: the lane's state on its host as a launch starts (the old session's files go; keep: not)
+  local r k=""; r="$(rroot "$(lane_host "$1")")/status" || return 1
+  [ "${3:-}" = keep ] || k=" && cd $(shq "$r") && rm -f $(shq "$1.done") $(shq "$1.session") $(shq "$1.sessions") $(shq "$1.exited")"
+  rsh "$(lane_host "$1")" "mkdir -p $(shq "$r") && printf '%s\n' $(shq "$2") >$(shq "$r/.$1.new") && mv -f $(shq "$r/.$1.new") $(shq "$r/$1")$k"
+}
+remote_put() { # LANE FILE: copy PROMPT_DIR/FILE into the prompt dir of the lane's host; print its path there
+  local h rp; h="$(lane_host "$1")"; rp="$(rprompts "$h")" || return 1
+  rsh "$h" "mkdir -p $(shq "$rp") && cat >$(shq "$rp/.$2.new") && mv -f $(shq "$rp/.$2.new") $(shq "$rp/$2")" <"$PROMPT_DIR/$2" || return 1
+  printf '%s' "$rp/$2"
+}
+remote_at_shell() { case "$(lane_cmd "$1")" in bash|zsh|sh|fish|dash|ksh) return 0 ;; *) return 1 ;; esac; }
+remote_run() { lt "$1" send-keys C-u && lane_type "$1" "bash $(shq "$2")"; }   # LANE SCRIPT: type it at the remote shell
+lane_tokens() { # LANE TRANSCRIPT...: tokens_of, counted on the lane's host for a remote lane ("0 0 0 0" when it cannot)
+  local l="$1"; shift
+  if ! is_remote "$l"; then tokens_of "$@"; return; fi
+  local r s a out; r="$(rroot "$(lane_host "$l")")" || { echo "0 0 0 0"; return 0; }
+  s="CC_PARALLEL_CONF=$(shq "$r/no-config") $(shq "$r/bin/cc-parallel") tokens"; for a in "$@"; do s+=" $(shq "$a")"; done
+  out="$(rsh "$(lane_host "$l")" "$s" 2>/dev/null)"
+  if [[ $out =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]]; then echo "$out"; else echo "0 0 0 0"; fi
+}
+remote_hold() { # LANE -> 0 when its host holds launches (REMOTE_HOLD_FILE there, fail-closed; why in HOLD_WHY)
+  HOLD_WHY=""; [ -n "$REMOTE_HOLD_FILE" ] || return 1
+  local h f w a rc; h="$(lane_host "$1")"; f="${REMOTE_HOLD_FILE#\~/}"   # a relative path is under the host's home
+  # shellcheck disable=SC2016
+  w="$(rsh "$h" "if [ -f $(shq "$f") ] && [ -r $(shq "$f") ]; then x=; IFS= read -r x <$(shq "$f"); printf 'line %s' \"\$x\"; else printf missing; fi")"; rc=$?
+  [ "$rc" = 255 ] && { HOLD_WHY="host hold ($h cannot be reached)"; return 0; }
+  [ "$w" = missing ] && { HOLD_WHY="host hold ($h:$REMOTE_HOLD_FILE missing or unreadable)"; return 0; }
+  read -r a _ <<<"${w#line}"; a="${a%$'\r'}"
+  case "$a" in
+    FREE) return 1 ;;
+    HOLD) HOLD_WHY="host hold ($h:$REMOTE_HOLD_FILE says HOLD)" ;;
+    *) HOLD_WHY="host hold ($h:$REMOTE_HOLD_FILE line 1 is neither HOLD nor FREE)" ;;
+  esac
+  return 0
+}
+host_mark() { # HOST up|down [why]: note a change once: relay.log, status/<lane>.host for its lanes, an OFFLINE wake event
+  local h="$1" s="$2" why="${3:-}" f old="" l; f="$REMOTE/$(host_key "$1").state"
+  [ -f "$f" ] && read -r old _ <"$f"
+  [ "$old" = "$s" ] && return 0
+  mkdir -p "$REMOTE" "$STATUS" "$RELAY/log"; printf '%s %s %s\n' "$s" "$(date +%s)" "$why" >"$f"
+  for l in $LANES; do [ "$(lane_host "$l")" = "$h" ] && cp -f -- "$f" "$STATUS/$l.host"; done
+  [ -n "$old" ] || [ "$s" = down ] || return 0   # first sight, up: nothing to tell
+  printf '%s HOST %s %s%s\n' "$(now)" "$h" "$s" "${why:+: $why}" >>"$RELAY/log/relay.log"
+  if [ "$s" = down ] && [ -n "$WAKE_CMD" ] && wake_lock; then
+    for l in $LANES; do
+      [ "$(lane_host "$l")" = "$h" ] || continue
+      printf '%s %s OFFLINE %s\n' "$(now)" "$l" "$STATUS/$l.host" >>"$WAKE/pending"; wlog "EVENT $l OFFLINE $STATUS/$l.host"
+    done
+    wake_unlock; wake_scan ""
+  fi
+  return 0
+}
+host_is_down() { local s=""; [ -f "$REMOTE/$(host_key "$1").state" ] && read -r s _ <"$REMOTE/$(host_key "$1").state"; [ "$s" = down ]; }
+safe_globs() { local g; for g in "$@"; do [[ $g =~ ^[A-Za-z0-9_./*?{}-]+$ ]] && [[ $g != /* ]] && [[ $g != *..* ]] && printf '%s ' "$g"; done; }
+remote_pull() { # LANE: bring its hook state and the files its STOP and wake globs match from its host (the relay, each poll)
+  local l="$1" h r d t n g dn scr rc p gl=()
+  h="$(lane_host "$l")"; d="$(lane_dir "$l")"
+  r="$(rroot "$h")" || { host_mark "$h" down "ssh could not reach it"; return 1; }
+  gl=("$STOP_GLOB"); for p in $WAKE_LANE_GLOBS; do gl+=("${p#*=}"); done
+  g="$(safe_globs "${gl[@]}")"
+  # shellcheck disable=SC2016  # the $ are for the host's sh
+  scr="set --
+if cd $(shq "$d") 2>/dev/null; then
+  for f in $g; do
+    [ -f \"\$f\" ] && [ ! -h \"\$f\" ] || continue
+    case \"\$f\" in -*|$l|$l.session|$l.sessions|$l.exited|$l.done) continue ;; esac
+    [ \"\$(wc -c <\"\$f\")\" -le 1048576 ] || continue
+    set -- \"\$@\" \"\$f\"
+  done
+fi
+c=
+for n in $l $l.session $l.sessions $l.exited $l.done; do
+  [ -f $(shq "$r/status")/\"\$n\" ] || continue
+  [ -n \"\$c\" ] || { set -- \"\$@\" -C $(shq "$r/status"); c=1; }
+  set -- \"\$@\" \"\$n\"
+done
+[ \$# -gt 0 ] || exit 0
+exec tar -cf - \"\$@\""
+  mkdir -p "$REMOTE/lanes" "$STATUS"; t="$(mktemp -d "$REMOTE/.pull.XXXXXX")" || return 1
+  rsh "$h" "$scr" >"$t/a.tar" 2>/dev/null; rc=$?
+  if [ "$rc" = 255 ]; then rm -rf -- "$t"; host_mark "$h" down "ssh could not reach it"; return 1; fi
+  host_mark "$h" up
+  mkdir "$t/x"
+  if [ -s "$t/a.tar" ] && ! tar -xf "$t/a.tar" -C "$t/x" 2>/dev/null; then rm -rf -- "$t"; return 1; fi
+  for n in "" .session .sessions .exited; do   # the host's hook files are the lane's state
+    if [ -f "$t/x/$l$n" ]; then cmp -s "$t/x/$l$n" "$STATUS/$l$n" || mv -f -- "$t/x/$l$n" "$STATUS/$l$n"
+    else rm -f -- "$STATUS/$l$n"; fi
+    rm -f -- "$t/x/$l$n"
+  done
+  if [ -f "$t/x/$l.done" ]; then   # a done comes over once: the relay may consume it here (done.used) meanwhile
+    dn="$(<"$t/x/$l.done")"
+    if [ "$dn" != "$(cat "$STATUS/$l.done.pulled" 2>/dev/null)" ]; then
+      printf '%s\n' "$dn" >"$STATUS/$l.done.pulled"; mv -f -- "$t/x/$l.done" "$STATUS/$l.done"
+    fi
+    rm -f -- "$t/x/$l.done"
+  fi
+  rm -rf -- "$REMOTE/lanes/.$l.old"; [ -d "$REMOTE/lanes/$l" ] && mv -- "$REMOTE/lanes/$l" "$REMOTE/lanes/.$l.old"
+  mv -- "$t/x" "$REMOTE/lanes/$l"; rm -rf -- "$REMOTE/lanes/.$l.old" "$t"
+  return 0
+}
+remote_pull_prompts() { # HOST: copy new files (REMOTE_PULL_GLOBS) from its prompt dir into PROMPT_DIR; local files win
+  [ -n "$REMOTE_PULL_GLOBS" ] || return 0
+  local h="$1" r rp led crc sz name lp lc old tmp gs
+  r="$(rroot "$h")" && rp="$(rprompts "$h")" || return 1
+  led="$REMOTE/$(host_key "$h").pulled"; [ -f "$led" ] || : >"$led"
+  # shellcheck disable=SC2015
+  read -r -a gs <<<"$(safe_globs $REMOTE_PULL_GLOBS)"; [ ${#gs[@]} -gt 0 ] || return 0
+  while read -r crc sz name; do
+    [[ $name =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] && [[ $crc =~ ^[0-9]+$ ]] || continue
+    lp="$PROMPT_DIR/$name"
+    old="$(awk -v n="$name" '$1 == n { c = $2 } END { print c }' "$led")"
+    [ "$old" = "$crc" ] && continue                                     # pulled already, as it is
+    if [ -e "$lp" ]; then
+      [ -n "$old" ] || continue                                         # PROMPT_DIR's own file (a task sent there)
+      read -r lc _ < <(cksum <"$lp"); [ "$lc" = "$old" ] || continue    # changed here since it was pulled: it stays
+    fi
+    tmp="$PROMPT_DIR/.pull-$name.$$"
+    if rsh "$h" "cat $(shq "$rp/$name")" >"$tmp" 2>/dev/null; then
+      mv -f -- "$tmp" "$lp"; read -r lc _ < <(cksum <"$lp")
+      awk -v n="$name" '$1 != n' "$led" >"$led.new"; echo "$name $lc" >>"$led.new"; mv -f -- "$led.new" "$led"
+      printf '%s PULL %s:%s -> %s\n' "$(now)" "$h" "$rp/$name" "$lp" >>"$RELAY/log/relay.log"
+    else rm -f -- "$tmp"; fi
+  done < <(rsh "$h" "cd $(shq "$rp") 2>/dev/null || exit 0
+for f in ${gs[*]}; do
+  [ -f \"\$f\" ] && [ ! -h \"\$f\" ] && [ \"\$f\" -nt $(shq "$r/since") ] || continue
+  [ \"\$(wc -c <\"\$f\")\" -le 1048576 ] && cksum \"\$f\"
+done" 2>/dev/null)
+  return 0
+}
 
 # ---------------------------------------------------------------------------------------------------------------
 # init: write a config and default kickoff templates (never overwriting), and create the lanes' worktrees.
@@ -228,6 +472,7 @@ EOF
   local l d
   for l in $LANES; do
     d="$(lane_dir "$l")"
+    if is_remote "$l"; then init_remote_lane "$l"; continue; fi
     if [ -d "$d" ]; then echo "lane $l: $d"; continue; fi
     mkdir -p "$(dirname "$d")"
     if git -C "$REPO" worktree add -b "parallel/${l,,}" "$d" HEAD >/dev/null 2>&1 \
@@ -240,6 +485,18 @@ EOF
   echo "next: cc-parallel up   (then: cc-parallel wall)"
 }
 
+init_remote_lane() { # LANE: say whether its directory is a git checkout on its host (cc-parallel clones nothing there)
+  local l="$1" h d v rc url
+  h="$(lane_host "$l")"; v="LANE_DIR_$l"; d="${!v:-}"
+  [ -n "$d" ] || { echo "lane $l: on $h, but no LANE_DIR_$l (a path on $h) is set" >&2; return 0; }
+  rsh "$h" "git -C $(shq "$d") rev-parse --git-dir >/dev/null 2>&1"; rc=$?
+  if [ "$rc" = 0 ]; then echo "lane $l: $h:$d"
+  elif [ "$rc" = 255 ]; then echo "lane $l: cannot reach $h over ssh (BatchMode: a key, and its host key known; see docs/REMOTE.md)" >&2
+  else
+    url="$(git -C "$REPO" remote get-url origin 2>/dev/null || echo "<your repo's URL>")"
+    echo "lane $l: $h:$d is not a git checkout; on $h run: git clone $url $d && git -C $d checkout -b parallel/${l,,}" >&2
+  fi
+}
 write_default_kickoffs() {
   local k="$CONF_DIR/kickoff"
   [ -f "$k/task.txt" ] || cat >"$k/task.txt" <<'EOF'
@@ -276,7 +533,7 @@ cmd_up() {
   [ "$OS" = Darwin ] && claude_node_hint
   if [ "$IS_WSL" = 1 ]; then
     local x; for x in $LANES; do
-      on_windows_drive "$(lane_dir "$x")" && { echo "note: lane $x is on a Windows drive ($(lane_dir "$x")); git and builds are much faster in your WSL home (~). See docs/WINDOWS.md" >&2; break; }
+      ! is_remote "$x" && on_windows_drive "$(lane_dir "$x")" && { echo "note: lane $x is on a Windows drive ($(lane_dir "$x")); git and builds are much faster in your WSL home (~). See docs/WINDOWS.md" >&2; break; }
     done
   fi
   if ! tmux has-session -t "=$SESSION" 2>/dev/null; then
@@ -291,6 +548,7 @@ cmd_up() {
   # back at a shell, and `cc-parallel restore LANE` brings each back once HOLD_FILE says FREE.
   [ "$restore" = on ] && machine_hold && held="$HOLD_WHY"
   for l in $LANES; do
+    if is_remote "$l"; then [ -n "$(win "$l")" ] || up_remote_lane "$l" "$restore" "$held"; continue; fi
     d="$(lane_dir "$l")"; [ -d "$d" ] || { echo "lane $l: $d does not exist (run cc-parallel init)" >&2; continue; }
     [ -n "$(win "$l")" ] && continue
     why="off"
@@ -320,6 +578,43 @@ cmd_up() {
   cmd_statusbar >/dev/null 2>&1
   echo "view: cc-parallel wall   ·   attach: tmux attach -t $SESSION"
 }
+up_remote_lane() { # LANE RESTORE HELD: a remote lane's local window, which attaches to its session on the host
+  local l="$1" restore="$2" held="$3" h rc why="" msg
+  h="$(lane_host "$l")"
+  lane_has "$l"; rc=$?
+  if [ "$rc" = 0 ]; then msg="attached to its session on $h"   # still there: Claude Code kept running, nothing to resume
+  elif [ "$rc" = 255 ]; then msg="$h cannot be reached; the window keeps trying"
+  else
+    why="off"
+    if [ "$restore" = on ] && why="$(restorable "$l")"; then
+      if [ -n "$held" ]; then why="$held; cc-parallel restore $l once FREE"
+      elif remote_hold "$l"; then why="$HOLD_WHY; cc-parallel restore $l once FREE"; fi
+    fi
+    if [ -z "$why" ] && "$SELF" restore "$l" >/dev/null 2>&1; then msg="resuming its session $(session_id "$l" | cut -c1-8) on $h"
+    else
+      remote_session_up "$l"; [ "$why" = off ] && why=""
+      msg="at a shell on $h${why:+: $why}"
+    fi
+  fi
+  # The window only views the lane: the session lives on the host, so a lost connection or a closed wall loses nothing.
+  tmux new-window -d -t "$SESSION" -n "$l" -c "$HOME" "$(printf '%q' "$SELF") remote-attach $l; exec \"\${SHELL:-bash}\""
+  echo "created window $l ($msg)"
+}
+cmd_remote_attach() { # LANE: a remote lane's window: attach to its tmux session on the host, again after any drop
+  local l="${1:-}" h rs d rc said=""
+  is_lane "$l" && is_remote "$l" || die "remote-attach: usage: cc-parallel remote-attach <lane with LANE_HOST_<lane>>"
+  h="$(lane_host "$l")"; rs="$(rsess "$l")"; d="$(lane_dir "$l")"
+  trap 'exit 130' INT
+  case "${TERM:-}" in tmux*) export TERM=screen-256color ;; esac   # a host without tmux's own terminfo entry
+  ssh_base
+  while :; do
+    "$SSH_BIN" "${SSH_ARGS[@]}" -t -- "$h" "sh -c $(shq "${RPATH}exec tmux new-session -A -s $(shq "$rs") -c $(shq "$d") \\; set-option status off")"; rc=$?
+    if [ "$rc" = 255 ]; then
+      [ -n "$said" ] || echo "lane $l: cannot reach $h; trying again every 10 s (Claude Code keeps running there). Ctrl-C leaves a shell here."
+      said=1; sleep 10
+    else said=""; sleep 1; fi
+  done
+}
 # statusbar: each lane's tmux status line shows only: lane · state · model · sprint · time on it, then the time.
 task_code() { # task file -> its code: the first word of its heading ("# T101 · ..."), else the file's name
   local re='^#[ ]*([A-Za-z0-9][A-Za-z0-9_.-]*)( |:|·)' first; first="$(first_line "$1")"
@@ -339,7 +634,7 @@ BAR_BG="colour236"; BAR_FG="colour252"; BAR_DIM="colour245"; INK="colour16"
 utf8() { case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) return 0 ;; esac; return 1; }
 lane_stopped() { # lane -> 0 when a STOP file is newer than the lane's last launch or relay
   [ -n "$STOP_GLOB" ] || return 1
-  local d ref=0 f m; d="$(lane_dir "$1")"
+  local d ref=0 f m; d="$(lane_evdir "$1")"
   [ -f "$STATUS/$1.code" ] && ref="$(mtime "$STATUS/$1.code" || echo 0)"
   for f in "$RELAY/sent/$1"-*; do [ -e "$f" ] || continue; m="$(mtime "$f" || echo 0)"; [ "$m" -gt "$ref" ] && ref="$m"; done
   for f in $d/$STOP_GLOB; do [ -e "$f" ] || continue; m="$(mtime "$f" || echo 0)"; [ "$m" -gt "$ref" ] && return 0; done
@@ -362,6 +657,9 @@ lane_look() {
   esac
   if [ -f "$STATUS/$l.done" ]; then look_key="done"; look_col=colour75; look_word="done"
   elif [ "$st" != working ] && lane_stopped "$l"; then look_key=stop; look_col=colour203; look_word=STOP; fi
+  if is_remote "$l" && [ -f "$STATUS/$l.host" ]; then   # its host cannot be reached: what is shown may be old
+    local hs=""; read -r hs _ <"$STATUS/$l.host"; [ "$hs" = down ] && { look_key=ended; look_col=colour245; look_word=offline; }
+  fi
   if utf8; then case "$look_key" in done) look_mark="✓" ;; stop) look_mark="■" ;; ended) look_mark="○" ;; *) look_mark="●" ;; esac
   else case "$look_key" in done) look_mark="+" ;; stop) look_mark="!" ;; ended) look_mark="-" ;; *) look_mark="*" ;; esac; fi
 }
@@ -503,7 +801,7 @@ cmd_launch() {
   is_lane "$lane" || die "launch: usage: cc-parallel launch <lane> <file in $PROMPT_DIR> [model] [task|sprint|ground|resume]"
   local path="$PROMPT_DIR/$file" dir; dir="$(lane_dir "$lane")"
   [ -n "$file" ] && [ -f "$path" ] || die "launch: not found: $path"
-  [ -d "$dir" ] || die "launch: lane directory not found: $dir"
+  is_remote "$lane" || [ -d "$dir" ] || die "launch: lane directory not found: $dir"
   case " $MODELS " in *" $model "*) ;; *) die "launch: model must be one of: $MODELS" ;; esac
   if [ -z "$mode" ]; then
     if head -n 12 -- "$path" | grep -qi '^\*\*Kind:\*\* a read-only'; then mode=ground; else mode="$DEFAULT_MODE"; fi
@@ -512,12 +810,24 @@ cmd_launch() {
   [ -f "$tpl" ] || { write_default_kickoffs; [ -f "$tpl" ] || die "launch: no kickoff template $tpl"; }
   local code; code="$(task_code "$path")"
   local prompt; prompt="$(<"$tpl")"
-  prompt="${prompt//\{path\}/$path}"; prompt="${prompt//\{file\}/$file}"
+  local tpath="$path" bin="$SELF" h="" r="" rp=""
+  if is_remote "$lane"; then   # on the lane's host: its copy of this script, the task file in its prompt dir
+    h="$(lane_host "$lane")"
+    r="$(rroot "$h")" && rp="$(rprompts "$h")" || die "launch: cannot reach $h for lane $lane"
+    remote_install "$h" || die "launch: could not put cc-parallel on $h"
+    remote_session_up "$lane" || die "launch: no tmux session for lane $lane on $h (is tmux installed there?)"
+    remote_at_shell "$lane" || die "launch: lane $lane on $h is at '$(lane_cmd "$lane")', not a shell (queue it instead)"
+    tpath="$(remote_put "$lane" "$file")" || die "launch: could not copy $file to $h:$rp"
+    bin="$r/bin/cc-parallel"
+  fi
+  prompt="${prompt//\{path\}/$tpath}"; prompt="${prompt//\{file\}/$file}"
   prompt="${prompt//\{lane\}/$lane}"; prompt="${prompt//\{code\}/$code}"
-  prompt="${prompt//\{done\}/$SELF done $code}"
+  prompt="${prompt//\{done\}/$bin done $code}"
+  local start; start="$(date +%s)"
+  if [ -n "$h" ]; then remote_state "$lane" "starting $start launch $code $mode" || die "launch: could not write lane $lane's state on $h"; fi
   mkdir -p "$STATUS"
   sprint_close "$lane"                                                                     # the last task's line in sprints.log
-  printf 'starting %s launch %s %s\n' "$(date +%s)" "$code" "$mode" >"$STATUS/$lane"
+  printf 'starting %s launch %s %s\n' "$start" "$code" "$mode" >"$STATUS/$lane"
   [ -e "$STATUS/$lane.done" ] && mv -f -- "$STATUS/$lane.done" "$STATUS/$lane.done.prev"   # a new task starts undone
   printf '%s\n' "$code" >"$STATUS/$lane.code"                                              # what gc must not touch
   printf '%s\n' "$model" >"$STATUS/$lane.model"                                            # what restore resumes with
@@ -528,7 +838,15 @@ cmd_launch() {
   local rc=()
   if remote_control_on && ! has_rc_flag $CLAUDE_FLAGS; then
     rc=(--remote-control "$SESSION-$lane")
-    remote_control_warnings
+    [ -n "$h" ] || remote_control_warnings
+  fi
+  if [ -n "$h" ]; then   # the relay (or you) runs this here; the session starts in the lane's tmux session on the host
+    local sc
+    # shellcheck disable=SC2086
+    sc="$(remote_script "$lane" launch "$REMOTE_CLAUDE_BIN" --model "$model" --settings "$(launch_settings "$bin")" ${rc[@]+"${rc[@]}"} $CLAUDE_FLAGS "$prompt")" \
+      && remote_run "$lane" "$sc" || die "launch: could not start lane $lane on $h"
+    echo "lane $lane · $h:$dir · $code · $model · $mode${rc:+ · Remote Control as ${rc[1]}}"
+    return 0
   fi
   echo "lane $lane · $dir · $code · $model · $mode${rc:+ · Remote Control as ${rc[1]}}"
   cd "$dir" || die "launch: cannot cd to $dir"
@@ -554,8 +872,8 @@ remote_control_warnings() { # what keeps Remote Control off whatever the flag sa
     echo "cc-parallel: warning: Remote Control will likely stay off in this lane: $w. The lane will then see only sessions on this machine." >&2
   done
 }
-launch_settings() { # the --settings every lane session gets: the status hooks, after LAUNCH_SETTINGS_EXTRA's members
-  local q settings; q="$(printf '%q' "$SELF")"
+launch_settings() { # [BIN]: the --settings every lane session gets: the status hooks, after LAUNCH_SETTINGS_EXTRA's members
+  local q settings; q="$(printf '%q' "${1:-$SELF}")"
   q="${q//\\/\\\\}"; q="${q//\"/\\\"}"        # as a JSON string: a path with a space is quoted with a backslash
   settings=$(printf '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"PreToolUse":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"Notification":[{"hooks":[{"type":"command","command":"%s hook waiting"}]}],"Stop":[{"hooks":[{"type":"command","command":"%s hook idle"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"%s hook ended"}]}]}}' "$q" "$q" "$q" "$q" "$q")
   [ -z "$LAUNCH_SETTINGS_EXTRA" ] || settings="{$LAUNCH_SETTINGS_EXTRA,${settings:1}"   # the config's members first
@@ -585,17 +903,18 @@ restorable() { # lane -> 0 when its last session can be resumed; otherwise 1, an
   [ -n "$id" ] || { echo "no recorded session"; return 1; }
   [ -e "$STATUS/$1.done" ] && { echo "its task ran cc-parallel done"; return 1; }
   [ -f "$STATUS/$1.exited" ] && { echo "its session was exited"; return 1; }
-  [ -n "$t" ] && [ -f "$t" ] || { echo "session ${id:0:8} has no transcript on disk"; return 1; }
+  [ -n "$t" ] && lane_file_exists "$1" "$t" || { echo "session ${id:0:8} has no transcript on disk$(is_remote "$1" && echo " on $(lane_host "$1")")"; return 1; }
   return 0
 }
 cmd_restore() {
   local lane="${1:-}" dir id why
   is_lane "$lane" || die "restore: usage: cc-parallel restore <lane>"
-  dir="$(lane_dir "$lane")"; [ -d "$dir" ] || die "restore: lane directory not found: $dir"
+  dir="$(lane_dir "$lane")"; is_remote "$lane" || [ -d "$dir" ] || die "restore: lane directory not found: $dir"
   why="$(restorable "$lane")" || die "restore: lane $lane has nothing to resume: $why"
   machine_hold && die "restore: $HOLD_WHY; not resuming lane $lane until it says FREE"
   id="$(session_id "$lane")"
   local model; model="$(lane_model "$lane")"
+  if is_remote "$lane"; then remote_restore "$lane" "$id" "$model"; return; fi
   printf 'starting %s restore %s\n' "$(date +%s)" "${id:0:8}" >"$STATUS/$lane"
   printf '%s\n' "$id" >"$STATUS/$lane.restored"   # until a launch or a relay: a queued launch replaces this session (relay)
   echo "lane $lane · $dir · resuming session $id · $model"
@@ -606,6 +925,24 @@ cmd_restore() {
   if remote_control_on && ! has_rc_flag $CLAUDE_FLAGS; then rc=(--remote-control "$SESSION-$lane"); remote_control_warnings; fi
   # shellcheck disable=SC2086
   exec "$CLAUDE_BIN" --resume "$id" --model "$model" --settings "$(launch_settings)" ${rc[@]+"${rc[@]}"} $CLAUDE_FLAGS
+}
+
+remote_restore() { # LANE ID MODEL: claude --resume in the lane's tmux session on its host (typed at its shell)
+  local lane="$1" id="$2" model="$3" h r sc rc=()
+  h="$(lane_host "$lane")"
+  remote_hold "$lane" && die "restore: $HOLD_WHY; not resuming lane $lane until it says FREE"
+  r="$(rroot "$h")" || die "restore: cannot reach $h for lane $lane"
+  remote_install "$h" || die "restore: could not put cc-parallel on $h"
+  remote_session_up "$lane" || die "restore: no tmux session for lane $lane on $h"
+  remote_at_shell "$lane" || die "restore: lane $lane on $h is at '$(lane_cmd "$lane")', not a shell"
+  # shellcheck disable=SC2086  # CLAUDE_FLAGS is a list of words
+  if remote_control_on && ! has_rc_flag $CLAUDE_FLAGS; then rc=(--remote-control "$SESSION-$lane"); fi
+  remote_state "$lane" "starting $(date +%s) restore ${id:0:8}" keep || die "restore: could not write lane $lane's state on $h"
+  printf 'starting %s restore %s\n' "$(date +%s)" "${id:0:8}" >"$STATUS/$lane"
+  # shellcheck disable=SC2086
+  sc="$(remote_script "$lane" restore "$REMOTE_CLAUDE_BIN" --resume "$id" --model "$model" --settings "$(launch_settings "$r/bin/cc-parallel")" ${rc[@]+"${rc[@]}"} $CLAUDE_FLAGS)" \
+    && remote_run "$lane" "$sc" || die "restore: could not start lane $lane on $h"
+  echo "lane $lane · $h:$(lane_dir "$lane") · resuming session $id · $model"
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -644,7 +981,8 @@ cmd_done() {
   local lane="${CC_PARALLEL_LANE:-}" dir="${CC_PARALLEL_STATUS:-$STATUS}" code=""
   while [ $# -gt 0 ]; do case "$1" in --lane) lane="$2"; shift 2 ;; *) code="$1"; shift ;; esac; done
   [ -n "$lane" ] || die "done: run it from inside a lane launched by cc-parallel, or name the lane with --lane"
-  is_lane "$lane" || die "done: no lane $lane"
+  if [ -n "${CC_PARALLEL_REMOTE:-}" ]; then [[ $lane =~ ^[A-Za-z0-9]+$ ]] || die "done: bad lane $lane"   # on a lane's host: no config
+  else is_lane "$lane" || die "done: no lane $lane"; fi
   mkdir -p "$dir"
   printf '%s %s\n' "${code:--}" "$(date +%s)" >"$dir/.$lane.done.$$" && mv -f "$dir/.$lane.done.$$" "$dir/$lane.done"
   echo "lane $lane marked done${code:+ ($code)}"
@@ -708,7 +1046,7 @@ sprint_transcripts() { # lane -> the transcripts of its current task, one per li
 }
 stop_after() { # lane epoch -> the newest STOP file's mtime newer than epoch, or nothing
   [ -n "$STOP_GLOB" ] || return 0
-  local f m best=0; for f in $(lane_dir "$1")/$STOP_GLOB; do [ -e "$f" ] || continue; m="$(mtime "$f" || echo 0)"; [ "$m" -gt "$2" ] && [ "$m" -gt "$best" ] && best="$m"; done
+  local f m best=0; for f in $(lane_evdir "$1")/$STOP_GLOB; do [ -e "$f" ] || continue; m="$(mtime "$f" || echo 0)"; [ "$m" -gt "$2" ] && [ "$m" -gt "$best" ] && best="$m"; done
   [ "$best" -gt 0 ] && printf '%s' "$best"; return 0
 }
 sprint_open() { # lane -> sets SP_START SP_CODE SP_MODEL SP_MODE; 1 when the lane has no task on record
@@ -731,7 +1069,7 @@ sprint_outcome() { # lane -> sets SP_OUT and SP_END for its current task (as it 
 }
 sprint_close() { # lane: append its task's line to sprints.log (launch runs it before it starts the next task)
   sprint_open "$1" || return 0
-  local tk; sprint_outcome "$1"; tk="$(sprint_transcripts "$1" | { mapfile -t ts; tokens_of ${ts[@]+"${ts[@]}"}; })"
+  local tk; sprint_outcome "$1"; tk="$(sprint_transcripts "$1" | { mapfile -t ts; lane_tokens "$1" ${ts[@]+"${ts[@]}"}; })"
   printf '%s %s %s %s %s %s %s %s\n' "$SP_END" "$1" "$SP_CODE" "${SP_MODEL:--}" "${SP_MODE:--}" "$SP_OUT" "$SP_START" "$tk" >>"$STATUS/sprints.log"
   rm -f -- "$STATUS/$1.sprint"
 }
@@ -755,7 +1093,7 @@ status_metrics() { # the sprints section of status
     if [ "$dn" -gt 0 ]; then avg="$(dur_str $(( t / dn )))"; avt="$(num_str $(( ti / dn )))/$(num_str $(( tr / dn )))/$(num_str $(( tu / dn )))"; fi
     if sprint_open "$l"; then
       sprint_outcome "$l"
-      tk="$(sprint_transcripts "$l" | { mapfile -t ts; tokens_of ${ts[@]+"${ts[@]}"}; })"; read -r i cw cr o <<<"$tk"
+      tk="$(sprint_transcripts "$l" | { mapfile -t ts; lane_tokens "$l" ${ts[@]+"${ts[@]}"}; })"; read -r i cw cr o <<<"$tk"
       local end="$SP_END" word="$SP_OUT"; [ "$SP_OUT" = left ] && { end="$now_s"; word=running; }
       now="$SP_CODE ${SP_MODEL:--} $word $(dur_str $(( end - SP_START ))) $(num_str $(( i + cw )))/$(num_str "$cr")/$(num_str "$o")"
     fi
@@ -928,13 +1266,13 @@ plan_close() { # code: a headless closing round reads each sprint's report and w
   [ -f "$d/go" ] || die "plan: $code has not gone"
   need_repo; read -r since _ <"$d/go"
   while read -r l f m mo t; do c="$(task_code "$d/$f")"; sp="$sp
-- $c ($f): lane $l, $(lane_dir "$l"), $(plan_sprint_state "$l" "$c" "$since")"; done < <(plan_lines "$d/plan.md")
+- $c ($f): lane $l, $(lane_where "$l"), $(plan_sprint_state "$l" "$c" "$since")"; done < <(plan_lines "$d/plan.md")
   local said=""; while machine_hold; do [ -n "$said" ] || { echo "plan: waiting, $HOLD_WHY"; said=1; }; sleep "$POLL"; done
   write_close_prompt; prompt="$(<"$CONF_DIR/plan-close-prompt.txt")"
   prompt="${prompt//\{code\}/$code}"; prompt="${prompt//\{dir\}/$d}"; prompt="${prompt//\{prompts\}/$PROMPT_DIR}"
   prompt="${prompt//\{goal\}/$([ -f "$d/goal.md" ] && echo "$d/goal.md" || echo "in plan.md")}"; prompt="${prompt//\{sprints\}/${sp#$'\n'}}"
   printf '%s\n' "$prompt" >"$d/close-prompt.txt"
-  local dirs=() x; for l in $LANES; do x="$(lane_dir "$l")"; [ -d "$x" ] && [ "$x" != "$REPO" ] && dirs+=(--add-dir "$x"); done
+  local dirs=() x; for l in $LANES; do is_remote "$l" && continue; x="$(lane_dir "$l")"; [ -d "$x" ] && [ "$x" != "$REPO" ] && dirs+=(--add-dir "$x"); done
   echo "plan $code: closing round ($PLAN_MODEL), writing only $d/${code}_REPORT.md"
   ( cd "$REPO" && run_timeout "$PLAN_TIMEOUT" bash -c '"$@" <"$0"' "$d/close-prompt.txt" "$CLAUDE_BIN" -p --model "$PLAN_MODEL" \
       --permission-mode dontAsk --add-dir "$d" --add-dir "$PROMPT_DIR" ${dirs[@]+"${dirs[@]}"} \
@@ -1045,9 +1383,10 @@ cmd_status() {
     cmd="$(lane_cmd "$l")"
     [ -f "$STATUS/$l.done" ] && st="$st+done"
     lane_stopped "$l" && st="$st+STOP"
+    is_remote "$l" && host_is_down "$(lane_host "$l")" && st="$st+OFFLINE"
     [ -f "$STATUS/$l.label" ] && IFS= read -r note <"$STATUS/$l.label"
     note="${note:0:33}"   # padded by characters, not bytes: a label holds "·"
-    printf '%-6s %-14s %-6s %-10s %s%*s %s\n' "$l" "$st" "$age" "${cmd:--}" "$note" $(( 34 - ${#note} )) '' "$(lane_dir "$l")"
+    printf '%-6s %-14s %-6s %-10s %s%*s %s\n' "$l" "$st" "$age" "${cmd:--}" "$note" $(( 34 - ${#note} )) '' "$(lane_where "$l")"
   done
   echo
   status_metrics "$now_s"
@@ -1061,6 +1400,15 @@ cmd_status() {
     [ -n "$rv" ] && [ "$rv" != "$VERSION" ] && printf ' (this cc-parallel is %s: restart the relay window to pick it up)' "$VERSION"
     echo
   else echo "relay:  not running (cc-parallel up starts it)"; fi
+  local rh rs rt rw
+  while read -r rh; do
+    rs=""; rt=""; rw=""; [ -f "$REMOTE/$(host_key "$rh").state" ] && read -r rs rt rw <"$REMOTE/$(host_key "$rh").state"
+    case "$rs" in
+      up) echo "host:   $rh up (lanes:$(for l in $LANES; do [ "$(lane_host "$l")" = "$rh" ] && printf ' %s' "$l"; done))" ;;
+      down) echo "host:   $rh DOWN for $(age_str $(( now_s - ${rt:-now_s} )))${rw:+: $rw}; its lanes show their last pulled state" ;;
+      *) echo "host:   $rh not reached yet (the relay pulls each poll)" ;;
+    esac
+  done < <(remote_hosts)
   if [ -z "$HOLD_FILE" ]; then echo "hold:   no HOLD_FILE set (launches are never held for the machine)"
   elif machine_hold; then echo "hold:   HOLD, launches wait: $HOLD_WHY"
   else echo "hold:   FREE ($HOLD_FILE)"; fi
@@ -1157,6 +1505,7 @@ cmd_doctor() {
   else d_ok "REPO $REPO"; fi
   local l ld lt bad=""
   for l in $LANES; do
+    is_remote "$l" && continue   # checked below, on its host
     ld="$(lane_dir "$l")"
     if [ ! -d "$ld" ]; then d_fail "lane $l: $ld does not exist (cc-parallel init makes it)"; bad=1; continue; fi
     lt="$(git -C "$ld" rev-parse --show-toplevel 2>/dev/null)"
@@ -1201,6 +1550,7 @@ cmd_doctor() {
   local procs pp args hp st ts hooked=0
   procs="$(ps -A -ww -o pid= -o ppid= -o args= 2>/dev/null)"
   for l in $LANES; do
+    is_remote "$l" && continue
     [ -n "$(win "$l")" ] || continue
     pp="$(tmux display-message -p -t "$(win "$l")" '#{pane_pid}' 2>/dev/null)"; [ -n "$pp" ] || continue
     # The pane's process and its descendants: the first one carrying a cc-parallel hook in its arguments.
@@ -1222,6 +1572,30 @@ cmd_doctor() {
     elif [ "$st" = ended ] || [ "$st" = "-" ]; then d_warn "lane $l runs Claude Code but its state is '$st': its hooks may not be firing"; fi
   done
   [ "$hooked" -gt 0 ] && d_ok "$hooked lane(s) run Claude Code with cc-parallel's hooks"
+
+  # Remote lanes (docs/REMOTE.md): each host and each lane's directory there. Read-only: nothing is installed.
+  local rh out rr rsha lsha
+  while read -r rh; do
+    # shellcheck disable=SC2016  # for the host's sh
+    out="$(rsh "$rh" 'for t in bash tmux git tar cksum; do command -v "$t" >/dev/null 2>&1 || printf "no-%s " "$t"; done
+      printf "bash=%s " "$(bash -c '"'"'echo ${BASH_VERSINFO[0]}'"'"' 2>/dev/null)"; for b in /opt/homebrew/bin/bash /usr/local/bin/bash; do [ -x "$b" ] && printf "brewbash "; done
+      command -v '"$(shq "$REMOTE_CLAUDE_BIN")"' >/dev/null 2>&1 || printf "no-claude "' 2>/dev/null)"
+    if [ $? = 255 ]; then d_fail "host $rh: ssh cannot reach it (BatchMode: it needs a key and a known host key)"; continue; fi
+    d_ok "host $rh: reachable over ssh"
+    local miss="" x; for x in bash tmux git tar cksum claude; do case " $out" in *" no-$x "*) miss="$miss $x" ;; esac; done
+    [ -z "$miss" ] && d_ok "host $rh: bash, tmux, git, tar, cksum and $REMOTE_CLAUDE_BIN are there" || d_fail "host $rh: missing:$miss"
+    [[ $out =~ bash=([0-9]+) ]] && { [ "${BASH_REMATCH[1]}" -ge 4 ] || [[ $out == *brewbash* ]]; } || d_fail "host $rh: needs bash 4 or newer (on a Mac: brew install bash)"
+    rr="$(rroot "$rh")" && rsha="$(rsh "$rh" "cat $(shq "$rr/bin/cc-parallel.sha") 2>/dev/null")"; lsha="$(sha256 "$SELF" | cut -c1-64)"
+    if [ -z "$rsha" ]; then d_ok "host $rh: no cc-parallel copied yet (the first launch there copies it)"
+    elif [ "$rsha" = "$lsha" ]; then d_ok "host $rh: its cc-parallel is this one"
+    else d_warn "host $rh: its cc-parallel is another version (the next launch there copies this one)"; fi
+    for l in $LANES; do
+      [ "$(lane_host "$l")" = "$rh" ] || continue
+      if rsh "$rh" "git -C $(shq "$(lane_dir "$l")") rev-parse --git-dir >/dev/null 2>&1"; then d_ok "lane $l: $rh:$(lane_dir "$l") is a git checkout"
+      else d_fail "lane $l: $rh:$(lane_dir "$l") is not a git checkout (cc-parallel init says how to make it)"; fi
+    done
+    host_is_down "$rh" && d_warn "host $rh: the relay last found it down"
+  done < <(remote_hosts)
 
   # The inbox.
   local p f st8 old
@@ -1335,7 +1709,7 @@ cmd_relay() {
   pane_cmd() { lane_cmd "$1"; }
   is_cc() { is_cc_name "$(lane_cmd "$1")"; }
   is_shell() { case "$(pane_cmd "$1")" in bash|zsh|sh|fish) return 0 ;; *) return 1 ;; esac; }
-  has_win() { [ -n "$(win "$1")" ]; }
+  has_win() { lane_has "$1"; }   # a remote lane: its tmux session on the host
   # Out of the inbox for good: a name already taken in sent/ or rejected/ gets a suffix rather than leaving the file
   # in the inbox, where it would be handled (and typed) again on every poll.
   file_away() { local to="$RELAY/$2/$1"; [ -e "$to" ] && to="$to.$(date +%s).$$.$RANDOM"; mv -n -- "$RELAY/inbox/$1" "$to"; }
@@ -1366,15 +1740,12 @@ cmd_relay() {
     [ "$age" -ge $(( HELD_WARN_MIN * 60 )) ] || return 0
     HELD_WARNED[$1]=1; log "WARN HELD $1 for $(( age / 60 )) min (over HELD_WARN_MIN=$HELD_WARN_MIN): $2"
   }
-  unmode() { # a pane in copy mode (scrolled back in the wall) would read typed keys as scroll commands; leave it first
-    local w="$1"; [ "$(tmux display-message -p -t "$w" '#{pane_in_mode}' 2>/dev/null)" = 1 ] && tmux send-keys -t "$w" -X cancel && log "COPY-MODE left in $w before typing"; return 0; }
-  exit_dialog() { local w; w="$(win "$1")" || return 1
-    tmux capture-pane -p -t "$w" -S -15 2>/dev/null | grep -q 'Exit and stop tasks' &&
-      tmux capture-pane -p -t "$w" -S -15 2>/dev/null | grep -q 'Enter to confirm'; }
-  feedback_prompt() { local w; w="$(win "$1")" || return 1   # Claude Code's exit-time question about an unsent feedback draft
-    tmux capture-pane -p -t "$w" -S -15 2>/dev/null | grep -q 'unsent feedback draft' &&
-      tmux capture-pane -p -t "$w" -S -15 2>/dev/null | grep -q 'Esc to discard and exit'; }
-  type_line() { local w; w="$(win "$1")" || return 1; unmode "$w"; tmux send-keys -t "$w" -l -- "$2" && sleep 0.7 && tmux send-keys -t "$w" Enter; }
+  unmode() { # LANE: a pane in copy mode (scrolled back in the wall) would read typed keys as scroll commands; leave it first
+    lane_unmode "$1" && log "COPY-MODE left in lane $1 before typing"; return 0; }
+  screen_has() { local t; t="$(lt "$1" capture-pane -p -S -15 2>/dev/null)" || return 1; grep -q -- "$2" <<<"$t" && grep -q -- "$3" <<<"$t"; }
+  exit_dialog() { screen_has "$1" 'Exit and stop tasks' 'Enter to confirm'; }
+  feedback_prompt() { screen_has "$1" 'unsent feedback draft' 'Esc to discard and exit'; }   # Claude Code's exit-time question about an unsent feedback draft
+  type_line() { has_win "$1" || return 1; unmode "$1"; lane_type "$1" "$2"; }
 
   snapshot() {
     local l out
@@ -1382,7 +1753,7 @@ cmd_relay() {
       has_win "$l" || continue
       out="$RELAY/panes/.$l.tmp"
       { printf 'lane %s · %s · pane: %s\n\n' "$l" "$(now)" "$(pane_cmd "$l")"
-        tmux capture-pane -p -J -t "$(win "$l")" -S -200; } >"$out" 2>/dev/null && mv -f -- "$out" "$RELAY/panes/$l.txt"
+        lt "$l" capture-pane -p -J -S -200; } >"$out" 2>/dev/null && mv -f -- "$out" "$RELAY/panes/$l.txt"
     done
   }
 
@@ -1415,6 +1786,7 @@ cmd_relay() {
     [ "$(grep -c '' -- "$path")" -eq 1 ] || { reject "$f" "not exactly one line"; return; }
     line="$(head -n1 -- "$path" | tr -d '\r')"
     [[ "$line" =~ ^[A-Za-z0-9\ ._-]+$ ]] || { reject "$f" "disallowed characters"; return; }
+    if is_remote "$lane" && host_is_down "$(lane_host "$lane")"; then hold "$f" "lane $lane's host $(lane_host "$lane") cannot be reached"; return; fi
     has_win "$lane" || { hold "$f" "no window $lane"; return; }
 
     if [ "$kind" = relay ]; then
@@ -1437,8 +1809,10 @@ cmd_relay() {
         hold "$f" "lane $lane is at '$(pane_cmd "$lane")', not Claude Code"; return
       fi
       feedback_prompt "$lane" && { hold "$f" "lane $lane is at Claude Code's feedback-draft prompt: not typed (Enter there would send the draft)"; return; }
-      local text="$RELAY_TEXT"; text="${text//\{path\}/$PROMPT_DIR/$file}"; text="${text//\{file\}/$file}"; text="${text//\{sha8\}/$s8}"
-      unmode "$(win "$lane")"; tmux send-keys -t "$(win "$lane")" C-u
+      local tp="$PROMPT_DIR/$file"
+      if is_remote "$lane"; then tp="$(remote_put "$lane" "$file")" || { hold "$f" "could not copy $file to $(lane_host "$lane")"; return; }; fi
+      local text="$RELAY_TEXT"; text="${text//\{path\}/$tp}"; text="${text//\{file\}/$file}"; text="${text//\{sha8\}/$s8}"
+      unmode "$lane"; lt "$lane" send-keys C-u
       type_line "$lane" "$text" && { sent "$f" "typed into $lane ($file $s8)"; rm -f -- "$STATUS/$lane.restored"; }
       return
     fi
@@ -1462,6 +1836,7 @@ cmd_relay() {
       hold "$f" "waits for $e, queued earlier for lane $lane"; return
     done
     machine_hold && { hold "$f" "$HOLD_WHY"; return; }   # before arming and /exit: under a hold, a lane is not ended either
+    is_remote "$lane" && remote_hold "$lane" && { hold "$f" "$HOLD_WHY"; return; }   # REMOTE_HOLD_FILE, on the lane's host
     if [ "$ex" = next ] && [ ! -e "$RELAY/inbox/.armed-$f" ]; then
       # One armed follow-on per lane at a time, and only once the current task has said it is done.
       compgen -G "$RELAY/inbox/.armed-$lane-*" >/dev/null && { hold "$f" "another follow-on for $lane is starting"; return; }
@@ -1480,19 +1855,24 @@ cmd_relay() {
         # On exit Claude Code may ask about a feedback draft it holds ("Enter to review & send · Esc to discard and
         # exit"). This launch replaces the session, so answer Esc: discard the draft and exit. Never Enter, which would
         # send it. Checked before /exit is typed, because a typed line at this prompt ends in Enter.
-        tmux send-keys -t "$(win "$lane")" Escape && hold "$f" "answered the feedback-draft prompt in $lane (Esc: discard and exit)"
+        lt "$lane" send-keys Escape && hold "$f" "answered the feedback-draft prompt in $lane (Esc: discard and exit)"
       elif { [ "$ex" = exit ] || [ "$ex" = next ]; } && [ ! -e "$RELAY/inbox/.exit-sent-$f" ]; then
-        unmode "$(win "$lane")"; tmux send-keys -t "$(win "$lane")" C-u; type_line "$lane" "/exit"; : >"$RELAY/inbox/.exit-sent-$f"; log "EXIT sent to $lane for $f"
+        unmode "$lane"; lt "$lane" send-keys C-u; type_line "$lane" "/exit"; : >"$RELAY/inbox/.exit-sent-$f"; log "EXIT sent to $lane for $f"
       elif [ -e "$RELAY/inbox/.exit-sent-$f" ] && exit_dialog "$lane"; then
         # Claude Code asks before exiting when background work (a shell, a scheduled wake-up) is still running.
         # The lane has run `done` (or was told to exit), so its background work is finished business: choose
         # "1. Exit and stop tasks". Only this exact dialog is answered, and only after our own /exit.
-        tmux send-keys -t "$(win "$lane")" 1 && hold "$f" "answered the exit dialog in $lane (exit and stop tasks)"
+        lt "$lane" send-keys 1 && hold "$f" "answered the exit dialog in $lane (exit and stop tasks)"
       fi
       hold "$f" "lane $lane still running Claude Code"; return
     fi
     is_shell "$lane" || { hold "$f" "lane $lane is at '$(pane_cmd "$lane")'"; return; }
-    type_line "$lane" "$(printf '%q' "$SELF") launch $lane $file $model $mode" && { sent "$f" "launched $lane $file $model $mode"; LAUNCHED[$lane]="$(date +%s)"; }
+    if is_remote "$lane"; then   # the launch runs here and types its script into the lane's session on the host
+      local out; out="$("$SELF" launch "$lane" "$file" "$model" "$mode" 2>&1)" || { hold "$f" "the launch failed: $(tail -n 1 <<<"$out")"; return; }
+      sent "$f" "launched $lane $file $model $mode on $(lane_host "$lane")"; LAUNCHED[$lane]="$(date +%s)"
+    else
+      type_line "$lane" "$(printf '%q' "$SELF") launch $lane $file $model $mode" && { sent "$f" "launched $lane $file $model $mode"; LAUNCHED[$lane]="$(date +%s)"; }
+    fi
     [ -e "$RELAY/inbox/.exit-sent-$f" ] && mv -f -- "$RELAY/inbox/.exit-sent-$f" "$RELAY/sent/.exit-sent-$f"
     [ -e "$RELAY/inbox/.armed-$f" ] && mv -f -- "$RELAY/inbox/.armed-$f" "$RELAY/sent/.armed-$f"
     return 0
@@ -1513,6 +1893,11 @@ cmd_relay() {
       log "RESUME after $((t - tick))s without a poll"; [ -z "$WAKE_CMD" ] || wake_scan ""
     fi
     tick="$t"
+    if any_remote; then   # lanes on other hosts: their state, STOP and wake files, and now and then their reports
+      HOST_DOWN=(); local rl rh
+      for rl in $LANES; do is_remote "$rl" && remote_pull "$rl"; done
+      if [ $((n % 6)) -eq 1 ]; then while read -r rh; do host_is_down "$rh" || remote_pull_prompts "$rh"; done < <(remote_hosts); fi
+    fi
     [ $((n % 6)) -eq 0 ] && snapshot
     watch_states
     if [ -n "$HOLD_FILE" ]; then   # logged once per change; not passed to ON_CHANGE (that hook is per lane)
@@ -1583,7 +1968,7 @@ wake_files() { # LANE ONLY-BASELINE: check every glob of the lane (and the globa
   local l="$1" base="${2:-}" d pair n g p
   local -a fs
   mkdir -p "$WAKE/mark"
-  [ -z "$l" ] || d="$(lane_dir "$l")"
+  [ -z "$l" ] || d="$(lane_evdir "$l")"
   for pair in $WAKE_LANE_GLOBS DONE=; do
     [ -n "$l" ] || break
     n="${pair%%=*}"; g="${pair#*=}"
@@ -1796,6 +2181,7 @@ cmd_gc() {
   [ -n "$GC_GLOBS" ] || { echo "gc: GC_GLOBS is empty; nothing is collected (set it in $CONF)"; return 0; }
   local l d g p real code sz n=0 freed=0
   for l in $LANES; do
+    is_remote "$l" && { echo "gc: skip lane $l (on $(lane_host "$l"): run gc there)"; continue; }
     d="$(lane_dir "$l")"; [ -d "$d" ] || continue
     d="$(abs_dir "$d")" || continue
     code=""; [ -f "$STATUS/$l.code" ] && code="$(tr -d '[:space:]' <"$STATUS/$l.code")"
@@ -1873,6 +2259,8 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
   cc-parallel gc [--dry-run]             remove old build caches named by GC_GLOBS (the relay also runs it when disk is low)
   cc-parallel install-app                a desktop launcher that opens the wall
   cc-parallel wake-test                  one TEST event and one run of WAKE_CMD now (the wake on lane events)
+  cc-parallel remote-attach LANE         a remote lane's window: its tmux session on LANE_HOST_<lane> (up runs it;
+                                         docs/REMOTE.md)
   cc-parallel statusbar                  each lane's status line and every open wall's look: lane, state, model, sprint, time on it,
                                          coloured by state (up and wall run it)
 
@@ -1904,6 +2292,8 @@ case "$sub" in
   wake-scan) is_lane "${1:-}" || die "wake-scan: usage: cc-parallel wake-scan LANE"; wake_scan "$1" ;;   # what the relay runs when a lane turns idle or waiting
   wake-batch) cmd_wake_batch "$@" ;;   # internal: started detached by wake-scan
   statusbar) cmd_statusbar "$@" ;;
+  remote-attach) cmd_remote_attach "$@" ;;
+  tokens) tokens_of "$@" ;;   # internal: a remote lane's token count, run on its host
   bar) cmd_bar "$@" ;;
   version|--version) echo "cc-parallel $VERSION" ;;
   help|-h|--help) cmd_help ;;
