@@ -47,12 +47,18 @@ The fields are the file, the model, the mode and the sha8, plus an optional `exi
   background-work dialog ("1. Exit and stop tasks", answered `1`), and the unsent-feedback-draft prompt ("Esc to
   discard and exit", answered Esc, never Enter, which would send the draft). The feedback prompt is checked before
   `/exit` is typed, and a relay line is held, not typed, while a lane shows it.
-- Without `exit`, the launch waits until the lane is free.
+- Without `exit`, the launch waits until the lane is free. One exception: a session that `cc-parallel up` resumed
+  (after a reboot or a killed tmux server) and that nobody has given work to since, by a prompt or a relay, is
+  ended with `/exit` as if the launch said `exit`, so the launch starts a fresh session (`RESTORED <lane>` in the
+  log). A resumed session that has been given work is treated like any other running session.
 - With `next` (`cc-parallel queue … --after-done`), the launch waits until the lane's current task runs
   `cc-parallel done`. Then the relay consumes that marker, sends `/exit` and launches. Only one follow-on per lane is
   armed at a time, and a lane that stopped for a ruling never says done, so nothing starts behind its back.
 - A lane's launches go in the order they were queued. While an earlier launch for the lane waits in the inbox, a
-  later one is held (`waits for <file>, queued earlier`): it neither arms, nor sends `/exit`, nor launches.
+  later one is held (`waits for <file>, queued earlier`): it neither arms, nor sends `/exit`, nor launches. A relay
+  line queued after a launch for its lane waits once that launch has sent `/exit`, so it reaches the session the
+  launch starts; before that (the launch held by `HOLD_FILE`, or waiting for `done`) it goes to the running session.
+  While a just-launched session starts, a relay line is held as `lane X is starting Claude Code`.
 
 ## The checks
 
@@ -69,7 +75,12 @@ Every check runs before anything is typed. A file that fails one is moved to `re
   armed (its lane's `done` consumed, `/exit` sent), its markers move to `rejected/` too and the `done` marker is put
   back, so the re-queued `--after-done` starts without a second `done`.
 - The model is in `MODELS`, and the mode is `task`, `sprint`, `ground` or `resume`.
-- A relay line goes only to a lane whose pane is running Claude Code. Otherwise it is held and retried.
+- A relay line goes only to a lane whose pane is running Claude Code. Otherwise it is held and retried. "Running
+  Claude Code" means the pane's foreground process group holds a process named as in `CC_PROCS`. tmux's own
+  `pane_current_command` names only that group's leader, which is the wrapper shell for a session `up` resumed.
+- A held file is checked again on every poll. Its `HOLD` line is logged once per reason; once it has waited
+  `HELD_WARN_MIN` minutes (15) since it was queued, one `WARN HELD <file> for N min` line is logged too, and its
+  `SENT` line later says what it was held for.
 - A launch goes only to a lane at its shell, or after `/exit` when asked.
 - With `HOLD_FILE` set, a launch, including its `/exit`, waits while that file's first line is not `FREE` (a
   missing file or an empty or unknown first line holds too). Relay lines are not held. When the file says `FREE`

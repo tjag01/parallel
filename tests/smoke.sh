@@ -709,7 +709,7 @@ check "bar: a lane with no overlap shows none" bash -c "! LC_ALL=C CC_PARALLEL_C
 n_ev="$(grep -c CONFLICT "$CRS/relay/log/wake.log")"; n_log="$(grep -c CONFLICT "$CRL")"
 cr conflict-scan
 check "radar: an unchanged overlap is logged and woken once, not on every look" bash -c "[ \"\$(grep -c CONFLICT '$CRS/relay/log/wake.log')\" = $n_ev ] && [ \"\$(grep -c CONFLICT '$CRL')\" = $n_log ]"
-echo z >"$CR/z.txt"; echo z >"$CR-lanes/b/z.txt"; touch "$CRS/status/A"   # the hooks ran in lane A
+echo z >"$CR/z.txt"; echo z >"$CR-lanes/b/z.txt"; touch "$CRS/status/A" "$CRS/status/B"   # the hooks ran in lanes A and B
 cr conflict-scan
 check "radar: a pair that grows is logged again, with no second wake" bash -c "grep -q 'CONFLICT A B: now 2 file(s) changed in both: shared.txt, z.txt' '$CRL' && [ \"\$(grep -c CONFLICT '$CRS/relay/log/wake.log')\" = $n_ev ]"
 cp "$CRS/status/conflicts" "$WORK/cr-before"; echo q >"$CR-lanes/c/shared.txt"; touch "$CRS/status/C"
@@ -739,6 +739,33 @@ check "relay: notes an overlap on its own and logs it" wait_for "grep -q 'CONFLI
 rm -f "$R-lanes/e/radar.txt" "$R-lanes/f/radar.txt"; touch "$XDG_STATE_HOME/cc-parallel/status/E"
 check "relay: ... and that it cleared" wait_for "grep -q 'CONFLICT-CLEAR E F' '$RL'" 60
 
+# A reboot: the tmux server dies with Claude Code running in lanes B and C. `up` resumes both under a wrapper shell,
+# which tmux names as the pane's command ("bash"), so the relay must look at the pane's foreground group, not the name.
+# A launch with no exit then replaces the resumed session with a fresh one, and a relay after it reaches that session.
+LOG="$XDG_STATE_HOME/cc-parallel/relay/log/relay.log"
+for l in A D E F; do rm -f "$SD/$l.session" "$SD/$l.sessions"; done
+for l in B C; do rm -f "$SD/$l.done" "$SD/$l.exited" "$HOME/claude-args-$l" "$HOME/claude-input-$l"; : >"$WORK/transcripts/s-$l.jsonl"; hook_json "$l" "boot-$l" "$WORK/transcripts/s-$l.jsonl"; done
+printf 'HELD_WARN_MIN=1\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
+tmux kill-server; sleep 1
+n0=$(( $(grep -c '' "$LOG") + 1 ))
+"$CCP" up >"$WORK/up-boot.out" 2>&1
+check "reboot: up resumes the lanes' sessions" wait_for "grep -qx boot-B '$HOME/claude-args-B' 2>/dev/null && grep -qx boot-C '$HOME/claude-args-C' 2>/dev/null"
+check "reboot: tmux names the resumed lanes' panes after their wrapper shell" bash -c "[ \"\$(tmux display-message -p -t parallel:C '#{pane_current_command}')\" = bash ]"
+"$CCP" send C t1.md >/dev/null
+check "reboot: a relay reaches a resumed session (seen as Claude Code, not bash)" wait_for "grep -q 'Read $HOME/Downloads/t1.md whole' '$HOME/claude-input-C' 2>/dev/null"
+check "reboot: status shows the resumed lane's pane as Claude Code" bash -c "'$CCP' status | grep -q '^C .* claude '"
+"$CCP" queue B t1.md sonnet sprint >/dev/null; "$CCP" send B t1.md >/dev/null
+check "reboot: a launch with no exit ends the session up resumed" wait_for "grep -qx /exit '$HOME/claude-input-B' 2>/dev/null"
+check "reboot: ... and starts a fresh one with the launch's prompt, not a resume" wait_for "grep -q 'lane B' '$HOME/claude-args-B' && ! grep -qx -- '--resume' '$HOME/claude-args-B'" 60
+check "reboot: the launch line never reached the old session as a message" bash -c "! grep -q 'cc-parallel.* launch B' '$HOME/claude-input-B'"
+check "reboot: the relay queued after the launch reaches the fresh session" wait_for "grep -q 'Read $HOME/Downloads/t1.md whole' '$HOME/claude-input-B' 2>/dev/null && [ \"\$(grep -c '' '$HOME/claude-input-B')\" -ge 2 ]" 60
+check "reboot: the relay log says why the resumed session ended" bash -c "tail -n +$n0 '$LOG' | grep -q 'RESTORED B: ending the session up resumed'"
+check "reboot: no relay or launch was held as 'not Claude Code'" bash -c "! tail -n +$n0 '$LOG' | grep -q 'not Claude Code'"
+check "reboot: both relays were sent" test "$(tail -n +"$n0" "$LOG" | grep -c 'SENT [BC]-.*-relay.txt')" -eq 2
+held="D-20261215T000000-relay.txt"; printf 't1.md %s\n' "$(sha256 "$HOME/Downloads/t1.md" | cut -c1-8)" >"$IN/$held"; touch -t "$(ago 120)" "$IN/$held"
+check "a relay held past HELD_WARN_MIN gets one WARN line, with its reason" wait_for "grep -q 'WARN HELD $held for 2 min (over HELD_WARN_MIN=1): lane D is ' '$LOG'"
+sleep 2; check "... once, though it is checked on every poll" test "$(grep -c "WARN HELD $held" "$LOG")" -eq 1
+rm -f "$IN/$held"
 check "nothing in the inbox was deleted: every file is in sent/ or rejected/" test "$(ls "$XDG_STATE_HOME/cc-parallel/relay/inbox"/*.txt 2>/dev/null | wc -l)" -eq 0
 
 echo; echo "$pass passed, $fail failed"
