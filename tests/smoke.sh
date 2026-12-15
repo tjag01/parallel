@@ -58,7 +58,7 @@ export PATH="$WORK/bin:$PATH"
 R="$WORK/repo"; git init -q -b main "$R"; git -C "$R" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m init
 
 "$CCP" init --repo "$R" --lanes 6 >/dev/null
-printf 'POLL=1\nCLAUDE_BIN=%q\n' "$WORK/bin/claude" >>"$XDG_CONFIG_HOME/cc-parallel/config"
+printf 'POLL=1\nCLAUDE_BIN=%q\nBUDGET_CHECK=100000\n' "$WORK/bin/claude" >>"$XDG_CONFIG_HOME/cc-parallel/config"   # the main relay checks caps once, at its start
 check "init makes six lanes (one checkout and five worktrees)" test "$(git -C "$R" worktree list | wc -l)" -eq 6
 check "init writes the four kickoff templates" test "$(ls "$XDG_CONFIG_HOME/cc-parallel/kickoff" | wc -l)" -eq 4
 
@@ -667,6 +667,67 @@ check "... and logs the burst" grep -q 'WAKE gathered a burst for 1[0-9]s' "$AS/
 printf 'WAKE_ADAPTIVE=off\n' >>"$CC4"
 ad status >"$WORK/status-ad.out" 2>&1
 check "status: WAKE_ADAPTIVE=off shows the fixed cadence" grep -q '^  cadence: fixed; a batch gathers 6s, runs 600s apart' "$WORK/status-ad.out"
+# Spend caps: a lane over its task or 24 h cap, or a plan over its own, is capped; the relay then sends it nothing.
+BS="$WORK/bud-state"; mkdir -p "$BS/status"; BC="$XDG_CONFIG_HOME/cc-parallel/config-bud"
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$BC"
+printf 'STATE_DIR=%q\nLANES="A B C D"\nCLAUDE_BIN=true\nWAKE_LANE_GLOBS=\nWAKE_GLOBAL_GLOBS=\nWAKE_TRUSTED_QUIET=\nHOLD_FILE=\nWAKE_CMD=true\nWAKE_BATCH_SLEEP=600\n' "$BS" >>"$BC"
+printf 'BUDGET_TOKENS=1.5k\nBUDGET_DAY_USD_B=1\nBUDGET_TOKENS_C=x9\nON_CHANGE=%q\n' 'echo "$LANE $STATE $EVENT" >>"$HOME/bud-onchange"' >>"$BC"
+bud() { CC_PARALLEL_CONF="$BC" "$CCP" "$@"; }
+b0=$(( $(date +%s) - 600 ))
+printf '%s B1 opus task\n' "$b0" >"$BS/status/A.sprint"; printf 's1 %s\n' "$FX1" >"$BS/status/A.sessions"   # 4 + 1600 + 407 tokens
+printf '%s B Q1 sonnet task done %s 100000 0 0 100000\n' $(( b0 + 100 )) "$b0" >"$BS/status/sprints.log"        # $1.20 at sonnet prices
+printf '%s B Q0 sonnet task done %s 900000 0 0 900000\n' $(( b0 - 90000 )) $(( b0 - 91000 )) >>"$BS/status/sprints.log"   # over a day ago
+bud budget >"$WORK/bud-show.out" 2>&1
+check "budget: shows each lane's task and 24 h spend against its caps" grep -Eq '^  A +B1 opus +2k/1.5k +\$0.02 +2k +\$0.02 +ok$' "$WORK/bud-show.out"
+check "budget: the 24 h count leaves out tasks that ended over a day ago, and prices by model" grep -Eq '^  B +0/1.5k +\$0.00 +200k +\$1.20/\$1.00 +ok$' "$WORK/bud-show.out"
+check "budget: names a cap it cannot read" grep -q 'cannot read BUDGET_TOKENS (no cap)' "$WORK/bud-show.out"
+check "budget: show writes nothing" bash -c "[ ! -e '$BS/status/A.spend' ] && [ ! -e '$BS/status/A.capped' ]"
+bud budget watch
+check "budget: a lane over its task's token cap is capped" grep -q '^[0-9]* task its task B1 used 2k tokens, over its cap of 1.5k$' "$BS/status/A.capped"
+check "budget: a lane over its 24 h dollar cap is capped" grep -q '^[0-9]* day it used about \$1.20 in 24 h, over its cap of \$1.00$' "$BS/status/B.capped"
+check "budget: the relay log says why, and how to lift it" grep -q 'CAP A (task): its task B1 used 2k tokens, over its cap of 1.5k; no launch or relay goes to it until cc-parallel budget lift A' "$BS/relay/log/relay.log"
+check "budget: the wake gets a CAP event" grep -q " A CAP $BS/status/A.capped\$" "$BS/wake/pending"
+check "budget: ON_CHANGE runs with STATE=capped" wait_for "grep -q '^A capped CAP$' '$HOME/bud-onchange'"
+check "budget: the count is kept for the next check" test -s "$BS/status/A.spend"
+bud budget watch
+check "budget: a lane is capped once, not on every check" test "$(grep -c 'CAP A ' "$BS/relay/log/relay.log")" -eq 1
+bud status >"$WORK/bud-status.out" 2>&1
+check "status: names the capped lanes" grep -q '^budget: A capped (its task B1 used 2k tokens, over its cap of 1.5k); B capped' "$WORK/bud-status.out"
+bud doctor >"$WORK/bud-doctor.out" 2>&1
+check "doctor: warns of a capped lane and a cap it cannot read" bash -c "grep -q '^warn  lane A is capped' '$WORK/bud-doctor.out' && grep -q '^warn  lane C: cannot read BUDGET_TOKENS' '$WORK/bud-doctor.out'"
+printf '{"session_id":"s-b","hook_event_name":"PreToolUse","tool_name":"Bash"}' | CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$BS/status" "$CCP" hook working 2>"$WORK/bud-hook.err"; hrc=$?
+check "budget: with BUDGET_ACTION=hold the hooks let tools run" test "$hrc" = 0
+printf 'BUDGET_ACTION=block\n' >>"$BC"
+printf '{"session_id":"s-b","hook_event_name":"PreToolUse","tool_name":"Bash"}' | CC_PARALLEL_CONF="$BC" CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$BS/status" "$CCP" hook working 2>"$WORK/bud-hook.err"; hrc=$?
+check "budget: with BUDGET_ACTION=block a capped lane's tool call is refused (exit 2), and Claude is told why" bash -c "[ $hrc = 2 ] && grep -q 'lane A is over its spend cap (its task B1 used 2k tokens' '$WORK/bud-hook.err'"
+check "... and its state still shows working" grep -q '^working ' "$BS/status/A"
+printf '{"session_id":"s-b","hook_event_name":"UserPromptSubmit"}' | CC_PARALLEL_CONF="$BC" CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$BS/status" "$CCP" hook working 2>/dev/null; hrc=$?
+check "... but a prompt is never refused" test "$hrc" = 0
+printf '{"session_id":"s-b","hook_event_name":"PreToolUse"}' | CC_PARALLEL_CONF="$BC" CC_PARALLEL_LANE=D CC_PARALLEL_STATUS="$BS/status" "$CCP" hook working 2>/dev/null; hrc=$?
+check "... nor a lane that is not capped" test "$hrc" = 0
+bud budget lift A >/dev/null
+check "budget: lift uncaps a lane until its next launch" bash -c "[ ! -e '$BS/status/A.capped' ] && [ -e '$BS/status/A.lift' ]"
+bud budget watch
+check "budget: a lifted lane is not capped again" test ! -e "$BS/status/A.capped"
+printf 'BUDGET_DAY_USD_B=5\n' >>"$BC"; bud budget watch
+check "budget: a raised cap uncaps the lane" bash -c "[ ! -e '$BS/status/B.capped' ] && grep -q 'UNCAP B: back under its caps' '$BS/relay/log/relay.log'"
+bud launch A t1.md opus task >/dev/null 2>&1
+check "budget: a launch starts its task with no lift and no count" bash -c "[ ! -e '$BS/status/A.lift' ] && [ ! -e '$BS/status/A.spend' ]"
+# A plan's cap counts every sprint of the plan since it went, the running ones too, and caps the lanes running them.
+BP="$BS/plans/P9"; mkdir -p "$BP"; printf '# P9C1 · one\n' >"$BP/c1.md"; printf '# P9C2 · two\n' >"$BP/c2.md"; printf '# P9D · three\n' >"$BP/d.md"
+printf 'lane C c1.md opus task touch=src/*\nlane C c2.md opus task touch=src/*\nlane D d.md opus task touch=docs/*\nbudget tokens=2500 usd=50\n' >"$BP/plan.md"
+printf '%s x\n' "$b0" >"$BP/go"
+printf '%s C P9C1 opus task done %s 1000 500 0 500\n' $(( b0 + 50 )) $(( b0 + 10 )) >>"$BS/status/sprints.log"
+printf '%s C P9C1 opus task done %s 9000 9000 0 9000\n' $(( b0 - 5 )) $(( b0 - 50 )) >>"$BS/status/sprints.log"   # before the plan went
+printf '%s P9C2 opus task\n' $(( b0 + 60 )) >"$BS/status/C.sprint"; printf 's1 %s\n' "$FX1" >"$BS/status/C.sessions"
+bud budget >"$WORK/bud-plan.out" 2>&1
+check "budget: a plan's spend is its sprints since it went, the running one included" grep -q '^plan P9: 4k tokens of 2.5k, about \$0.04 of \$50.00$' "$WORK/bud-plan.out"
+bud budget watch
+check "budget: a plan over its cap is capped, and so is the lane running its sprint" bash -c "[ -e '$BP/capped' ] && grep -q '^[0-9]* plan:P9 plan P9 used 4k tokens' '$BS/status/C.capped' && [ ! -e '$BS/status/D.capped' ]"
+bud budget lift C >"$WORK/bud-lift.out"
+check "budget: lifting the lane alone does not lift its plan's cap" bash -c "[ -e '$BS/status/C.capped' ] && grep -q 'lift that with cc-parallel budget lift --plan P9' '$WORK/bud-lift.out'"
+bud budget lift --plan P9 >/dev/null; bud budget watch
+check "budget: lift --plan uncaps the plan and its lanes for good" bash -c "[ ! -e '$BP/capped' ] && [ ! -e '$BS/status/C.capped' ] && [ -e '$BP/budget-lifted' ]"
 mkdir -p "$WORK/gone"; cp "$CCP" "$WORK/gone/cc-parallel"
 wait_for "[ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = bash ]"
 tmux send-keys -t parallel:D "'$WORK/gone/cc-parallel' launch D t1.md opus task" Enter
@@ -675,6 +736,16 @@ rm -rf "$WORK/gone"
 "$CCP" doctor >"$WORK/doctor-gone.out" 2>&1; drc=$?
 check "doctor fails when a lane's hooks run a cc-parallel that is gone" bash -c "[ $drc = 1 ] && grep -q \"^FAIL  lane D's hooks run $WORK/gone/cc-parallel, which is gone\" '$WORK/doctor-gone.out'"
 tmux send-keys -t parallel:D /exit Enter
+# The relay sends a capped lane nothing, and goes on once its caps are lifted.
+check "budget: lane D is back at a shell" wait_for "[ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = bash ]"
+printf '%s task its task T1 used 9M tokens, over its cap of 5M\n' "$(date +%s)" >"$XDG_STATE_HOME/cc-parallel/status/D.capped"
+rm -f "$HOME/claude-args-D"; "$CCP" queue D t1.md opus task >/dev/null
+check "budget: the relay holds a capped lane's launch, and says why" wait_for "grep -q 'HOLD D-[0-9T-]*-launch.txt: lane D is capped: its task T1 used 9M tokens, over its cap of 5M. Lift: cc-parallel budget lift D' '$XDG_STATE_HOME/cc-parallel/relay/log/relay.log'"
+sleep 2; check "... and launches nothing" test ! -e "$HOME/claude-args-D"
+"$CCP" budget lift D >/dev/null
+check "budget: once lifted, the held launch goes" wait_for "[ -f '$HOME/claude-args-D' ]"
+check "... and the new task starts uncapped" bash -c "[ ! -e '$XDG_STATE_HOME/cc-parallel/status/D.capped' ] && [ ! -e '$XDG_STATE_HOME/cc-parallel/status/D.lift' ]"
+wait_for "[ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = claude ]"; tmux send-keys -t parallel:D /exit Enter
 
 check "nothing in the inbox was deleted: every file is in sent/ or rejected/" test "$(ls "$XDG_STATE_HOME/cc-parallel/relay/inbox"/*.txt 2>/dev/null | wc -l)" -eq 0
 

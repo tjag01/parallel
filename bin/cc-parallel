@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.20"
+VERSION="0.2.22"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -125,6 +125,29 @@ PLAN_MODEL="opus"                  # the model of the planner round (plan new) a
 PLAN_REPORT="on"                   # on: when every sprint of a plan has landed, the relay starts its closing round (plan close)
 PLAN_TIMEOUT=1800                  # a planner or closing round is stopped after this many seconds
 METRICS_DAYS=30                    # status's sprint metrics count the sprints that ended in the last N days
+# Spend caps (docs/BUDGETS.md). Empty or 0: no cap. NAME_<lane> (e.g. BUDGET_TOKENS_C="5M") overrides NAME for a lane.
+# Tokens = fresh input + cache writes + output; numbers take k, M or G. A plan's cap is a line in its plan.md.
+# shellcheck disable=SC2034  # read indirectly, by lane_var and price_of
+BUDGET_TOKENS=""                   # a task's tokens
+# shellcheck disable=SC2034
+BUDGET_USD=""                      # a task's estimated dollars (at PRICE_<model>)
+# shellcheck disable=SC2034
+BUDGET_DAY_TOKENS=""               # a lane's tokens in any 24 h, every task counted
+# shellcheck disable=SC2034
+BUDGET_DAY_USD=""                  # ... and its estimated dollars
+BUDGET_ACTION="hold"               # hold: a capped lane gets no launch and no relay, and the wake a CAP event;
+                                   # block: also its hooks refuse every tool call, so a running turn winds down
+BUDGET_CHECK=60                    # seconds between the relay's checks
+# $ per million tokens: fresh input, cache write, cache read, output (API list prices, for an estimate; a model name
+# without its own PRICE_ takes the one of the family it names). Edit them when prices change.
+# shellcheck disable=SC2034
+PRICE_opus="4 5 0.20 20"
+# shellcheck disable=SC2034
+PRICE_sonnet="2 2.50 0.10 10"
+# shellcheck disable=SC2034
+PRICE_fable="8 10 0.20 40"
+# shellcheck disable=SC2034
+PRICE_haiku="0.10 0.125 0.01 0.50"
 
 # shellcheck source=/dev/null
 [ -f "$CONF" ] && . "$CONF"
@@ -497,6 +520,8 @@ cmd_launch() {
   printf '%s\n' "$code" >"$STATUS/$lane.code"                                              # what gc must not touch
   printf '%s\n' "$model" >"$STATUS/$lane.model"                                            # what restore resumes with
   rm -f -- "$STATUS/$lane.session" "$STATUS/$lane.sessions" "$STATUS/$lane.exited"         # the new session's hooks record it
+  if budget_capped "$lane"; then echo "lane $lane was capped ($(capped_why "$lane")); the new task starts uncapped, and the relay checks again" >&2; fi
+  rm -f -- "$STATUS/$lane.capped" "$STATUS/$lane.lift" "$STATUS/$lane.spend"                 # caps count from this task
   printf '%s %s %s %s\n' "$(date +%s)" "$code" "$model" "$mode" >"$STATUS/$lane.sprint"  # what sprint_close reads
   printf '%s · %s\n' "$(label_model "$model")" "$(sprint_name "$path")" >"$STATUS/$lane.label"  # the status line's
   { local w; w="$(win "$lane")"; [ -n "$w" ] && tmux set-option -w -t "$w" @cc_label "$(<"$STATUS/$lane.label")"; } >/dev/null 2>&1
@@ -601,6 +626,13 @@ cmd_hook() {
     [ "$old" = "$id" ] || { printf '%s\n%s\n' "$id" "$t" >"$dir/.$lane.session.$$" && mv -f "$dir/.$lane.session.$$" "$dir/$lane.session"; }
     # every session of the task (a /clear or a resume can start another), for the token count in status
     grep -qF -- "$id " "$dir/$lane.sessions" 2>/dev/null || printf '%s %s\n' "$id" "$t" >>"$dir/$lane.sessions"
+  fi
+  # BUDGET_ACTION=block: a capped lane's tool calls are refused (exit 2 tells Claude Code why), so its turn winds down.
+  local re_ev='"hook_event_name"[[:space:]]*:[[:space:]]*"PreToolUse"'
+  if [ "$state" = working ] && [ "${BUDGET_ACTION,,}" = block ] && [ -f "$dir/$lane.capped" ] && [[ $in =~ $re_ev ]]; then
+    local _e _s why=""; read -r _e _s why <"$dir/$lane.capped"
+    echo "cc-parallel: lane $lane is over its spend cap ($why). Run no more tools: end your turn now with a short note of where the work stands. Your supervisor lifts the cap with: cc-parallel budget lift $lane" >&2
+    exit 2
   fi
   if [ "$state" = ended ]; then         # /exit or a logout: the lane was left at a shell on purpose, so up keeps it there
     case "$in" in *'"reason"'*'"prompt_input_exit"'*|*'"reason"'*'"logout"'*) : >"$dir/$lane.exited" ;; esac
@@ -743,6 +775,227 @@ status_metrics() { # the sprints section of status
             if (d[m] > 0) line = line sprintf(", %dh%02dm and %.0fk output tokens per done", t[m] / d[m] / 3600, (t[m] / d[m]) % 3600 / 60, u[m] / d[m] / 1000)
             sep = "; " }
           if (line != "") print "by model: " line }' "$STATUS/sprints.log"
+}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Spend caps (docs/BUDGETS.md). A lane may have a cap per task (BUDGET_TOKENS, BUDGET_USD) and per rolling 24 h
+# (BUDGET_DAY_TOKENS, BUDGET_DAY_USD); NAME_<lane> overrides NAME for one lane. A plan may have one in its plan.md:
+#   budget tokens=<n> usd=<n>
+# Tokens are fresh input + cache writes + output (cache reads are cheap and would swamp the count); dollars are an
+# estimate from all four at PRICE_<model> ($ per million: input, cache write, cache read, output). Numbers take k, M
+# or G. The relay checks every BUDGET_CHECK seconds. A lane over a cap is capped ($STATUS/<lane>.capped): the relay
+# sends it no launch and no relay, the wake gets a CAP event and ON_CHANGE runs with STATE=capped. With
+# BUDGET_ACTION=block its hooks also refuse every tool call, so a running turn winds down by itself. The relay never
+# types into a lane to pause it. `budget lift` lifts a lane's caps until its next launch, or a plan's for good;
+# raising the cap in the config works too (the relay then uncaps). The 24 h count takes each closed task at its end.
+# ---------------------------------------------------------------------------------------------------------------
+tok_str() { awk -v n="${1:-0}" 'BEGIN { if (n >= 1e9) s = sprintf("%.2fG", n / 1e9); else if (n >= 1e6) s = sprintf("%.2fM", n / 1e6)
+  else if (n >= 1e4) s = sprintf("%.0fk", n / 1e3); else if (n >= 1e3) s = sprintf("%.1fk", n / 1e3); else s = sprintf("%d", n)
+  if (s ~ /\.0+[kMG]$/) { u = substr(s, length(s)); sub(/\.0+[kMG]$/, "", s); s = s u }; print s }'; }   # tokens, as exact as a cap needs
+lane_var() { local v="$1_$2"; if [ -n "${!v:-}" ]; then printf '%s' "${!v}"; else printf '%s' "${!1:-}"; fi; }   # NAME LANE
+cap_num() { # "2M" -> 2000000.00; "" or 0 -> nothing (no cap); 1 when it cannot be read
+  [ -n "$1" ] || return 0
+  awk -v s="$1" 'BEGIN { sub(/^\$/, "", s); m = 1; u = toupper(substr(s, length(s)))
+    if (u == "K") m = 1e3; else if (u == "M") m = 1e6; else if (u == "G") m = 1e9
+    if (m > 1) s = substr(s, 1, length(s) - 1)
+    if (s !~ /^[0-9]+(\.[0-9]+)?$/) exit 1; if (s * m > 0) printf "%.2f\n", s * m }'
+}
+price_of() { # model -> "$ per million: input cache-write cache-read output"; a model with none set costs 0
+  local v="PRICE_${1//[^A-Za-z0-9_]/_}" f
+  [ -n "${!v:-}" ] && { printf '%s' "${!v}"; return 0; }
+  for f in fable opus sonnet haiku; do case "$1" in *"$f"*) v="PRICE_$f"; [ -n "${!v:-}" ] && { printf '%s' "${!v}"; return 0; } ;; esac; done
+  printf '0 0 0 0'
+}
+usd_of() { awk -v p="$(price_of "$1")" -v a="${2:-0}" -v b="${3:-0}" -v c="${4:-0}" -v d="${5:-0}" 'BEGIN { split(p, x, " "); printf "%.2f", (a * x[1] + b * x[2] + c * x[3] + d * x[4]) / 1e6 }'; }
+price_table() { local m out=""; for m in $(printf '%s\n' "$@" | sort -u); do out="$out$m=$(price_of "$m");"; done; printf '%s' "$out"; }
+usd_str() { awk -v n="${1:-0}" 'BEGIN { if (n >= 100) printf "$%.0f", n; else printf "$%.2f", n }'; }
+add_usd() { awk -v a="${1:-0}" -v b="${2:-0}" 'BEGIN { printf "%.2f", a + b }'; }
+transcripts_sig() { # transcripts on stdin -> a short signature of their sizes and times (and their subagents')
+  local t f; while IFS= read -r t; do [ -n "$t" ] || continue
+    for f in "$t" "${t%.jsonl}"/subagents/*.jsonl; do [ -f "$f" ] && printf '%s:%s:%s\n' "$f" "$(fsize "$f")" "$(mtime "$f")"; done
+  done | cksum | awk '{ print $1 "_" $2 }'
+}
+task_spend() { # lane [write] -> "<in> <cw> <cr> <out>" of its current task (after sprint_open). The relay keeps the
+  # last count in $STATUS/<lane>.spend and counts again only when a transcript changed; read-only callers never write.
+  local sig c_start="" c_sig="" tk=""
+  sig="$(sprint_transcripts "$1" | transcripts_sig)"
+  if [ -f "$STATUS/$1.spend" ]; then read -r c_start c_sig tk <"$STATUS/$1.spend"; { [ "$c_start" = "$SP_START" ] && [ "$c_sig" = "$sig" ]; } || tk=""; fi
+  if [ -z "$tk" ]; then
+    tk="$(sprint_transcripts "$1" | { mapfile -t ts; tokens_of ${ts[@]+"${ts[@]}"}; })"
+    [ "${2:-}" = write ] && printf '%s %s %s\n' "$SP_START" "$sig" "$tk" >"$STATUS/.$1.spend.$$" && mv -f "$STATUS/.$1.spend.$$" "$STATUS/$1.spend"
+  fi
+  printf '%s' "$tk"
+}
+log_spend() { # LANE SINCE CODES START -> "<tokens> <usd>" of the closed tasks in sprints.log that match: the lane ("" any)
+  # that ended at or after SINCE, with "lane:code" in CODES ("" any), that started at or after START
+  [ -f "$STATUS/sprints.log" ] || { echo "0 0"; return 0; }
+  # shellcheck disable=SC2046  # one model per word
+  awk -v pt="$(price_table $(awk '{ print $4 }' "$STATUS/sprints.log"))" -v lane="$1" -v since="$2" -v codes="$3" -v start="$4" '
+    BEGIN { n = split(pt, e, ";"); for (i = 1; i <= n; i++) { if (e[i] == "") continue; k = index(e[i], "="); P[substr(e[i], 1, k - 1)] = substr(e[i], k + 1) } }
+    (lane == "" || $2 == lane) && $1 >= since && (codes == "" || index(codes " ", " " $2 ":" $3 " ") > 0) && $7 >= start {
+      t += $8 + $9 + $11; split(P[$4], x, " "); u += ($8 * x[1] + $9 * x[2] + $10 * x[3] + $11 * x[4]) / 1e6 }
+    END { printf "%.0f %.2f\n", t, u }' "$STATUS/sprints.log"
+}
+lane_spend() { # lane [write] -> sets TS_TOK TS_USD TS_CODE TS_MODEL (current task) and DS_TOK DS_USD (24 h, it included)
+  local i=0 cw=0 cr=0 o=0 lt lu
+  TS_TOK=0; TS_USD=0; TS_CODE=""; TS_MODEL=""
+  if sprint_open "$1"; then
+    read -r i cw cr o <<<"$(task_spend "$1" "${2:-}")"
+    TS_TOK=$(( ${i:-0} + ${cw:-0} + ${o:-0} )); TS_USD="$(usd_of "${SP_MODEL:--}" "$i" "$cw" "$cr" "$o")"; TS_CODE="$SP_CODE"; TS_MODEL="$SP_MODEL"
+  fi
+  read -r lt lu <<<"$(log_spend "$1" $(( $(date +%s) - 86400 )) "" 0)"
+  DS_TOK=$(( lt + TS_TOK )); DS_USD="$(add_usd "$lu" "$TS_USD")"
+}
+over() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(b != "" && a + 0 > b + 0) }'; }   # USED CAP -> 0 when over
+lane_caps() { # lane -> sets CAP_T CAP_U CAP_DT CAP_DU (empty: no cap) and CAP_BAD (the names that cannot be read)
+  local n v; CAP_BAD=""
+  for n in BUDGET_TOKENS:CAP_T BUDGET_USD:CAP_U BUDGET_DAY_TOKENS:CAP_DT BUDGET_DAY_USD:CAP_DU; do
+    if v="$(cap_num "$(lane_var "${n%%:*}" "$1")")"; then printf -v "${n#*:}" '%s' "$v"; else printf -v "${n#*:}" '%s' ""; CAP_BAD="$CAP_BAD ${n%%:*}"; fi
+  done
+}
+lane_over() { # (after lane_spend and lane_caps) -> 0, with OVER_SCOPE and OVER_WHY, when a cap is passed
+  OVER_SCOPE=""; OVER_WHY=""
+  if over "$TS_TOK" "$CAP_T"; then OVER_SCOPE=task; OVER_WHY="its task $TS_CODE used $(tok_str "$TS_TOK") tokens, over its cap of $(tok_str "${CAP_T%.*}")"
+  elif over "$TS_USD" "$CAP_U"; then OVER_SCOPE=task; OVER_WHY="its task $TS_CODE used about $(usd_str "$TS_USD"), over its cap of $(usd_str "$CAP_U")"
+  elif over "$DS_TOK" "$CAP_DT"; then OVER_SCOPE=day; OVER_WHY="it used $(tok_str "$DS_TOK") tokens in 24 h, over its cap of $(tok_str "${CAP_DT%.*}")"
+  elif over "$DS_USD" "$CAP_DU"; then OVER_SCOPE=day; OVER_WHY="it used about $(usd_str "$DS_USD") in 24 h, over its cap of $(usd_str "$CAP_DU")"
+  else return 1; fi
+}
+plan_budget() { # code -> sets PB_T PB_U from plan.md's "budget tokens=... usd=..." line (empty: none)
+  local w; PB_T=""; PB_U=""
+  for w in $(awk '$1 == "budget" { for (i = 2; i <= NF; i++) print $i }' "$PLANS/$1/plan.md" 2>/dev/null); do
+    case "$w" in tokens=*) PB_T="$(cap_num "${w#tokens=}")" || PB_T="" ;; usd=*) PB_U="$(cap_num "${w#usd=}")" || PB_U="" ;; esac
+  done
+}
+plan_spend() { # code [write] -> sets PS_TOK PS_USD: every sprint of the plan since it went, the running ones included
+  local d="$PLANS/$1" since l f m mo t codes="" lt lu i cw cr o
+  PS_TOK=0; PS_USD=0; [ -f "$d/go" ] || return 0; read -r since _ <"$d/go"
+  while read -r l f m mo t; do codes="$codes $l:$(task_code "$d/$f")"; done < <(plan_lines "$d/plan.md")
+  read -r lt lu <<<"$(log_spend "" 0 "$codes" "$since")"
+  PS_TOK="$lt"; PS_USD="$lu"
+  for l in $LANES; do
+    sprint_open "$l" && [ "$SP_START" -ge "$since" ] || continue
+    case "$codes " in *" $l:$SP_CODE "*) ;; *) continue ;; esac
+    read -r i cw cr o <<<"$(task_spend "$l" "${2:-}")"
+    PS_TOK=$(( PS_TOK + i + cw + o )); PS_USD="$(add_usd "$PS_USD" "$(usd_of "$SP_MODEL" "$i" "$cw" "$cr" "$o")")"
+  done
+}
+plan_lanes_now() { # code -> the lanes running one of its sprints now
+  local d="$PLANS/$1" since l f m mo t; [ -f "$d/go" ] || return 0; read -r since _ <"$d/go"
+  while read -r l f m mo t; do
+    sprint_open "$l" && [ "$SP_START" -ge "$since" ] && [ "$SP_CODE" = "$(task_code "$d/$f")" ] && echo "$l"
+  done < <(plan_lines "$d/plan.md") | sort -u
+}
+budget_capped() { [ -f "$STATUS/$1.capped" ]; }
+capped_why() { local _e _s w=""; [ -f "$STATUS/$1.capped" ] && read -r _e _s w <"$STATUS/$1.capped"; printf '%s' "$w"; }
+capped_scope() { local _e s=""; [ -f "$STATUS/$1.capped" ] && read -r _e s _ <"$STATUS/$1.capped"; printf '%s' "$s"; }
+blog() { mkdir -p "$RELAY/log"; printf '%s %s\n' "$(now)" "$*" >>"$RELAY/log/relay.log"; }
+budget_cap() { # lane scope why: cap it (once), log it, a CAP event for the wake, ON_CHANGE with STATE=capped
+  [ "$(capped_scope "$1")" = "$2" ] && return 0
+  local lift="cc-parallel budget lift $1"; case "$2" in plan:*) lift="cc-parallel budget lift --plan ${2#plan:}" ;; esac
+  printf '%s %s %s\n' "$(date +%s)" "$2" "$3" >"$STATUS/.$1.capped.$$" && mv -f "$STATUS/.$1.capped.$$" "$STATUS/$1.capped"
+  blog "CAP $1 ($2): $3; no launch or relay goes to it until $lift"
+  if [ -n "$WAKE_CMD" ] && wake_lock; then
+    printf '%s %s CAP %s\n' "$(now)" "$1" "$STATUS/$1.capped" >>"$WAKE/pending"; wlog "EVENT $1 CAP $STATUS/$1.capped"; wake_unlock
+    wake_scan "$1"
+  fi
+  [ -z "$ON_CHANGE" ] || LANE="$1" STATE=capped EVENT=CAP bash -c "$ON_CHANGE" >>"$RELAY/log/relay.log" 2>&1 &
+  return 0
+}
+status_budget() { # status's budget line: capped lanes and plans, or which caps are set
+  local l d any="" set=""
+  for l in $LANES; do
+    budget_capped "$l" && any="$any; $l capped ($(capped_why "$l"))"
+    lane_caps "$l"; [ -n "$CAP_T$CAP_U$CAP_DT$CAP_DU" ] && set="$set $l"
+  done
+  for d in "$PLANS"/*/capped; do [ -e "$d" ] && any="$any; plan $(basename -- "$(dirname -- "$d")") capped"; done
+  if [ -n "$any" ]; then echo "budget: ${any#; }. Spend: cc-parallel budget; lift: cc-parallel budget lift LANE"
+  elif [ -n "$set" ]; then echo "budget: caps on lanes$set, none reached (cc-parallel budget)"; fi
+  return 0
+}
+budget_uncap() { rm -f -- "${STATUS:?}/${1:?}.capped"; blog "UNCAP $1: $2"; }
+budget_watch() { # the relay, every BUDGET_CHECK seconds: cap lanes and plans over their caps, uncap those back under
+  local l s d code why
+  for l in $LANES; do
+    lane_caps "$l"; s="$(capped_scope "$l")"
+    if [ -f "$STATUS/$l.lift" ]; then case "$s" in task|day) budget_uncap "$l" "its caps are lifted" ;; esac; continue; fi
+    if [ -z "$CAP_T$CAP_U$CAP_DT$CAP_DU" ]; then case "$s" in task|day) budget_uncap "$l" "it has no cap now" ;; esac; continue; fi
+    lane_spend "$l" write
+    if lane_over; then case "$s" in plan:*) ;; *) budget_cap "$l" "$OVER_SCOPE" "$OVER_WHY" ;; esac
+    else case "$s" in task|day) budget_uncap "$l" "back under its caps" ;; esac; fi
+  done
+  for d in "$PLANS"/*/plan.md; do
+    [ -e "$d" ] || continue; d="$(dirname -- "$d")"; code="$(basename -- "$d")"; plan_budget "$code"
+    if [ -f "$d/go" ] && [ ! -f "$d/finished" ] && [ ! -f "$d/budget-lifted" ] && [ -n "$PB_T$PB_U" ]; then
+      plan_spend "$code" write
+      if over "$PS_TOK" "$PB_T" || over "$PS_USD" "$PB_U"; then
+        why="plan $code used $(tok_str "$PS_TOK") tokens, about $(usd_str "$PS_USD"), over its cap of ${PB_T:+$(tok_str "${PB_T%.*}") tokens}${PB_T:+${PB_U:+ or }}${PB_U:+$(usd_str "$PB_U")}"
+        [ -f "$d/capped" ] || { printf '%s %s\n' "$(date +%s)" "$why" >"$d/capped"; blog "CAP plan $code: $why; its queued sprints wait until cc-parallel budget lift --plan $code"; }
+        for l in $(plan_lanes_now "$code"); do budget_capped "$l" || budget_cap "$l" "plan:$code" "$why"; done
+        continue
+      fi
+    fi
+    [ -f "$d/capped" ] && { rm -f -- "${d:?}/capped"; blog "UNCAP plan $code"; }
+    for l in $LANES; do [ "$(capped_scope "$l")" = "plan:$code" ] && budget_uncap "$l" "plan $code is no longer capped"; done
+  done
+  return 0
+}
+budget_held() { # lane inbox-line -> 0, with BUDGET_WHY, when the relay must not send it (the lane or its plan is capped)
+  local file d code; BUDGET_WHY=""
+  if budget_capped "$1"; then
+    case "$(capped_scope "$1")" in plan:*) code="$(capped_scope "$1")"; BUDGET_WHY="lane $1 is capped: $(capped_why "$1"). Lift: cc-parallel budget lift --plan ${code#plan:}" ;;
+      *) BUDGET_WHY="lane $1 is capped: $(capped_why "$1"). Lift: cc-parallel budget lift $1" ;; esac
+    return 0
+  fi
+  read -r file _ <<<"$2"
+  for d in "$PLANS"/*/capped; do
+    [ -e "$d" ] || continue; d="$(dirname -- "$d")"; code="$(basename -- "$d")"
+    plan_lines "$d/plan.md" | awk -v l="$1" -v f="$file" '$1 == l && $2 == f { x = 1 } END { exit !x }' || continue
+    BUDGET_WHY="plan $code is capped: $(cut -d' ' -f2- <"$d/capped"). Lift: cc-parallel budget lift --plan $code"; return 0
+  done
+  return 1
+}
+cmd_budget() {
+  local sub="${1:-show}" l d code st
+  case "$sub" in
+    show) # read-only, as status is
+      echo "spend: tokens are fresh input + cache writes + output; \$ is an estimate at PRICE_<model>; a cap shows after the slash"
+      printf '  %-6s %-20s %-14s %-14s %-14s %-14s %s\n' LANE TASK TOKENS '$' '24H TOKENS' '24H $' STATE
+      for l in $LANES; do
+        lane_caps "$l"; lane_spend "$l"
+        st="ok"; budget_capped "$l" && st="CAPPED ($(capped_scope "$l")): $(capped_why "$l")"
+        [ -f "$STATUS/$l.lift" ] && st="lifted until its next launch"
+        [ -z "$CAP_BAD" ] || st="$st; cannot read$CAP_BAD (no cap)"
+        printf '  %-6s %-20s %-14s %-14s %-14s %-14s %s\n' "$l" "${TS_CODE:+$TS_CODE ${TS_MODEL:--}}" \
+          "$(tok_str "$TS_TOK")${CAP_T:+/$(tok_str "${CAP_T%.*}")}" "$(usd_str "$TS_USD")${CAP_U:+/$(usd_str "$CAP_U")}" \
+          "$(tok_str "$DS_TOK")${CAP_DT:+/$(tok_str "${CAP_DT%.*}")}" "$(usd_str "$DS_USD")${CAP_DU:+/$(usd_str "$CAP_DU")}" "$st"
+      done
+      for d in "$PLANS"/*/go; do
+        [ -e "$d" ] || continue; d="$(dirname -- "$d")"; code="$(basename -- "$d")"; plan_budget "$code"; plan_spend "$code"
+        st=""; [ -f "$d/capped" ] && st=": CAPPED, its sprints wait (cc-parallel budget lift --plan $code)"; [ -f "$d/budget-lifted" ] && st=": its cap is lifted"
+        printf 'plan %s: %s tokens%s, about %s%s%s\n' "$code" "$(tok_str "$PS_TOK")" "${PB_T:+ of $(tok_str "${PB_T%.*}")}" "$(usd_str "$PS_USD")" "${PB_U:+ of $(usd_str "$PB_U")}" "$st"
+      done
+      echo "when capped: $BUDGET_ACTION (hold: the relay sends the lane nothing; block: its hooks also refuse tool calls)" ;;
+    lift)
+      if [ "${2:-}" = --plan ]; then
+        code="${3:-}"; [ -n "$code" ] || die "budget: usage: cc-parallel budget lift --plan CODE"; d="$(plan_dir "$code")"
+        [ -f "$d/plan.md" ] || die "budget: no plan $code ($d/plan.md)"
+        printf '%s %s\n' "$(date +%s)" "$(now)" >"$d/budget-lifted"; rm -f -- "${d:?}/capped"
+        for l in $LANES; do [ "$(capped_scope "$l")" = "plan:$code" ] && rm -f -- "${STATUS:?}/$l.capped"; done
+        blog "LIFT plan $code: its cap no longer applies"; echo "plan $code: cap lifted; its sprints go on"
+      else
+        l="${2:-}"; is_lane "$l" || die "budget: usage: cc-parallel budget lift LANE | lift --plan CODE"
+        mkdir -p "$STATUS"; date +%s >"$STATUS/$l.lift"
+        case "$(capped_scope "$l")" in
+          plan:*) code="$(capped_scope "$l")"; echo "lane $l runs a sprint of plan ${code#plan:}, which is capped: lift that with cc-parallel budget lift --plan ${code#plan:}" ;;
+          *) rm -f -- "${STATUS:?}/$l.capped" ;;
+        esac
+        blog "LIFT $l: its caps no longer apply until its next launch"; echo "lane $l: caps lifted until its next launch"
+      fi ;;
+    watch) mkdir -p "$RELAY/log" "$WAKE" "$STATUS"; budget_watch ;;   # what the relay runs every BUDGET_CHECK seconds
+    *) die "budget: usage: cc-parallel budget [show | lift LANE | lift --plan CODE]" ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1025,6 +1278,7 @@ cmd_status() {
   done
   echo
   status_metrics "$now_s"
+  status_budget
   local pg; for pg in "$PLANS"/*/go; do [ -e "$pg" ] || continue; pg="$(basename -- "$(dirname -- "$pg")")"; echo "plan $pg: $(plan_summary "$pg")"; done
   echo
   local rv hb; rv="$(relay_version)"
@@ -1251,6 +1505,15 @@ cmd_doctor() {
     if command -v "$oc" >/dev/null 2>&1 || [ -x "$oc" ] || [ "$(type -t "$oc" 2>/dev/null)" = builtin ] || [ "$(type -t "$oc" 2>/dev/null)" = keyword ]; then d_ok "ON_CHANGE runs $(basename -- "$oc")"
     else d_warn "ON_CHANGE runs $oc, which is not found"; fi
   fi
+  # Spend caps.
+  local bl bset=""
+  case "${BUDGET_ACTION,,}" in hold|block) ;; *) d_warn "BUDGET_ACTION is '$BUDGET_ACTION': read as hold (want hold or block)" ;; esac
+  for bl in $LANES; do
+    lane_caps "$bl"; [ -z "$CAP_BAD" ] || d_warn "lane $bl: cannot read$CAP_BAD as a number (want e.g. 5M or 20), so no cap there"
+    [ -n "$CAP_T$CAP_U$CAP_DT$CAP_DU" ] && bset="$bset $bl"
+    budget_capped "$bl" && d_warn "lane $bl is capped: $(capped_why "$bl"); nothing is sent to it (cc-parallel budget lift $bl)"
+  done
+  [ -n "$bset" ] && d_ok "spend caps on lanes$bset"
   if [ -n "$GC_GLOBS" ]; then
     local fg; fg="$(free_gb)"
     [ -n "$fg" ] && { [ "$fg" -lt "$GC_MIN_FREE_GB" ] && d_warn "$fg GB free on the lanes' disk, under GC_MIN_FREE_GB ($GC_MIN_FREE_GB)" || d_ok "$fg GB free on the lanes' disk"; }
@@ -1390,6 +1653,7 @@ cmd_relay() {
     line="$(head -n1 -- "$path" | tr -d '\r')"
     [[ "$line" =~ ^[A-Za-z0-9\ ._-]+$ ]] || { reject "$f" "disallowed characters"; return; }
     has_win "$lane" || { hold "$f" "no window $lane"; return; }
+    budget_held "$lane" "$line" && { hold "$f" "$BUDGET_WHY"; return; }   # a capped lane gets no launch and no relay
 
     if [ "$kind" = relay ]; then
       local file s8 extra
@@ -1461,7 +1725,7 @@ cmd_relay() {
   log "START relay $VERSION (pid $$) lanes: $LANES${HOLD_FILE:+ hold file: $HOLD_FILE}${WAKE_CMD:+ wake: on}"
   [ -z "$WAKE_CMD" ] || { wake_baseline; wake_scan ""; }   # events a stopped relay or a lost batch left in pending
   echo "relay $VERSION watching $RELAY/inbox (Ctrl-C is ignored; stop it with: kill $$)"
-  local n=0 p ms MS="" t tick=""
+  local n=0 p ms MS="" t tick="" BT=0
   while :; do
     t="$(date +%s)"   # a poll that comes far too late: the machine slept. Events may have come in meanwhile.
     if [ -n "$tick" ] && [ $((t - tick)) -gt $((POLL + 120)) ]; then
@@ -1479,6 +1743,7 @@ cmd_relay() {
     fi
     for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] || continue; handle "$(basename -- "$p")"; done
     [ $((n % 6)) -eq 3 ] && plan_watch
+    [ $((t - BT)) -ge "$BUDGET_CHECK" ] && { budget_watch; BT="$t"; }
     now >"$RELAY/log/heartbeat"
     n=$((n + 1)); sleep "$POLL"
   done
@@ -1820,6 +2085,8 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
   cc-parallel plan [new GOAL|show|check|go CODE]   one goal split across lanes: plan it, list, show, check
                                          or queue a plan in
                                          $PLANS/CODE (docs/PLANS.md)
+  cc-parallel budget [lift LANE | lift --plan CODE]   each lane's and plan's spend against its caps (read-only);
+                                         lift a capped lane's caps until its next launch, or a plan's (docs/BUDGETS.md)
   cc-parallel send LANE FILE             relay: type "read FILE and follow it" into a lane's running session
   cc-parallel queue LANE FILE [MODEL] [MODE] [--exit|--after-done]   relay: launch FILE in a lane once it is free
                                          (--after-done: once the lane's current task runs "cc-parallel done")
@@ -1848,6 +2115,7 @@ case "$sub" in
   hook) cmd_hook "$@" ;;
   status) cmd_status "$@" ;;
   plan) cmd_plan "$@" ;;
+  budget) cmd_budget "$@" ;;
   doctor) cmd_doctor "$@" ;;
   done) cmd_done "$@" ;;
   gc) cmd_gc "$@" ;;
