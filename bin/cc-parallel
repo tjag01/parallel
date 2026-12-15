@@ -127,6 +127,7 @@ WAKE_RETRIES=6                     # a run that exits non-zero gives its events 
 WAKE_RETRY_BACKOFF=120             # seconds before the first retry; each later one waits twice as long as the one before
 WAKE_RETRY_MAX_GAP=1800            # ... but never longer than this
 RESTORE_SESSIONS="on"              # on: when `up` recreates a lost lane window, resume that lane's Claude Code session in it
+HELD_WARN_MIN=15                   # the relay logs a WARN once for an inbox file it has held this many minutes
 PLAN_MAX_LANES=8                   # a plan may use at most this many lanes
 PLAN_MODEL="opus"                  # the model of the planner round (plan new) and the closing round
 PLAN_REPORT="on"                   # on: when every sprint of a plan has landed, the relay starts its closing round (plan close)
@@ -149,6 +150,28 @@ lane_dir() { # lane -> its directory
 need_repo() { [ -n "$REPO" ] || die "no REPO set; run: cc-parallel init --repo <path>"; }
 # A window by exact name, as session:index. tmux refuses a name two windows share, so never target by name.
 win() { local i; i="$(tmux list-windows -t "=$SESSION" -F '#{window_index} #{window_name}' 2>/dev/null | awk -v n="$1" '$2 == n { print $1; exit }')"; [ -n "$i" ] && printf '%s:%s' "$SESSION" "$i"; }
+# What a lane's pane runs, as the relay, status and plans judge it. tmux's pane_current_command names the pane's
+# foreground process group by its leader. A session started under a wrapper shell, such as the window command `up`
+# gives a lane it resumes, runs in that shell's group, so tmux names the shell ("bash") while Claude Code is in front.
+# So when the leader is not Claude Code, a process of that same foreground group that is (CC_PROCS) wins.
+is_cc_name() { local p pats; [ -n "$1" ] || return 1; read -r -a pats <<<"$CC_PROCS"
+  # shellcheck disable=SC2254  # each entry is a glob
+  for p in "${pats[@]}"; do case "$1" in $p) return 0 ;; esac; done; return 1; }
+lane_cmd() { # lane -> the command its pane runs in front ("" with no window)
+  local w c pp fg g n
+  w="$(win "$1")" && [ -n "$w" ] || return 0
+  read -r pp c <<<"$(tmux display-message -p -t "$w" '#{pane_pid} #{pane_current_command}' 2>/dev/null)"   # tmux shows a tab as _
+  if ! is_cc_name "$c" && [[ $pp =~ ^[0-9]+$ ]]; then
+    fg="$(ps -o tpgid= -p "$pp" 2>/dev/null)"; fg="${fg//[[:space:]]/}"
+    if [[ $fg =~ ^[0-9]+$ ]] && [ "$fg" -gt 0 ]; then
+      while read -r g n; do
+        [ "$g" = "$fg" ] || continue; n="${n##*/}"
+        is_cc_name "$n" && { printf '%s' "$n"; return 0; }
+      done < <(ps -A -o pgid= -o comm= 2>/dev/null)
+    fi
+  fi
+  printf '%s' "$c"
+}
 sha8() { sha256 "$1" 2>/dev/null | cut -c1-8; }
 now() { date -u +%FT%TZ; }
 
@@ -466,7 +489,9 @@ cmd_statusbar() {
   done
   return 0
 }
-relay_running() { [ -f "$RELAY/log/relay.pid" ] && kill -0 "$(cat "$RELAY/log/relay.pid")" 2>/dev/null; }
+relay_running() { # a relay that died but was never reaped (a zombie: kill -0 still answers) is not running
+  local p; [ -f "$RELAY/log/relay.pid" ] && p="$(cat "$RELAY/log/relay.pid")" && kill -0 "$p" 2>/dev/null || return 1
+  case "$(ps -o stat= -p "$p" 2>/dev/null)" in *Z*) return 1 ;; esac; return 0; }
 machine_hold() { # 0 = held (why in HOLD_WHY); 1 = free. No HOLD_FILE: always free. Fail-closed: missing, empty or unknown holds.
   HOLD_WHY=""; [ -n "$HOLD_FILE" ] || return 1
   [ -f "$HOLD_FILE" ] && [ -r "$HOLD_FILE" ] || { HOLD_WHY="machine hold ($HOLD_FILE missing or unreadable)"; return 0; }
@@ -542,7 +567,7 @@ cmd_launch() {
   [ -e "$STATUS/$lane.done" ] && mv -f -- "$STATUS/$lane.done" "$STATUS/$lane.done.prev"   # a new task starts undone
   printf '%s\n' "$code" >"$STATUS/$lane.code"                                              # what gc must not touch
   printf '%s\n' "$model" >"$STATUS/$lane.model"                                            # what restore resumes with
-  rm -f -- "$STATUS/$lane.session" "$STATUS/$lane.sessions" "$STATUS/$lane.exited"         # the new session's hooks record it
+  rm -f -- "$STATUS/$lane.session" "$STATUS/$lane.sessions" "$STATUS/$lane.exited" "$STATUS/$lane.restored"  # the new session's hooks record it
   printf '%s %s %s %s %s\n' "$(date +%s)" "$code" "$model" "$mode" "$tag" >"$STATUS/$lane.sprint"  # what sprint_close reads
   printf '%s · %s\n' "$(label_model "$model")" "$(sprint_name "$path")" >"$STATUS/$lane.label"  # the status line's
   { local w; w="$(win "$lane")"; [ -n "$w" ] && tmux set-option -w -t "$w" @cc_label "$(<"$STATUS/$lane.label")"; } >/dev/null 2>&1
@@ -620,6 +645,7 @@ cmd_restore() {
   model="$(floored "$was")" || die "restore: lane $lane ran $was, below MODEL_FLOOR $MODEL_FLOOR (MODEL_FLOOR_ACTION refuse); not resumed"
   [ "$model" = "$was" ] || echo "restore: lane $lane ran $was; resuming with $model (MODEL_FLOOR)"
   printf 'starting %s restore %s\n' "$(date +%s)" "${id:0:8}" >"$STATUS/$lane"
+  printf '%s\n' "$id" >"$STATUS/$lane.restored"   # until a launch or a relay: a queued launch replaces this session (relay)
   echo "lane $lane · $dir · resuming session $id · $model"
   cd "$dir" || die "restore: cannot cd to $dir"
   export CC_PARALLEL_LANE="$lane" CC_PARALLEL_STATUS="$STATUS" CC_PARALLEL_BIN="$SELF"
@@ -640,6 +666,7 @@ cmd_hook() {
   case "$state" in working|waiting|idle|ended) ;; *) exit 0 ;; esac
   mkdir -p "$dir" 2>/dev/null || exit 0
   printf '%s %s hook\n' "$state" "$(date +%s)" >"$dir/.$lane.$$" && mv -f "$dir/.$lane.$$" "$dir/$lane"
+  [ "$state" = working ] && rm -f -- "$dir/$lane.restored"   # a resumed session given work is in use (relay: restored)
   local re_id='"session_id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]{1,100})"' re_t='"transcript_path"[[:space:]]*:[[:space:]]*"([^"\\]+)"'
   # No bound over 255 in these: macOS's regex library refuses one (RE_DUP_MAX), so the whole match would fail.
   [[ $in =~ $re_id ]] && id="${BASH_REMATCH[1]}"
@@ -840,14 +867,13 @@ globs_overlap() { # "a,b" "c,d" -> 0 when any two may name the same file (by lit
   done; done; return 1
 }
 lane_free() { # lane -> 0 when a plan may start on it now; otherwise 1 and why on stdout
-  local st="" c p pats
+  local st=""
   compgen -G "$RELAY/inbox/$1-*.txt" >/dev/null && { echo "lane $1 has a launch or relay waiting in the inbox"; return 1; }
   [ -f "$STATUS/$1.done" ] && return 0   # its task landed: a launch --after-done replaces it
   lane_stopped "$1" && { echo "lane $1 is stopped (a STOP waits for a ruling)"; return 1; }
-  c=""; [ -n "$(win "$1")" ] && c="$(tmux display-message -p -t "$(win "$1")" '#{pane_current_command}' 2>/dev/null)"
-  read -r -a pats <<<"$CC_PROCS"
-  # shellcheck disable=SC2254  # each entry is a glob
-  for p in "${pats[@]}"; do case "$c" in $p) ;; *) continue ;; esac; { [ -f "$STATUS/$1" ] && read -r st _ <"$STATUS/$1"; echo "lane $1 is running Claude Code (${st:-busy}) and has not run cc-parallel done"; return 1; }; done
+  if is_cc_name "$(lane_cmd "$1")"; then
+    [ -f "$STATUS/$1" ] && read -r st _ <"$STATUS/$1"; echo "lane $1 is running Claude Code (${st:-busy}) and has not run cc-parallel done"; return 1
+  fi
   return 0
 }
 plan_check() { # code -> prints every problem; 0 when none
@@ -1095,7 +1121,7 @@ cmd_status() {
   for l in $LANES; do
     st="-"; age="-"; note="-"
     if [ -f "$STATUS/$l" ]; then read -r st ts _ <"$STATUS/$l"; age="$(age_str $(( now_s - ${ts:-0} )))"; fi
-    cmd="-"; [ -n "$(win "$l")" ] && cmd="$(tmux display-message -p -t "$(win "$l")" '#{pane_current_command}' 2>/dev/null)"
+    cmd="$(lane_cmd "$l")"
     [ -f "$STATUS/$l.done" ] && st="$st+done"
     lane_stopped "$l" && st="$st+STOP"
     [ -f "$STATUS/$l.label" ] && IFS= read -r note <"$STATUS/$l.label"
@@ -1262,13 +1288,7 @@ cmd_doctor() {
       END { keep[root] = 1; do { ch = 0; for (i = 1; i <= NR; i++) if (!(pid[i] in keep) && (par[i] in keep)) { keep[pid[i]] = 1; ch = 1 } } while (ch)
             for (i = 1; i <= NR; i++) if ((pid[i] in keep) && index(line[i], " hook working\"")) { print line[i]; exit } }' <<<"$procs")"
     if [ -z "$args" ]; then
-      case "$(tmux display-message -p -t "$(win "$l")" '#{pane_current_command}' 2>/dev/null)" in
-        bash|zsh|sh|fish|"") ;;   # at a shell: nothing to check
-        *) local c p pats is=""; c="$(tmux display-message -p -t "$(win "$l")" '#{pane_current_command}')"; read -r -a pats <<<"$CC_PROCS"
-           # shellcheck disable=SC2254
-           for p in "${pats[@]}"; do case "$c" in $p) is=1 ;; esac; done
-           [ -z "$is" ] || d_warn "lane $l runs Claude Code without cc-parallel's hooks (started by hand?): its state will not update" ;;
-      esac
+      is_cc_name "$(lane_cmd "$l")" && d_warn "lane $l runs Claude Code without cc-parallel's hooks (started by hand?): its state will not update"
       continue
     fi
     hp="$(sed -n 's/.*"command":"\(.*\) hook working".*/\1/p' <<<"$args" | head -n 1)"; hp="${hp%%\"*}"; hp="${hp//\\/}"
@@ -1395,16 +1415,14 @@ cmd_relay() {
   mkdir -p "$RELAY"/{inbox,sent,rejected,panes,log} "$STATUS"
   local LOG="$RELAY/log/relay.log"
   log() { printf '%s %s\n' "$(now)" "$*" >>"$LOG"; }
-  pane_cmd() { local w; w="$(win "$1")" && tmux display-message -p -t "$w" '#{pane_current_command}' 2>/dev/null; }
-  is_cc() { local c p pats; c="$(pane_cmd "$1")"; [ -n "$c" ] || return 1; read -r -a pats <<<"$CC_PROCS"
-    # shellcheck disable=SC2254  # each entry is a glob
-    for p in "${pats[@]}"; do case "$c" in $p) return 0 ;; esac; done; return 1; }
+  pane_cmd() { lane_cmd "$1"; }
+  is_cc() { is_cc_name "$(lane_cmd "$1")"; }
   is_shell() { case "$(pane_cmd "$1")" in bash|zsh|sh|fish) return 0 ;; *) return 1 ;; esac; }
   has_win() { [ -n "$(win "$1")" ]; }
   # Out of the inbox for good: a name already taken in sent/ or rejected/ gets a suffix rather than leaving the file
   # in the inbox, where it would be handled (and typed) again on every poll.
   file_away() { local to="$RELAY/$2/$1"; [ -e "$to" ] && to="$to.$(date +%s).$$.$RANDOM"; mv -n -- "$RELAY/inbox/$1" "$to"; }
-  reject() { log "REJECT $1: $2"; file_away "$1" rejected
+  reject() { log "REJECT $1: $2"; unset "HELD[$1]" "HELD_WARNED[$1]"; file_away "$1" rejected
     # A launch rejected after it was armed or sent /exit leaves its markers behind. Move them too, or a stale
     # .armed-* would hold every later follow-on for the lane ("another follow-on is starting") for good. The
     # done marker it consumed goes back, so a re-queued --after-done can start without a second `done`.
@@ -1420,9 +1438,17 @@ cmd_relay() {
     local cur; cur="$(sha8 "$PROMPT_DIR/$2")"
     if [ -z "$cur" ]; then reject "$1" "$2 is gone from $PROMPT_DIR (queued at sha $3); nothing was sent. Put it back, then re-queue: $4"
     else reject "$1" "$2 changed after it was queued (queued sha $3, now $cur); nothing was sent. To send the new text, re-queue: $4"; fi; }
-  sent() { log "SENT $1: $2"; file_away "$1" sent; }
-  declare -A HELD=()
-  hold() { [ "${HELD[$1]:-}" = "$2" ] && return; HELD[$1]="$2"; log "HOLD $1: $2"; }  # once per file and reason, not every poll
+  sent() { log "SENT $1: $2${HELD[$1]:+ (after a hold: ${HELD[$1]})}"; unset "HELD[$1]" "HELD_WARNED[$1]"; file_away "$1" sent; }
+  declare -A HELD=() HELD_WARNED=() LAUNCHED=()
+  # A held file is checked again on every poll. Its HOLD is logged once per file and reason, not every poll; one that
+  # has waited HELD_WARN_MIN minutes (since it was queued) gets one WARN line too, so a hold that never clears is seen.
+  hold() {
+    [ "${HELD[$1]:-}" = "$2" ] || { HELD[$1]="$2"; log "HOLD $1: $2"; }
+    [[ $HELD_WARN_MIN =~ ^[0-9]+$ ]] && [ "$HELD_WARN_MIN" -gt 0 ] && [ -z "${HELD_WARNED[$1]:-}" ] || return 0
+    local q age; q="$(mtime "$RELAY/inbox/$1")"; [ -n "$q" ] || return 0; age=$(( $(date +%s) - q ))
+    [ "$age" -ge $(( HELD_WARN_MIN * 60 )) ] || return 0
+    HELD_WARNED[$1]=1; log "WARN HELD $1 for $(( age / 60 )) min (over HELD_WARN_MIN=$HELD_WARN_MIN): $2"
+  }
   unmode() { # a pane in copy mode (scrolled back in the wall) would read typed keys as scroll commands; leave it first
     local w="$1"; [ "$(tmux display-message -p -t "$w" '#{pane_in_mode}' 2>/dev/null)" = 1 ] && tmux send-keys -t "$w" -X cancel && log "COPY-MODE left in $w before typing"; return 0; }
   exit_dialog() { local w; w="$(win "$1")" || return 1
@@ -1479,11 +1505,24 @@ cmd_relay() {
       read -r file s8 extra <<<"$line"
       [[ "$file" =~ ^[A-Za-z0-9_.-]+$ ]] && [[ "$s8" =~ ^[0-9a-f]{8}$ ]] && [ -z "$extra" ] || { reject "$f" "want: <file> <sha8>"; return; }
       [ "$(sha8 "$PROMPT_DIR/$file")" = "$s8" ] || { stale "$f" "$file" "$s8" "cc-parallel send $lane $file"; return; }
-      is_cc "$lane" || { hold "$f" "lane $lane is at '$(pane_cmd "$lane")', not Claude Code"; return; }
+      # A relay queued after a launch for its lane that has begun to end the session (sent /exit) is for the session
+      # that launch starts. One that has not begun (held by HOLD_FILE, waiting for done) leaves the session as it is,
+      # so the relay goes to it: a pause note still reaches a lane during a hold.
+      local e; for e in "$RELAY/inbox/$lane"-*-launch.txt; do
+        [ -e "$e" ] || break; e="${e##*/}"; [[ "$e" < "$f" ]] || break
+        [ -e "$RELAY/inbox/.exit-sent-$e" ] && { hold "$f" "waits for $e, queued earlier for lane $lane, to start its session"; return; }
+      done
+      if ! is_cc "$lane"; then
+        # Just launched (by this relay, or `starting` in its state): Claude Code is on its way; say so, not "bash".
+        local st="" ts=""; [ -f "$STATUS/$lane" ] && read -r st ts _ <"$STATUS/$lane"; [ "$st" = starting ] || ts=""
+        [ -n "${LAUNCHED[$lane]:-}" ] && { [ -z "$ts" ] || [ "${LAUNCHED[$lane]}" -gt "$ts" ]; } && ts="${LAUNCHED[$lane]}"
+        if [[ $ts =~ ^[0-9]+$ ]] && [ $(( $(date +%s) - ts )) -lt 120 ]; then hold "$f" "lane $lane is starting Claude Code"; return; fi
+        hold "$f" "lane $lane is at '$(pane_cmd "$lane")', not Claude Code"; return
+      fi
       feedback_prompt "$lane" && { hold "$f" "lane $lane is at Claude Code's feedback-draft prompt: not typed (Enter there would send the draft)"; return; }
       local text="$RELAY_TEXT"; text="${text//\{path\}/$PROMPT_DIR/$file}"; text="${text//\{file\}/$file}"; text="${text//\{sha8\}/$s8}"
       unmode "$(win "$lane")"; tmux send-keys -t "$(win "$lane")" C-u
-      type_line "$lane" "$text" && sent "$f" "typed into $lane ($file $s8)"
+      type_line "$lane" "$text" && { sent "$f" "typed into $lane ($file $s8)"; rm -f -- "$STATUS/$lane.restored"; }
       return
     fi
 
@@ -1514,6 +1553,12 @@ cmd_relay() {
       mv -f -- "$STATUS/$lane.done" "$STATUS/$lane.done.used"; : >"$RELAY/inbox/.armed-$f"; log "DONE $lane: armed $f"
       GC_DUE=1
     fi
+    if is_cc "$lane" && [ -z "$ex" ] && [ -f "$STATUS/$lane.restored" ]; then
+      # The session in this lane is one `up` resumed after its window was lost (a reboot, a killed tmux server), and
+      # nobody has given it work since (a prompt, a relay). A launch queued now is the lane's next task: it gets a
+      # fresh session, as `--exit` would, instead of waiting behind a session nobody is using.
+      ex="exit"; [ -e "$RELAY/inbox/.exit-sent-$f" ] || log "RESTORED $lane: ending the session up resumed, so $f starts a fresh one"
+    fi
     if is_cc "$lane"; then
       if { [ "$ex" = exit ] || [ "$ex" = next ]; } && feedback_prompt "$lane"; then
         # On exit Claude Code may ask about a feedback draft it holds ("Enter to review & send · Esc to discard and
@@ -1531,7 +1576,7 @@ cmd_relay() {
       hold "$f" "lane $lane still running Claude Code"; return
     fi
     is_shell "$lane" || { hold "$f" "lane $lane is at '$(pane_cmd "$lane")'"; return; }
-    type_line "$lane" "$(printf '%q' "$SELF") launch $lane $file $model $mode" && sent "$f" "launched $lane $file $model $mode"
+    type_line "$lane" "$(printf '%q' "$SELF") launch $lane $file $model $mode" && { sent "$f" "launched $lane $file $model $mode"; LAUNCHED[$lane]="$(date +%s)"; }
     [ -e "$RELAY/inbox/.exit-sent-$f" ] && mv -f -- "$RELAY/inbox/.exit-sent-$f" "$RELAY/sent/.exit-sent-$f"
     [ -e "$RELAY/inbox/.armed-$f" ] && mv -f -- "$RELAY/inbox/.armed-$f" "$RELAY/sent/.armed-$f"
     return 0
