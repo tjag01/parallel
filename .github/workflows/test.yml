@@ -15,6 +15,8 @@ jobs:
         run: shellcheck -S warning bin/cc-parallel tests/*.sh
       - name: smoke test (stub claude)
         run: bash tests/smoke.sh
+      - name: agents smoke test (stub codex and gemini)
+        run: bash tests/agents-smoke.sh
       - name: smoke test with BSD-style tools (a GNU-only flag fails here before it reaches a Mac)
         run: bash tests/bsd-smoke.sh
 
@@ -30,6 +32,8 @@ jobs:
         run: /bin/bash bin/cc-parallel --version
       - name: smoke test (stub claude)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/smoke.sh
+      - name: agents smoke test (stub codex and gemini)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/agents-smoke.sh
 
   windows-wsl:
     runs-on: windows-latest
@@ -42,3 +46,6 @@ jobs:
       - name: smoke test inside WSL (stub claude)
         shell: wsl-bash {0}
         run: bash tests/smoke.sh
+      - name: agents smoke test inside WSL
+        shell: wsl-bash {0}
+        run: bash tests/agents-smoke.sh

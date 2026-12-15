@@ -20,6 +20,9 @@ if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
   echo "cc-parallel: needs bash 4 or newer; this is bash ${BASH_VERSION:-unknown}. On macOS: brew install bash" >&2
   exit 2
 fi
+# The hand-over is done. Its marker must not reach what this cc-parallel starts: an agent's hook or notify program
+# that runs cc-parallel under macOS's bash 3.2 again (a login shell's PATH puts /bin first) has to hand over too.
+unset CC_PARALLEL_REEXEC
 case "$(uname -s 2>/dev/null)" in
   MINGW*|MSYS*|CYGWIN*)
     echo "cc-parallel: on Windows, run Parallel inside WSL2 (tmux needs a Unix terminal); see docs/WINDOWS.md" >&2
@@ -27,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.28"
+VERSION="0.2.29"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -184,6 +187,61 @@ DASH_PORT=8765                     # its port (a second session on the same mach
 DASH_TOKEN_FILE=""                 # the token's file; empty: $CONF_DIR/dash.token
 DASH_EVERY=30                      # the relay rewrites the page every N seconds
 DASH_REFRESH=15                    # the page reloads itself every N seconds
+# Agents (docs/AGENTS.md). A lane runs Claude Code unless AGENT, or AGENT_<lane> for one lane, names another adapter.
+AGENT="claude"                     # claude | codex | gemini | one you define in this config
+AGENT_IDLE_SECS=45                 # an agent whose state is read from its pane is idle once the pane is still this long
+CODEX_BIN="codex"                  # OpenAI Codex CLI
+CODEX_FLAGS=""                     # extra flags for every Codex launch
+GEMINI_BIN="gemini"                # Google Gemini CLI
+GEMINI_FLAGS=""                    # extra flags for every Gemini launch
+# Each adapter's details, read indirectly (AGENT_NAME_<a>, AGENT_PROCS_<a>, ...): see docs/AGENTS.md to add your own.
+# shellcheck disable=SC2034
+{
+AGENT_NAME_claude="Claude Code";  AGENT_STATE_claude="hooks"; AGENT_EXIT_claude="/exit"
+AGENT_NAME_codex="Codex CLI";     AGENT_STATE_codex="pane";   AGENT_EXIT_codex="/exit"; AGENT_PROCS_codex="codex codex-*"
+AGENT_NAME_gemini="Gemini CLI";   AGENT_STATE_gemini="pane";  AGENT_EXIT_gemini="/quit"; AGENT_PROCS_gemini="gemini node"
+MODELS_codex="default";  DEFAULT_MODEL_codex="default"    # "default": pass no model flag, the agent picks its own
+MODELS_gemini="default"; DEFAULT_MODEL_gemini="default"
+}
+
+# Built-in adapters. Each is agent_<name>_launch MODEL KICKOFF (it execs the agent in the lane's directory) and,
+# where the agent can resume a session, agent_<name>_resume ID MODEL. Defined before the config is read, so a config
+# can replace one or add its own.
+agent_claude_launch() {
+  local rc=()
+  # shellcheck disable=SC2086  # CLAUDE_FLAGS is a list of words
+  if remote_control_on && ! has_rc_flag $CLAUDE_FLAGS; then rc=(--remote-control "$SESSION-$CC_PARALLEL_LANE"); remote_control_warnings; fi
+  # shellcheck disable=SC2086
+  exec "$CLAUDE_BIN" --model "$1" --settings "$(launch_settings)" ${rc[@]+"${rc[@]}"} $CLAUDE_FLAGS "$2"
+}
+agent_claude_resume() {
+  local rc=()
+  # shellcheck disable=SC2086  # CLAUDE_FLAGS is a list of words
+  if remote_control_on && ! has_rc_flag $CLAUDE_FLAGS; then rc=(--remote-control "$SESSION-$CC_PARALLEL_LANE"); remote_control_warnings; fi
+  # shellcheck disable=SC2086
+  exec "$CLAUDE_BIN" --resume "$1" --model "$2" --settings "$(launch_settings)" ${rc[@]+"${rc[@]}"} $CLAUDE_FLAGS
+}
+codex_notify() { # -c override: Codex runs this on every agent-turn-complete, with the event's JSON as its last argument
+  local q="$SELF"; q="${q//\\/\\\\}"; q="${q//\"/\\\"}"    # as a TOML string
+  printf 'notify=["%s","hook","idle","--argv"]' "$q"
+}
+agent_codex_launch() {
+  local modelflag=(); [ "$1" = default ] || modelflag=(--model "$1")
+  # shellcheck disable=SC2086  # CODEX_FLAGS is a list of words
+  exec "$CODEX_BIN" ${modelflag[@]+"${modelflag[@]}"} -c "$(codex_notify)" $CODEX_FLAGS "$2"
+}
+agent_codex_resume() {
+  local modelflag=(); [ "$2" = default ] || modelflag=(--model "$2")
+  # shellcheck disable=SC2086
+  exec "$CODEX_BIN" resume ${modelflag[@]+"${modelflag[@]}"} -c "$(codex_notify)" $CODEX_FLAGS "$1"
+}
+agent_gemini_launch() {
+  local modelflag=(); [ "$1" = default ] || modelflag=(--model "$1")
+  # shellcheck disable=SC2086  # GEMINI_FLAGS is a list of words
+  exec "$GEMINI_BIN" ${modelflag[@]+"${modelflag[@]}"} $GEMINI_FLAGS --prompt-interactive "$2"
+}
+codex_transcript() { # thread id -> its rollout file under CODEX_HOME, if there is one
+  local f; for f in "${CODEX_HOME:-$HOME/.codex}"/sessions/*/*/*/rollout-*"$1".jsonl; do [ -f "$f" ] && { printf '%s' "$f"; return 0; }; done; return 1; }
 
 # shellcheck source=/dev/null
 [ -f "$CONF" ] && . "$CONF"
@@ -205,19 +263,44 @@ win() { local i; i="$(tmux list-windows -t "=$SESSION" -F '#{window_index} #{win
 # foreground process group by its leader. A session started under a wrapper shell, such as the window command `up`
 # gives a lane it resumes, runs in that shell's group, so tmux names the shell ("bash") while Claude Code is in front.
 # So when the leader is not Claude Code, a process of that same foreground group that is (CC_PROCS) wins.
-is_cc_name() { local p pats; [ -n "$1" ] || return 1; read -r -a pats <<<"$CC_PROCS"
+# Agents: which adapter a lane runs, and what that adapter says (docs/AGENTS.md). Claude Code reads CC_PROCS, MODELS
+# and DEFAULT_MODEL as it always has; another agent reads AGENT_PROCS_<a>, MODELS_<a> and DEFAULT_MODEL_<a>.
+lane_agent() { local v="AGENT_$1"; printf '%s' "${!v:-$AGENT}"; }
+agent_ok() { [[ $1 =~ ^[a-z][a-z0-9_]*$ ]] && declare -F "agent_${1}_launch" >/dev/null; }
+agent_label() { local v="AGENT_NAME_$1"; printf '%s' "${!v:-$1}"; }
+agent_procs() { if [ "$1" = claude ]; then printf '%s' "$CC_PROCS"; else local v="AGENT_PROCS_$1"; printf '%s' "${!v:-$1}"; fi; }
+agent_state_src() { local v="AGENT_STATE_$1"; printf '%s' "${!v:-pane}"; }
+agent_exit_line() { local v="AGENT_EXIT_$1"; printf '%s' "${!v:-/exit}"; }
+agent_bin() { case "$1" in claude) printf '%s' "$CLAUDE_BIN" ;; codex) printf '%s' "$CODEX_BIN" ;; gemini) printf '%s' "$GEMINI_BIN" ;;
+  *) local v="AGENT_BIN_$1"; printf '%s' "${!v:-$1}" ;; esac; }
+agent_models() { if [ "$1" = claude ]; then printf '%s' "$MODELS"; else local v="MODELS_$1"; printf '%s' "${!v:-default}"; fi; }
+agent_default_model() { # the model a launch on this agent gets when it names none
+  if [ "$1" = claude ]; then printf '%s' "$DEFAULT_MODEL"; return; fi
+  local v="DEFAULT_MODEL_$1" ms; ms="$(agent_models "$1")"; printf '%s' "${!v:-${ms%% *}}"; }
+lane_models() { agent_models "$(lane_agent "$1")"; }
+lane_default_model() { agent_default_model "$(lane_agent "$1")"; }
+agent_pick() { # AGENT FILE WANT: pick_model for Claude Code (tags, MODEL_FLOOR); another agent's auto is its default model
+  [ "$1" = claude ] && { pick_model "$2" "$3"; return; }
+  local tg; tg="$(task_tags "$2")"; PICK_TAG="${tg%% *}"; [ -n "$PICK_TAG" ] || PICK_TAG="-"
+  if [ "$3" = auto ]; then PICK_MODEL="$(agent_default_model "$1")"; PICK_WHY="DEFAULT_MODEL_$1"; else PICK_MODEL="$3"; PICK_WHY="named"; fi
+  case " $(agent_models "$1") " in *" $PICK_MODEL "*) return 0 ;; esac
+  PICK_WHY="$PICK_MODEL ($PICK_WHY) is not one of MODELS_$1: $(agent_models "$1")"; return 1
+}
+is_cc_name() { # NAME [AGENT]: does a pane command of NAME mean AGENT (default claude) is running?
+  local p pats; [ -n "$1" ] || return 1; read -r -a pats <<<"$(agent_procs "${2:-claude}")"
   # shellcheck disable=SC2254  # each entry is a glob
   for p in "${pats[@]}"; do case "$1" in $p) return 0 ;; esac; done; return 1; }
+lane_runs_agent() { is_cc_name "$(lane_cmd "$1")" "$(lane_agent "$1")"; }   # is the lane's own agent in front?
 lane_cmd() { # lane -> the command its pane runs in front ("" with no window)
-  local w c pp fg g n
+  local w c pp fg g n a; a="$(lane_agent "$1")"
   w="$(win "$1")" && [ -n "$w" ] || return 0
   read -r pp c <<<"$(tmux display-message -p -t "$w" '#{pane_pid} #{pane_current_command}' 2>/dev/null)"   # tmux shows a tab as _
-  if ! is_cc_name "$c" && [[ $pp =~ ^[0-9]+$ ]]; then
+  if ! is_cc_name "$c" "$a" && [[ $pp =~ ^[0-9]+$ ]]; then
     fg="$(ps -o tpgid= -p "$pp" 2>/dev/null)"; fg="${fg//[[:space:]]/}"
     if [[ $fg =~ ^[0-9]+$ ]] && [ "$fg" -gt 0 ]; then
       while read -r g n; do
         [ "$g" = "$fg" ] || continue; n="${n##*/}"
-        is_cc_name "$n" && { printf '%s' "$n"; return 0; }
+        is_cc_name "$n" "$a" && { printf '%s' "$n"; return 0; }
       done < <(ps -A -o pgid= -o comm= 2>/dev/null)
     fi
   fi
@@ -689,11 +772,13 @@ cmd_wall() {
 cmd_launch() {
   local lane="${1:-}" file="${2:-}" model="${3:-auto}" mode="${4:-}"
   is_lane "$lane" || die "launch: usage: cc-parallel launch <lane> <file in $PROMPT_DIR> [model|auto] [task|sprint|ground|resume]"
+  local agent; agent="$(lane_agent "$lane")"
+  agent_ok "$agent" || die "launch: lane $lane's agent '$agent' has no adapter (agent_${agent}_launch; see docs/AGENTS.md)"
   local path="$PROMPT_DIR/$file" dir; dir="$(lane_dir "$lane")"
   [ -n "$file" ] && [ -f "$path" ] || die "launch: not found: $path"
   [ -d "$dir" ] || die "launch: lane directory not found: $dir"
-  case " $MODELS auto " in *" $model "*) ;; *) die "launch: model must be auto or one of: $MODELS" ;; esac
-  pick_model "$path" "$model" || die "launch: not launched: $PICK_WHY"
+  case " $(agent_models "$agent") auto " in *" $model "*) ;; *) die "launch: model must be auto or one of: $(agent_models "$agent")$([ "$agent" = claude ] || echo " (lane $lane runs $agent: MODELS_$agent)")" ;; esac
+  agent_pick "$agent" "$path" "$model" || die "launch: not launched: $PICK_WHY"
   local tag="$PICK_TAG" why="$PICK_WHY"; model="$PICK_MODEL"
   if [ -z "$mode" ]; then
     if head -n 12 -- "$path" | grep -qi '^\*\*Kind:\*\* a read-only'; then mode=ground; else mode="$DEFAULT_MODE"; fi
@@ -711,22 +796,23 @@ cmd_launch() {
   [ -e "$STATUS/$lane.done" ] && mv -f -- "$STATUS/$lane.done" "$STATUS/$lane.done.prev"   # a new task starts undone
   printf '%s\n' "$code" >"$STATUS/$lane.code"                                              # what gc must not touch
   printf '%s\n' "$model" >"$STATUS/$lane.model"                                            # what restore resumes with
+  if [ "$agent" = claude ]; then rm -f -- "$STATUS/$lane.agent"; else printf '%s\n' "$agent" >"$STATUS/$lane.agent"; fi  # ... and with which agent
   rm -f -- "$STATUS/$lane.session" "$STATUS/$lane.sessions" "$STATUS/$lane.exited" "$STATUS/$lane.restored"  # the new session's hooks record it
   if budget_capped "$lane"; then echo "lane $lane was capped ($(capped_why "$lane")); the new task starts uncapped, and the relay checks again" >&2; fi
   rm -f -- "$STATUS/$lane.capped" "$STATUS/$lane.lift" "$STATUS/$lane.spend"                 # caps count from this task
   printf '%s %s %s %s %s\n' "$(date +%s)" "$code" "$model" "$mode" "$tag" >"$STATUS/$lane.sprint"  # what sprint_close reads
-  printf '%s · %s\n' "$(label_model "$model")" "$(sprint_name "$path")" >"$STATUS/$lane.label"  # the status line's
+  local lab; if [ "$agent" != claude ] && [ "$model" = default ]; then lab="$(agent_label "$agent")"; else lab="$(label_model "$model")"; fi
+  printf '%s · %s\n' "$lab" "$(sprint_name "$path")" >"$STATUS/$lane.label"  # the status line's
   { local w; w="$(win "$lane")"; [ -n "$w" ] && tmux set-option -w -t "$w" @cc_label "$(<"$STATUS/$lane.label")"; } >/dev/null 2>&1
-  local rc=()
-  if remote_control_on && ! has_rc_flag $CLAUDE_FLAGS; then
-    rc=(--remote-control "$SESSION-$lane")
-    remote_control_warnings
-  fi
-  echo "lane $lane · $dir · $code · $model ($why) · $mode${rc:+ · Remote Control as ${rc[1]}}"
+  local note=""
+  # shellcheck disable=SC2086  # CLAUDE_FLAGS is a list of words
+  if [ "$agent" != claude ]; then note=" · $(agent_label "$agent")"
+  elif remote_control_on && ! has_rc_flag $CLAUDE_FLAGS; then note=" · Remote Control as $SESSION-$lane"; fi
+  echo "lane $lane · $dir · $code · $model ($why) · $mode$note"
   cd "$dir" || die "launch: cannot cd to $dir"
-  export CC_PARALLEL_LANE="$lane" CC_PARALLEL_STATUS="$STATUS" CC_PARALLEL_BIN="$SELF"
-  # shellcheck disable=SC2086
-  exec "$CLAUDE_BIN" --model "$model" --settings "$(launch_settings)" ${rc[@]+"${rc[@]}"} $CLAUDE_FLAGS "$prompt"
+  export CC_PARALLEL_LANE="$lane" CC_PARALLEL_STATUS="$STATUS" CC_PARALLEL_BIN="$SELF" CC_PARALLEL_AGENT="$agent"
+  "agent_${agent}_launch" "$model" "$prompt"
+  die "launch: agent_${agent}_launch returned instead of starting $(agent_label "$agent")"
 }
 
 # Remote Control. A lane's ListAgents and SendMessage see sessions beyond this machine (claude.ai, the Claude app, cloud
@@ -763,17 +849,21 @@ launch_settings() { # the --settings every lane session gets: the status hooks, 
 # ---------------------------------------------------------------------------------------------------------------
 session_id() { local id=""; [ -f "$STATUS/$1.session" ] && IFS= read -r id <"$STATUS/$1.session"; printf '%s' "$id"; }
 session_transcript() { local id="" t=""; [ -f "$STATUS/$1.session" ] && { IFS= read -r id; IFS= read -r t; } <"$STATUS/$1.session"; printf '%s' "$t"; }
+launched_agent() { local a=""; [ -f "$STATUS/$1.agent" ] && IFS= read -r a <"$STATUS/$1.agent"; printf '%s' "${a:-claude}"; }  # the agent of the lane's last launch
 lane_model() { # the model a lane was launched with; for a launch before 0.2.12, read back from its status-line label
-  local m="" lab="" x
+  local m="" lab="" x a ms dm; a="$(launched_agent "$1")"; ms="$(agent_models "$a")"; dm="$(agent_default_model "$a")"
   [ -f "$STATUS/$1.model" ] && IFS= read -r m <"$STATUS/$1.model"
   if [ -z "$m" ] && [ -f "$STATUS/$1.label" ]; then
     IFS= read -r lab <"$STATUS/$1.label"
-    for x in $MODELS; do case "$lab" in "$(label_model "$x") · "*) m="$x"; break ;; esac; done
+    for x in $ms; do case "$lab" in "$(label_model "$x") · "*) m="$x"; break ;; esac; done
   fi
-  case " $MODELS " in *" ${m:-$DEFAULT_MODEL} "*) printf '%s' "${m:-$DEFAULT_MODEL}" ;; *) printf '%s' "$DEFAULT_MODEL" ;; esac
+  case " $ms " in *" ${m:-$dm} "*) printf '%s' "${m:-$dm}" ;; *) printf '%s' "$dm" ;; esac
 }
 restorable() { # lane -> 0 when its last session can be resumed; otherwise 1, and the reason on stdout
   local id t; id="$(session_id "$1")"; t="$(session_transcript "$1")"
+  local a; a="$(launched_agent "$1")"
+  [ "$a" = "$(lane_agent "$1")" ] || { echo "its last session ran $(agent_label "$a"), and the lane now runs $(agent_label "$(lane_agent "$1")")"; return 1; }
+  agent_ok "$a" && declare -F "agent_${a}_resume" >/dev/null || { echo "$(agent_label "$a") has no session resume in cc-parallel"; return 1; }
   [ -n "$id" ] || { echo "no recorded session"; return 1; }
   [ -e "$STATUS/$1.done" ] && { echo "its task ran cc-parallel done"; return 1; }
   [ -f "$STATUS/$1.exited" ] && { echo "its session was exited"; return 1; }
@@ -787,19 +877,16 @@ cmd_restore() {
   why="$(restorable "$lane")" || die "restore: lane $lane has nothing to resume: $why"
   file_hold && die "restore: $HOLD_WHY; not resuming lane $lane until it says FREE"
   id="$(session_id "$lane")"
-  local model was; was="$(lane_model "$lane")"
-  model="$(floored "$was")" || die "restore: lane $lane ran $was, below MODEL_FLOOR $MODEL_FLOOR (MODEL_FLOOR_ACTION refuse); not resumed"
+  local agent model was; agent="$(launched_agent "$lane")"; was="$(lane_model "$lane")"; model="$was"
+  [ "$agent" != claude ] || model="$(floored "$was")" || die "restore: lane $lane ran $was, below MODEL_FLOOR $MODEL_FLOOR (MODEL_FLOOR_ACTION refuse); not resumed"
   [ "$model" = "$was" ] || echo "restore: lane $lane ran $was; resuming with $model (MODEL_FLOOR)"
   printf 'starting %s restore %s\n' "$(date +%s)" "${id:0:8}" >"$STATUS/$lane"
   printf '%s\n' "$id" >"$STATUS/$lane.restored"   # until a launch or a relay: a queued launch replaces this session (relay)
   echo "lane $lane · $dir · resuming session $id · $model"
   cd "$dir" || die "restore: cannot cd to $dir"
-  export CC_PARALLEL_LANE="$lane" CC_PARALLEL_STATUS="$STATUS" CC_PARALLEL_BIN="$SELF"
-  local rc=()
-  # shellcheck disable=SC2086  # CLAUDE_FLAGS is a list of words
-  if remote_control_on && ! has_rc_flag $CLAUDE_FLAGS; then rc=(--remote-control "$SESSION-$lane"); remote_control_warnings; fi
-  # shellcheck disable=SC2086
-  exec "$CLAUDE_BIN" --resume "$id" --model "$model" --settings "$(launch_settings)" ${rc[@]+"${rc[@]}"} $CLAUDE_FLAGS
+  export CC_PARALLEL_LANE="$lane" CC_PARALLEL_STATUS="$STATUS" CC_PARALLEL_BIN="$SELF" CC_PARALLEL_AGENT="$agent"
+  "agent_${agent}_resume" "$id" "$model"
+  die "restore: agent_${agent}_resume returned instead of resuming $(agent_label "$agent")"
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -807,6 +894,10 @@ cmd_restore() {
 # ---------------------------------------------------------------------------------------------------------------
 cmd_hook() {
   local state="${1:-}" lane="${CC_PARALLEL_LANE:-}" dir="${CC_PARALLEL_STATUS:-$STATUS}" in="" id="" t="" old=""
+  if [ "${2:-}" = --argv ]; then
+    # A notify-style callback (Codex's notify) passes its JSON as an argument; its stdin may be a terminal, never read.
+    in="${3:-}"; hook_argv "$state" "$lane" "$dir" "$in"; exit 0
+  fi
   in="$(cat 2>/dev/null)" || true        # the hook's JSON on stdin: its session id and transcript are kept for restore
   [ -n "$lane" ] || exit 0
   case "$state" in working|waiting|idle|ended) ;; *) exit 0 ;; esac
@@ -835,6 +926,22 @@ cmd_hook() {
   elif [ -f "$dir/$lane.exited" ]; then rm -f -- "$dir/$lane.exited"
   fi
   exit 0
+}
+
+hook_argv() { # STATE LANE DIR JSON: a state from a notify callback. Codex's agent-turn-complete names its thread id,
+  # which `codex resume` takes, so restore can bring the session back; its rollout file stands in for the transcript.
+  local state="$1" lane="$2" dir="$3" in="$4" id="" t="" old=""
+  [ -n "$lane" ] || return 0
+  case "$state" in working|waiting|idle|ended) ;; *) return 0 ;; esac
+  mkdir -p "$dir" 2>/dev/null || return 0
+  printf '%s %s notify\n' "$state" "$(date +%s)" >"$dir/.$lane.$$" && mv -f "$dir/.$lane.$$" "$dir/$lane"
+  local re_id='"thread-id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]{1,100})"'
+  [[ $in =~ $re_id ]] && id="${BASH_REMATCH[1]}"
+  [ -n "$id" ] || return 0
+  [ "${CC_PARALLEL_AGENT:-}" = codex ] && t="$(codex_transcript "$id")"
+  [ -f "$dir/$lane.session" ] && IFS= read -r old <"$dir/$lane.session"
+  { [ "$old" = "$id" ] && [ -z "$t" ]; } || { printf '%s\n%s\n' "$id" "$t" >"$dir/.$lane.session.$$" && mv -f "$dir/.$lane.session.$$" "$dir/$lane.session"; }
+  return 0
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1245,8 +1352,8 @@ lane_free() { # lane -> 0 when a plan may start on it now; otherwise 1 and why o
   compgen -G "$RELAY/inbox/$1-*.txt" >/dev/null && { echo "lane $1 has a launch or relay waiting in the inbox"; return 1; }
   [ -f "$STATUS/$1.done" ] && return 0   # its task landed: a launch --after-done replaces it
   lane_stopped "$1" && { echo "lane $1 is stopped (a STOP waits for a ruling)"; return 1; }
-  if is_cc_name "$(lane_cmd "$1")"; then
-    [ -f "$STATUS/$1" ] && read -r st _ <"$STATUS/$1"; echo "lane $1 is running Claude Code (${st:-busy}) and has not run cc-parallel done"; return 1
+  if lane_runs_agent "$1"; then
+    [ -f "$STATUS/$1" ] && read -r st _ <"$STATUS/$1"; echo "lane $1 is running $(agent_label "$(lane_agent "$1")") (${st:-busy}) and has not run cc-parallel done"; return 1
   fi
   return 0
 }
@@ -1257,8 +1364,10 @@ plan_check() { # code -> prints every problem; 0 when none
     n=$((n + 1))
     is_lane "$l" || { echo "line $n: no lane $l (lanes: $LANES)"; bad=1; }
     [[ $f =~ ^[A-Za-z0-9_.-]+$ ]] && [ -f "$d/$f" ] || { echo "line $n: sprint file '$f' is not in $d"; bad=1; }
-    case " $MODELS auto " in *" $m "*) ;; *) echo "line $n: model '$m' is not auto or one of: $MODELS"; bad=1 ;; esac
-    case " $MODELS auto " in *" $m "*) pick_model "$d/$f" "$m" || { echo "line $n: $PICK_WHY"; bad=1; } ;; esac
+    case " $(lane_models "$l") auto " in
+      *" $m "*) agent_pick "$(lane_agent "$l")" "$d/$f" "$m" || { echo "line $n: $PICK_WHY"; bad=1; } ;;
+      *) echo "line $n: model '$m' is not auto or one of: $(lane_models "$l")"; bad=1 ;;
+    esac
     [[ $mo =~ ^(task|sprint|ground|resume)$ ]] || { echo "line $n: mode '$mo' is not task, sprint, ground or resume"; bad=1; }
     [ "$t" != - ] || { echo "line $n: no touch= globs (say which files the sprint may change)"; bad=1; }
     if [ -f "$PROMPT_DIR/$f" ] && [ -f "$d/$f" ] && ! cmp -s "$PROMPT_DIR/$f" "$d/$f"; then echo "line $n: $PROMPT_DIR/$f exists and differs"; bad=1; fi
@@ -1633,6 +1742,8 @@ cmd_status() {
     note="${note:0:33}"   # padded by characters, not bytes: a label holds "·"
     printf '%-6s %-14s %-6s %-10s %s%*s %s\n' "$l" "$st" "$age" "${cmd:--}" "$note" $(( 34 - ${#note} )) '' "$(lane_dir "$l")"
   done
+  local others=""; for l in $LANES; do [ "$(lane_agent "$l")" = claude ] || others="$others $l $(lane_agent "$l"),"; done
+  [ -z "$others" ] || echo "agents: Claude Code, except${others%,}"
   echo
   status_metrics "$now_s"
   status_budget
@@ -1743,6 +1854,15 @@ cmd_doctor() {
     v="$(run_timeout 15 "$CLAUDE_BIN" --version </dev/null 2>/dev/null | head -n 1)"
     d_ok "Claude Code at $cs${v:+ ($v)}"
   else d_fail "Claude Code ($CLAUDE_BIN) is not on PATH"; fi
+  local l ag agents=""; for l in $LANES; do ag="$(lane_agent "$l")"; [ "$ag" = claude ] || case " $agents " in *" $ag "*) ;; *) agents="$agents $ag" ;; esac; done
+  for ag in $agents; do   # every other agent a lane runs: its adapter, its command, its models
+    if ! agent_ok "$ag"; then d_fail "agent '$ag' (AGENT or AGENT_<lane>) has no adapter: define agent_${ag}_launch (docs/AGENTS.md)"; continue; fi
+    if cs="$(command -v "$(agent_bin "$ag")" 2>/dev/null)"; then
+      v="$(run_timeout 15 "$(agent_bin "$ag")" --version </dev/null 2>/dev/null | head -n 1)"
+      d_ok "$(agent_label "$ag") at $cs${v:+ ($v)}, state from its $(agent_state_src "$ag")"
+    else d_fail "$(agent_label "$ag") ($(agent_bin "$ag")) is not on PATH"; fi
+    case " $(agent_models "$ag") " in *" $(agent_default_model "$ag") "*) ;; *) d_fail "DEFAULT_MODEL_$ag $(agent_default_model "$ag") is not one of MODELS_$ag ($(agent_models "$ag"))" ;; esac
+  done
 
   # Config.
   if [ ! -f "$CONF" ]; then d_warn "no config at $CONF: the defaults apply (cc-parallel init writes one)"
@@ -1751,7 +1871,7 @@ cmd_doctor() {
   if [ -z "$REPO" ]; then d_fail "no REPO set (cc-parallel init --repo PATH)"
   elif ! git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1; then d_fail "REPO $REPO is not a git checkout"
   else d_ok "REPO $REPO"; fi
-  local l ld lt bad=""
+  local ld lt bad=""
   for l in $LANES; do
     ld="$(lane_dir "$l")"
     if [ ! -d "$ld" ]; then d_fail "lane $l: $ld does not exist (cc-parallel init makes it)"; bad=1; continue; fi
@@ -1805,7 +1925,7 @@ cmd_doctor() {
       END { keep[root] = 1; do { ch = 0; for (i = 1; i <= NR; i++) if (!(pid[i] in keep) && (par[i] in keep)) { keep[pid[i]] = 1; ch = 1 } } while (ch)
             for (i = 1; i <= NR; i++) if ((pid[i] in keep) && index(line[i], " hook working\"")) { print line[i]; exit } }' <<<"$procs")"
     if [ -z "$args" ]; then
-      is_cc_name "$(lane_cmd "$l")" && d_warn "lane $l runs Claude Code without cc-parallel's hooks (started by hand?): its state will not update"
+      [ "$(lane_agent "$l")" = claude ] && is_cc_name "$(lane_cmd "$l")" && d_warn "lane $l runs Claude Code without cc-parallel's hooks (started by hand?): its state will not update"
       continue
     fi
     hp="$(sed -n 's/.*"command":"\(.*\) hook working".*/\1/p' <<<"$args" | head -n 1)"; hp="${hp%%\"*}"; hp="${hp//\\/}"
@@ -2227,11 +2347,12 @@ cmd_send() {
 }
 cmd_queue() {
   local dm="$DEFAULT_MODEL"; [ -n "$MODEL_TAGS" ] && dm=auto   # with tags, the relay's launch picks by the file's tag
+  is_lane "${1:-}" && [ "$(lane_agent "$1")" != claude ] && dm="$(lane_default_model "$1")"   # another agent: its own default
   local lane="${1:-}" file="${2:-}" model="${3:-$dm}" mode="${4:-$DEFAULT_MODE}" ex=""
   local a; for a in "$@"; do case "$a" in --exit) ex="exit" ;; --after-done) ex="next" ;; esac; done
   case "$model" in --exit|--after-done) model="$dm" ;; esac; case "$mode" in --exit|--after-done) mode="$DEFAULT_MODE" ;; esac
   is_lane "$lane" && [ -f "$PROMPT_DIR/$file" ] || die "queue: usage: cc-parallel queue <lane> <file in $PROMPT_DIR> [model] [mode] [--exit | --after-done]"
-  pick_model "$PROMPT_DIR/$file" "$model" || die "queue: not queued: $PICK_WHY"
+  agent_pick "$(lane_agent "$lane")" "$PROMPT_DIR/$file" "$model" || die "queue: not queued: $PICK_WHY"
   local line; line="$file $model $mode $(sha8 "$PROMPT_DIR/$file") $ex"
   inbox_put "$lane" launch "${line% }" >/dev/null || die "queue: could not write to $RELAY/inbox"
   case "$ex" in exit) ex=", exit first" ;; next) ex=", after the lane's current task runs cc-parallel done" ;; esac
@@ -2249,7 +2370,7 @@ cmd_relay() {
   local LOG="$RELAY/log/relay.log"
   log() { printf '%s %s\n' "$(now)" "$*" >>"$LOG"; }
   pane_cmd() { lane_cmd "$1"; }
-  is_cc() { is_cc_name "$(lane_cmd "$1")"; }
+  is_cc() { lane_runs_agent "$1"; }   # the lane's agent (Claude Code unless AGENT says otherwise) is in front
   is_shell() { case "$(pane_cmd "$1")" in bash|zsh|sh|fish) return 0 ;; *) return 1 ;; esac; }
   has_win() { [ -n "$(win "$1")" ]; }
   # Out of the inbox for good: a name already taken in sent/ or rejected/ gets a suffix rather than leaving the file
@@ -2284,10 +2405,10 @@ cmd_relay() {
   }
   unmode() { # a pane in copy mode (scrolled back in the wall) would read typed keys as scroll commands; leave it first
     local w="$1"; [ "$(tmux display-message -p -t "$w" '#{pane_in_mode}' 2>/dev/null)" = 1 ] && tmux send-keys -t "$w" -X cancel && log "COPY-MODE left in $w before typing"; return 0; }
-  exit_dialog() { local w; w="$(win "$1")" || return 1
+  exit_dialog() { local w; [ "$(lane_agent "$1")" = claude ] && w="$(win "$1")" || return 1
     tmux capture-pane -p -t "$w" -S -15 2>/dev/null | grep -q 'Exit and stop tasks' &&
       tmux capture-pane -p -t "$w" -S -15 2>/dev/null | grep -q 'Enter to confirm'; }
-  feedback_prompt() { local w; w="$(win "$1")" || return 1   # Claude Code's exit-time question about an unsent feedback draft
+  feedback_prompt() { local w; [ "$(lane_agent "$1")" = claude ] && w="$(win "$1")" || return 1   # Claude Code's exit-time question about an unsent feedback draft
     tmux capture-pane -p -t "$w" -S -15 2>/dev/null | grep -q 'unsent feedback draft' &&
       tmux capture-pane -p -t "$w" -S -15 2>/dev/null | grep -q 'Esc to discard and exit'; }
   type_line() { local w; w="$(win "$1")" || return 1; unmode "$w"; tmux send-keys -t "$w" -l -- "$2" && sleep 0.7 && tmux send-keys -t "$w" Enter; }
@@ -2299,6 +2420,36 @@ cmd_relay() {
       out="$RELAY/panes/.$l.tmp"
       { printf 'lane %s · %s · pane: %s\n\n' "$l" "$(now)" "$(pane_cmd "$l")"
         tmux capture-pane -p -J -t "$(win "$l")" -S -200; } >"$out" 2>/dev/null && mv -f -- "$out" "$RELAY/panes/$l.txt"
+    done
+  }
+
+  # Pane-read state, for a lane whose agent has no hooks (AGENT_STATE_<a>=pane): its screen changed since the last poll
+  # means working, still for AGENT_IDLE_SECS means idle, and the agent gone from the pane means ended. Only a lane with
+  # a state file (one cc-parallel launched or restored) is read, and a state its agent wrote itself (notify) stands
+  # until the screen changes again. Claude Code lanes are never read this way: their hooks say.
+  declare -A PANE_SUM=() PANE_AT=()
+  pane_state() { printf '%s %s pane\n' "$2" "$(date +%s)" >"$STATUS/.$1.pane.$$" && mv -f -- "$STATUS/.$1.pane.$$" "$STATUS/$1"; }
+  watch_panes() {
+    local l a st ts src sum t
+    for l in $LANES; do
+      a="$(lane_agent "$l")"; [ "$(agent_state_src "$a")" = pane ] || continue
+      [ -f "$STATUS/$l" ] && has_win "$l" || continue
+      read -r st ts src _ <"$STATUS/$l"; t="$(date +%s)"
+      if ! is_cc "$l"; then
+        unset "PANE_SUM[$l]" "PANE_AT[$l]"
+        case "$st" in working|idle|waiting) pane_state "$l" ended ;; esac
+        continue
+      fi
+      sum="$(tmux capture-pane -p -t "$(win "$l")" 2>/dev/null | cksum)"
+      if [ "${PANE_SUM[$l]:-}" != "$sum" ]; then
+        [ -z "${PANE_SUM[$l]:-}" ] && [ "$st" != starting ] && { PANE_SUM[$l]="$sum"; PANE_AT[$l]="$t"; continue; }  # first sight: no change yet
+        PANE_SUM[$l]="$sum"; PANE_AT[$l]="$t"
+        # The agent said idle itself (notify) since the last poll: this change is its turn's last output, not new work.
+        [ "$src" = notify ] && [ "$st" != working ] && [[ $ts =~ ^[0-9]+$ ]] && [ $(( t - ts )) -le $(( POLL + 2 )) ] && continue
+        [ "$st" = working ] || pane_state "$l" working   # a resumed session redraws: .restored stays until a relay or launch
+      elif [ "$st" = working ] && [ $(( t - ${PANE_AT[$l]:-$t} )) -ge "$AGENT_IDLE_SECS" ]; then
+        pane_state "$l" idle
+      fi
     done
   }
 
@@ -2346,12 +2497,13 @@ cmd_relay() {
         [ -e "$e" ] || break; e="${e##*/}"; [[ "$e" < "$f" ]] || break
         [ -e "$RELAY/inbox/.exit-sent-$e" ] && { hold "$f" "waits for $e, queued earlier for lane $lane, to start its session"; return; }
       done
+      local an; an="$(agent_label "$(lane_agent "$lane")")"
       if ! is_cc "$lane"; then
-        # Just launched (by this relay, or `starting` in its state): Claude Code is on its way; say so, not "bash".
+        # Just launched (by this relay, or `starting` in its state): the agent is on its way; say so, not "bash".
         local st="" ts=""; [ -f "$STATUS/$lane" ] && read -r st ts _ <"$STATUS/$lane"; [ "$st" = starting ] || ts=""
         [ -n "${LAUNCHED[$lane]:-}" ] && { [ -z "$ts" ] || [ "${LAUNCHED[$lane]}" -gt "$ts" ]; } && ts="${LAUNCHED[$lane]}"
-        if [[ $ts =~ ^[0-9]+$ ]] && [ $(( $(date +%s) - ts )) -lt 120 ]; then hold "$f" "lane $lane is starting Claude Code"; return; fi
-        hold "$f" "lane $lane is at '$(pane_cmd "$lane")', not Claude Code"; return
+        if [[ $ts =~ ^[0-9]+$ ]] && [ $(( $(date +%s) - ts )) -lt 120 ]; then hold "$f" "lane $lane is starting $an"; return; fi
+        hold "$f" "lane $lane is at '$(pane_cmd "$lane")', not $an"; return
       fi
       feedback_prompt "$lane" && { hold "$f" "lane $lane is at Claude Code's feedback-draft prompt: not typed (Enter there would send the draft)"; return; }
       local text="$RELAY_TEXT"; text="${text//\{path\}/$PROMPT_DIR/$file}"; text="${text//\{file\}/$file}"; text="${text//\{sha8\}/$s8}"
@@ -2363,7 +2515,7 @@ cmd_relay() {
     local file model mode s8 ex extra
     read -r file model mode s8 ex extra <<<"$line"
     [[ "$file" =~ ^[A-Za-z0-9_.-]+$ ]] || { reject "$f" "bad file name"; return; }
-    case " $MODELS auto " in *" $model "*) ;; *) reject "$f" "model must be auto or one of: $MODELS"; return ;; esac
+    case " $(lane_models "$lane") auto " in *" $model "*) ;; *) reject "$f" "model must be auto or one of: $(lane_models "$lane")"; return ;; esac
     [[ "$mode" =~ ^(task|sprint|ground|resume)$ ]] || { reject "$f" "bad mode"; return; }
     [[ "$s8" =~ ^[0-9a-f]{8}$ ]] || { reject "$f" "4th field must be the file's sha8"; return; }
     { [ -z "$ex" ] || [ "$ex" = exit ] || [ "$ex" = next ]; } && [ -z "$extra" ] || { reject "$f" "5th field must be empty, exit or next"; return; }
@@ -2371,7 +2523,7 @@ cmd_relay() {
       local flag=""; case "$ex" in exit) flag=" --exit" ;; next) flag=" --after-done" ;; esac
       stale "$f" "$file" "$s8" "cc-parallel queue $lane $file $model $mode$flag"; return
     fi
-    pick_model "$PROMPT_DIR/$file" "$model" || { reject "$f" "$PICK_WHY"; return; }   # MODEL_FLOOR refuses, or no such model
+    agent_pick "$(lane_agent "$lane")" "$PROMPT_DIR/$file" "$model" || { reject "$f" "$PICK_WHY"; return; }   # MODEL_FLOOR refuses, or no such model
     # A lane's launches go in the order they were queued: none starts, arms or sends /exit while an earlier one for
     # the same lane still waits. The relay walks the inbox once per poll, so without this a `done` that lands after
     # it held the first of a chain but before it reached the second would start the second first.
@@ -2403,14 +2555,15 @@ cmd_relay() {
         # send it. Checked before /exit is typed, because a typed line at this prompt ends in Enter.
         tmux send-keys -t "$(win "$lane")" Escape && hold "$f" "answered the feedback-draft prompt in $lane (Esc: discard and exit)"
       elif { [ "$ex" = exit ] || [ "$ex" = next ]; } && [ ! -e "$RELAY/inbox/.exit-sent-$f" ]; then
-        unmode "$(win "$lane")"; tmux send-keys -t "$(win "$lane")" C-u; type_line "$lane" "/exit"; : >"$RELAY/inbox/.exit-sent-$f"; log "EXIT sent to $lane for $f"
+        local xl; xl="$(agent_exit_line "$(lane_agent "$lane")")"
+        unmode "$(win "$lane")"; tmux send-keys -t "$(win "$lane")" C-u; type_line "$lane" "$xl"; : >"$RELAY/inbox/.exit-sent-$f"; log "EXIT sent to $lane for $f"
       elif [ -e "$RELAY/inbox/.exit-sent-$f" ] && exit_dialog "$lane"; then
         # Claude Code asks before exiting when background work (a shell, a scheduled wake-up) is still running.
         # The lane has run `done` (or was told to exit), so its background work is finished business: choose
         # "1. Exit and stop tasks". Only this exact dialog is answered, and only after our own /exit.
         tmux send-keys -t "$(win "$lane")" 1 && hold "$f" "answered the exit dialog in $lane (exit and stop tasks)"
       fi
-      hold "$f" "lane $lane still running Claude Code"; return
+      hold "$f" "lane $lane still running $(agent_label "$(lane_agent "$lane")")"; return
     fi
     is_shell "$lane" || { hold "$f" "lane $lane is at '$(pane_cmd "$lane")'"; return; }
     type_line "$lane" "$(printf '%q' "$SELF") launch $lane $file $model $mode" && { sent "$f" "launched $lane $file $model $mode"; LAUNCHED[$lane]="$(date +%s)"; LAST_LAUNCH="${LAUNCHED[$lane]}"; }
@@ -2459,6 +2612,7 @@ cmd_relay() {
     fi
     tick="$t"
     [ $((n % 6)) -eq 0 ] && snapshot
+    watch_panes
     watch_states
     if [ -n "$HOLD_FILE" ] || pressure_on; then   # logged once per change; not passed to ON_CHANGE (that hook is per lane)
       if machine_hold; then ms="HOLD${HOLD_WHY:+: $HOLD_WHY}"; else ms=FREE; fi
@@ -2997,8 +3151,9 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          recreate resumes that lane's last Claude Code session (RESTORE_SESSIONS)
   cc-parallel restore LANE               resume a lane's last Claude Code session (claude --resume) in this terminal
   cc-parallel wall [LANE...] [--rebuild] every lane (or the ones named) tiled on one screen
-  cc-parallel launch LANE FILE [MODEL] [MODE]   start Claude Code in a lane on a file from PROMPT_DIR (MODEL auto, the
-                                         default: by the file's "**Tags:**" line through MODEL_TAGS; MODEL_FLOOR holds)
+  cc-parallel launch LANE FILE [MODEL] [MODE]   start the lane's agent (Claude Code unless AGENT_<lane> says) on a file from
+                                         PROMPT_DIR (MODEL auto, the default: by the file's "**Tags:**" line through
+                                         MODEL_TAGS; MODEL_FLOOR holds; another agent's auto is its DEFAULT_MODEL_<agent>)
   cc-parallel model FILE [MODEL]         which model a launch of FILE would run, and why (docs/MODELS.md)
   cc-parallel status                     each lane's state and task, the relay, the hold, what waits in the inbox
                                          and why, recent rejects and the wake (read-only)
