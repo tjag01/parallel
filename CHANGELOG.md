@@ -2,6 +2,27 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.21 (15 Dec 2026)
+
+- **The relay sees Claude Code in a lane `up` resumed.** After a reboot, `up` resumes each lane's session as the
+  window's command, under a wrapper shell that gives the lane a shell when the session ends. tmux names a pane after
+  its foreground group's leader, which is that shell, so the relay read the lane as `bash`: every relay line was
+  held as "not Claude Code" for good, and a launch was typed into the resumed session as a message. The relay,
+  `status`, `doctor` and plans now look at the pane's whole foreground group: a process named as in `CC_PROCS`
+  there means Claude Code is running.
+- **A launch replaces a resumed session nobody has used.** A launch with no `exit`, queued for a lane whose session
+  `up` resumed and that has had no prompt or relay since, ends that session (`/exit`) and starts a fresh one with
+  its prompt (`RESTORED <lane>` in the log). Before, it waited behind the resumed session (or, with the bug above,
+  was typed into it).
+- **A relay waits for an earlier launch for its lane**, so it reaches the session that launch starts, not the one
+  being replaced.
+- **Long holds are logged.** An inbox file held `HELD_WARN_MIN` minutes (15) since it was queued gets one
+  `WARN HELD <file> for N min` line, with the reason; its `SENT` line says what it was held for.
+- `up` no longer takes a relay that died but was never reaped (a zombie, which still answers `kill -0`) for a
+  running one, so it starts a new relay.
+- Smoke test: a reboot (tmux server killed, `up`), a relay to a resumed lane, a launch with no `exit` and a relay
+  after it.
+
 ## 0.2.20 (14 Dec 2026)
 
 - **A chain runs in the order it was queued, always.** The relay walks the inbox once per poll. When it held the first
