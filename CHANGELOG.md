@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.23 (15 Dec 2026)
+## 0.2.24 (15 Dec 2026)
 
 - **Conflict radar: see two lanes editing the same files before the merge.** Every `CONFLICT_EVERY` (6) polls the
   relay lists each lane's changed files (its commits since the merge-base with `main`, or `origin/HEAD` when that is
@@ -13,6 +13,20 @@ Earlier versions are described in their commit messages (`git log`).
   lane's list is read from git again only after its hooks ran, its HEAD or the base moved, or 10 minutes passed, and
   git is only read (`GIT_OPTIONAL_LOCKS=0`, no fetch). STOP and wake signal files never count; `CONFLICT_IGNORE` drops
   others. `CONFLICT_RADAR="off"` turns it off. docs/RELAY.md.
+
+## 0.2.23 (15 Dec 2026)
+
+- **Models per task, by tag.** A task file's `**Tags:** docs, small` line (first 12 lines) picks its model through
+  `MODEL_TAGS` (`docs=sonnet tests=sonnet`) when the launch names `auto`: `launch`'s default, and `queue`'s while
+  `MODEL_TAGS` is set; plan lines may name it too. A named model wins over the tag. `cc-parallel model FILE` says
+  what would run and why.
+- **`MODEL_FLOOR`.** No model ranked below it in `MODEL_RANK` (`haiku sonnet opus fable`) runs: not from a tag, by
+  hand, in a plan, on restore, or as `PLAN_MODEL`. A model `MODEL_RANK` does not name counts as below.
+  `MODEL_FLOOR_ACTION=raise` (default) runs the floor instead and says so; `refuse` launches nothing (the relay
+  rejects it, `plan check` refuses the plan). `doctor` checks the floor and every tag against it.
+- **The record by tag.** `sprints.log` lines end with the task's tag; `status` shows each tag's tasks by the model
+  that ran them (ran, done, stop, landing rate, time and tokens per landed task) and marks the better one.
+  docs/MODELS.md.
 
 ## 0.2.22 (15 Dec 2026)
 
