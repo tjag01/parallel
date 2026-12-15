@@ -66,7 +66,8 @@ One bash script (`cc-parallel`), tmux and git. No daemon, no account, no network
   lane's model, hooks and `CLAUDE_FLAGS`, and sends nothing: a paused sprint waits exactly where it stopped. A lane
   whose task ran `done`, whose session was ended with `/exit`, or whose transcript is gone comes back at a shell, as
   every lane does while `HOLD_FILE` says anything but `FREE`, and `up` says why. `cc-parallel up --no-restore` (or `RESTORE_SESSIONS="off"`) skips it; `cc-parallel restore B` resumes
-  lane B's session by hand from that lane's shell.
+  lane B's session by hand from that lane's shell. A launch queued for a lane whose resumed session nobody has given
+  work to yet ends that session and starts a fresh one; a relay line goes into it as into any running session.
 - **Kickoff templates:** `task`, `sprint`, `ground` (read-only investigation) and `resume`. Each is a text file you
   can edit, sent as the session's first prompt.
 
@@ -218,7 +219,7 @@ change:
 | `REMOTE_CONTROL` | `off` | `on` connects each lane's Claude Code session to Remote Control as `<SESSION>-<lane>` (e.g. `parallel-A`), so a lane can list and message a supervisor on claude.ai, the Claude app, a cloud session or another computer. Without it a lane sees only sessions on this machine. Needs a claude.ai sign-in; see [docs/SUPERVISOR.md](docs/SUPERVISOR.md#8-reaching-a-supervisor-on-another-device). |
 | `LAUNCH_SETTINGS_EXTRA` | empty | JSON object members, without the braces, put first in the `--settings` each launch passes, e.g. `'"enabledPlugins":{"some-plugin@marketplace":false}'` to turn a plugin off for lanes only. Empty: the settings are only the hooks. |
 | `ON_CHANGE` | empty | A command to run when a lane turns idle or waiting. `init` writes an example for your system: `notify-send` on Linux, `osascript` on macOS, a beep on WSL. |
-| `CC_PROCS` | `claude` and a version number | What tmux calls a pane while Claude Code runs in it (globs). The relay types into a lane only when its pane matches. |
+| `CC_PROCS` | `claude` and a version number | What Claude Code's process is called (globs). The relay types into a lane only when its pane's command, or a process in the pane's foreground group, matches. |
 | `PLAN_MAX_LANES` | `8` | A plan may use at most this many lanes. |
 | `PLAN_MODEL` | `opus` | The model of a plan's planner round (`plan new`) and closing round (`plan close`). |
 | `PLAN_TIMEOUT` | `1800` | Seconds before a planner or closing round is stopped. |
@@ -226,7 +227,8 @@ change:
 | `METRICS_DAYS` | `30` | `status` counts the sprints that ended in the last N days. |
 | `BUDGET_TOKENS`, `BUDGET_USD`, `BUDGET_DAY_TOKENS`, `BUDGET_DAY_USD` | empty | Spend caps: a lane's current task, and the lane over any 24 h, in tokens (fresh input + cache writes + output) or estimated dollars (at `PRICE_<model>`). `NAME_<lane>` sets one lane's. A lane over a cap gets no launch or relay until `cc-parallel budget lift`, and the wake a `CAP` event. A plan's cap is a `budget tokens=... usd=...` line in its `plan.md`. See [docs/BUDGETS.md](docs/BUDGETS.md). |
 | `BUDGET_ACTION` | `hold` | `block`: a capped lane's hooks also refuse its tool calls, so its turn winds down. |
-| `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. |
+| `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. A launch queued for a resumed session nobody has given work to replaces it with a fresh session. |
+| `HELD_WARN_MIN` | 15 | The relay logs one `WARN HELD` line for an inbox file it has held this many minutes. `0`: no warning. |
 | `LANE_DIR_<X>` | — | Put one lane anywhere. |
 | `GC_GLOBS` | empty | Build caches the relay may remove, as globs under each lane, e.g. `target/*-scratch/clone/target`. It runs after a lane says done, and whenever free disk falls below `GC_MIN_FREE_GB` (100). It never touches a lane's current task, anything used in the last `GC_MIN_AGE_MIN` (60) minutes, or a lane's own `target/`. `cc-parallel gc --dry-run` shows what it would remove. |
 | `HOLD_FILE` | empty | A file that another program owns, whose first line says `HOLD` or `FREE`. While it says anything but `FREE` (or is missing or empty), the relay starts no launch, `ground` included, and sends no `/exit` for one: launch records wait in the inbox and go on the first poll after it says `FREE`. **Every launch held during a hold then goes in that one poll, so lanes start together.** Relay lines still go, so a pause note reaches a lane during a hold. The relay reads it every poll, never writes it, and logs `MACHINE HOLD` / `MACHINE FREE` at each change (logged only, never passed to `ON_CHANGE`). A hand-typed `cc-parallel launch` is not held. Empty: no gate. Restart the relay after setting it. |
