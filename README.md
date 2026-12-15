@@ -53,6 +53,9 @@ Lanes run Claude Code by default. A lane can run **OpenAI Codex CLI** or **Googl
     Code process: is the `cc-parallel` they call still there?), the relay (alive, same version, polling), the inbox
     (half-made files, stale markers, launches waiting over an hour), the hold file and the wake. It only reads,
     prints no command line from the config, and exits 1 when a check fails.
+  - Every status line (each lane's, the relay window's and a wall's) starts in the bottom-left corner with
+    `PARALLEL v<version>`, the version the running relay is on. When the relay runs an older version than the one
+    installed, the badge turns red and says which version is installed, so a relay that still needs a restart shows.
   - Each lane's tmux status line shows the lane as a chip, then its state, model, sprint and how long it has run:
     green `● working`, amber `● waiting`, red `■ STOP` when the lane has written a stop file (`STOP_GLOB`) since its
     last launch or relay, blue `✓ done` once it ran `cc-parallel done`, grey `○ ended`. The state is always written
