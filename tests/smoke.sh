@@ -139,8 +139,9 @@ CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$XDG_STATE_HOME/cc-parallel/status" "$CCP
 wait_for "grep -q 'EXIT sent to A for A-.*t7\|EXIT sent to A' '$RL' && ls '$XDG_STATE_HOME/cc-parallel/relay/inbox'/.exit-sent-* >/dev/null 2>&1" 40
 printf '# T7 · rewritten once armed, v2\n' >"$HOME/Downloads/t7.md"
 check "an armed launch whose file was rewritten is rejected" wait_for "grep -q 'REJECT A-.*t7.md changed after it was queued' '$RL'"
-check "its armed and exit-sent markers leave the inbox" bash -c "! ls '$XDG_STATE_HOME/cc-parallel/relay/inbox'/.armed-* '$XDG_STATE_HOME/cc-parallel/relay/inbox'/.exit-sent-* 2>/dev/null"
-check "the done marker it consumed is restored" test -e "$XDG_STATE_HOME/cc-parallel/status/A.done"
+# reject() logs REJECT first, then moves the markers and puts the done marker back: wait for those, as a slow machine (WSL) may not be there yet
+check "its armed and exit-sent markers leave the inbox" wait_for "! ls '$XDG_STATE_HOME/cc-parallel/relay/inbox'/.armed-* '$XDG_STATE_HOME/cc-parallel/relay/inbox'/.exit-sent-* >/dev/null 2>&1" 20
+check "the done marker it consumed is restored" wait_for "[ -e '$XDG_STATE_HOME/cc-parallel/status/A.done' ]" 20
 rm -f "$HOME/stuck-A"
 "$CCP" queue A t7.md opus task --after-done >/dev/null
 check "the re-queued follow-on starts without a second done" wait_for "grep -q 'T7 · lane A' '$HOME/claude-args-A' 2>/dev/null" 80
