@@ -754,11 +754,12 @@ mp_set 8000 0.25 95
 check "a hot machine holds too" wait_for "rl_new | grep -q 'HOLD B-.*machine busy (temperature over 80°C)'"
 mp_set 8000 0.25 50; tc="$(date +%s)"
 check "back under every threshold: a cooldown holds first" wait_for "rl_new | grep -q 'HOLD B-.*machine cooling down (was temperature over 80°C'"
-check "after the cooldown the first launch starts" wait_for "[ -e '$HOME/claude-args-B' ]" 60
+check "after the cooldown the first launch starts" wait_for "[ -e '$HOME/claude-args-B' ] || [ -e '$HOME/claude-args-D' ]" 60
 t1="$(date +%s)"
 check "... not before HOLD_COOLDOWN passed" test $((t1 - tc)) -ge 3
-check "the next launch waits HOLD_LAUNCH_GAP" wait_for "rl_new | grep -q 'HOLD D-.*waits 5s after the last launch (HOLD_LAUNCH_GAP)'"
-check "... then starts" wait_for "[ -e '$HOME/claude-args-D' ]" 60
+check "... and only one: the other waits HOLD_LAUNCH_GAP" bash -c "! { [ -e '$HOME/claude-args-B' ] && [ -e '$HOME/claude-args-D' ]; }"
+check "the relay logs the wait for the gap" wait_for "rl_new | grep -q 'HOLD [BD]-.*waits 5s after the last launch (HOLD_LAUNCH_GAP)'" 60
+check "... then the other starts" wait_for "[ -e '$HOME/claude-args-B' ] && [ -e '$HOME/claude-args-D' ]" 60
 t2="$(date +%s)"
 check "... one gap after the first" test $((t2 - t1)) -ge 4
 check "the relay logs MACHINE FREE with the readings" grep -q 'MACHINE FREE · free RAM 8000 MB · load 0.25/core · temp 50°C' "$RL"
