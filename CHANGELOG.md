@@ -2,6 +2,15 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.22 (15 Dec 2026)
+
+- **The version is always in the bottom-left corner.** Every status line (each lane's, the relay window's and a
+  wall's) starts with `PARALLEL v<version>`: the version the running relay is on, which the relay now writes to
+  `relay/log/relay.version` when it starts (an older relay's version is read from its `START` log line). When it
+  differs from the installed cc-parallel the badge turns red and reads `installed v<new>: restart relay`. With no
+  relay running it shows the installed version.
+- Smoke test: the badge on a lane, the relay window and a wall, and a relay on an older version.
+
 ## 0.2.21 (15 Dec 2026)
 
 - **The relay sees Claude Code in a lane `up` resumed.** After a reboot, `up` resumes each lane's session as the
