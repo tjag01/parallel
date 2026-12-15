@@ -56,6 +56,11 @@ One bash script (`cc-parallel`), tmux and git. No daemon, no account, no network
     dark terminals; without a UTF-8 locale the marks are plain ASCII. `cc-parallel statusbar` applies it to open
     windows and walls; `up` and `wall` run it.
   - `ON_CHANGE` runs a command whenever a lane turns idle or waiting, for example a desktop notification.
+- **Conflict radar:** once a minute the relay checks which files each lane has changed (its branch since `main`, plus
+  uncommitted and untracked files). When two lanes have changed the same file, `status` lists the pair and the files,
+  the wall shows `⇄ B` on each lane's title and counts the overlaps, `relay.log` records it, and the wake gets a
+  `CONFLICT` event, so you can re-plan before the merge hurts. `cc-parallel conflicts --now` checks on demand. It only
+  reads git, and reads a lane again only after its hooks ran. See [docs/RELAY.md](docs/RELAY.md#the-conflict-radar).
 - **The relay:** a watcher that reads one-line files from an inbox and either types a fixed, checked sentence into a
   lane's running session ("Read <file> whole (sha256 starts …) and follow it.") or launches a task in a free lane.
   It never executes what a file says, and every file is checked first (see [docs/RELAY.md](docs/RELAY.md)). This is
@@ -216,6 +221,9 @@ change:
 | `PLAN_TIMEOUT` | `1800` | Seconds before a planner or closing round is stopped. |
 | `PLAN_REPORT` | `on` | `on`: when every sprint of a plan has landed, the relay starts its closing round, which writes the plan's report. |
 | `METRICS_DAYS` | `30` | `status` counts the sprints that ended in the last N days. |
+| `CONFLICT_RADAR` | `on` | The relay notes files two lanes have both changed, every `CONFLICT_EVERY` (6) polls, and shows them in `status`, the wall and `relay.log`; with `WAKE_CMD`, a new pair is a `CONFLICT` event (`CONFLICT_WAKE`, on). `off`: it never looks. See [docs/RELAY.md](docs/RELAY.md#the-conflict-radar). |
+| `CONFLICT_BASE` | empty | The ref lanes are measured against. Empty: `main` or `master`, or `origin/HEAD` when that is newer. |
+| `CONFLICT_IGNORE` | empty | Globs of files an overlap never counts, e.g. `"Cargo.lock *.snap"`. |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. |
 | `LANE_DIR_<X>` | — | Put one lane anywhere. |
 | `GC_GLOBS` | empty | Build caches the relay may remove, as globs under each lane, e.g. `target/*-scratch/clone/target`. It runs after a lane says done, and whenever free disk falls below `GC_MIN_FREE_GB` (100). It never touches a lane's current task, anything used in the last `GC_MIN_AGE_MIN` (60) minutes, or a lane's own `target/`. `cc-parallel gc --dry-run` shows what it would remove. |

@@ -676,6 +676,69 @@ rm -rf "$WORK/gone"
 check "doctor fails when a lane's hooks run a cc-parallel that is gone" bash -c "[ $drc = 1 ] && grep -q \"^FAIL  lane D's hooks run $WORK/gone/cc-parallel, which is gone\" '$WORK/doctor-gone.out'"
 tmux send-keys -t parallel:D /exit Enter
 
+# Conflict radar: files two lanes have both changed (a lane's branch since the base, plus uncommitted and untracked
+# files). Its own repo, lanes A B C, state dir and config; conflict-scan is what the relay runs every CONFLICT_EVERY polls.
+CR="$WORK/cr-repo"; git init -q -b main "$CR"; git -C "$CR" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m init
+CRS="$WORK/cr-state"; CRC="$XDG_CONFIG_HOME/cc-parallel/config-cr"
+printf 'REPO=%q\nLANES="A B C"\nSTATE_DIR=%q\nWAKE_CMD=true\nWAKE_LANE_GLOBS=\nWAKE_GLOBAL_GLOBS=\nHOLD_FILE=\n' "$CR" "$CRS" >"$CRC"
+cr() { CC_PARALLEL_CONF="$CRC" "$CCP" "$@"; }
+cr init >/dev/null
+CRL="$CRS/relay/log/relay.log"
+gc_() { git -C "$1" -c user.email=t@example.com -c user.name=t "${@:2}"; }
+cr conflict-scan
+check "radar: lanes with no changes share no file" bash -c "[ -f '$CRS/status/conflicts' ] && [ ! -s '$CRS/status/conflicts' ]"
+cr status >"$WORK/status-cr.out" 2>&1
+check "status: says no two lanes have changed the same file, and names the base" grep -q '^overlaps: none, no two lanes have changed the same file (looked [0-9]*s ago, against main)' "$WORK/status-cr.out"
+echo a >"$CR/shared.txt"                                                          # A: uncommitted, in the main checkout
+echo b >"$CR-lanes/b/shared.txt"; gc_ "$CR-lanes/b" add shared.txt; gc_ "$CR-lanes/b" commit -qm b   # B: committed on its branch
+echo n >"$CR-lanes/b/notes.md"; echo n >"$CR-lanes/c/notes.md"                   # B and C: untracked
+mkdir -p "$CR/target/x-scratch/drafts" "$CR-lanes/c/target/x-scratch/drafts"       # every lane's STOP file is its own
+: >"$CR/target/x-scratch/drafts/STOP_QUESTIONS.md"; : >"$CR-lanes/c/target/x-scratch/drafts/STOP_QUESTIONS.md"
+for l in A B C; do touch "$CRS/status/$l"; done   # as the lanes' hooks do on each tool call: their lists are read again
+cr conflict-scan
+check "radar: a file one lane committed and another changed uncommitted is an overlap" grep -qx 'A B shared.txt' "$CRS/status/conflicts"
+check "radar: an untracked file in two lanes is an overlap" grep -qx 'B C notes.md' "$CRS/status/conflicts"
+check "radar: STOP files are never an overlap" bash -c "! grep -q STOP_QUESTIONS '$CRS/status/conflicts'"
+check "radar: the relay log names each new pair and its files" bash -c "grep -q 'CONFLICT A B: 1 file(s) changed in both: shared.txt' '$CRL' && grep -q 'CONFLICT B C: 1 file(s) changed in both: notes.md' '$CRL'"
+check "radar: a new pair is a CONFLICT wake event naming its file list" bash -c "grep -q ' - CONFLICT $CRS/status/conflicts.d/A-B\$' '$CRS/relay/log/wake.log' && grep -qx shared.txt '$CRS/status/conflicts.d/A-B'"
+cr status >"$WORK/status-cr.out" 2>&1
+check "status: lists each pair with its files" bash -c "grep -q '^overlaps: 2 pair(s) of lanes have changed the same files' '$WORK/status-cr.out' && grep -q '^  A and B: 1 file(s): shared.txt' '$WORK/status-cr.out'"
+check "bar: a lane's status line names the lanes it overlaps" bash -c "LC_ALL=C CC_PARALLEL_CONF='$CRC' '$CCP' bar B | grep -q '<> A C'"
+check "bar: the wall counts the overlaps" bash -c "CC_PARALLEL_CONF='$CRC' '$CCP' bar --wall A B C | grep -q '2 overlaps'"
+check "bar: a lane with no overlap shows none" bash -c "! LC_ALL=C CC_PARALLEL_CONF='$CRC' '$CCP' bar A | grep -q '<> B C'"
+n_ev="$(grep -c CONFLICT "$CRS/relay/log/wake.log")"; n_log="$(grep -c CONFLICT "$CRL")"
+cr conflict-scan
+check "radar: an unchanged overlap is logged and woken once, not on every look" bash -c "[ \"\$(grep -c CONFLICT '$CRS/relay/log/wake.log')\" = $n_ev ] && [ \"\$(grep -c CONFLICT '$CRL')\" = $n_log ]"
+echo z >"$CR/z.txt"; echo z >"$CR-lanes/b/z.txt"; touch "$CRS/status/A"   # the hooks ran in lane A
+cr conflict-scan
+check "radar: a pair that grows is logged again, with no second wake" bash -c "grep -q 'CONFLICT A B: now 2 file(s) changed in both: shared.txt, z.txt' '$CRL' && [ \"\$(grep -c CONFLICT '$CRS/relay/log/wake.log')\" = $n_ev ]"
+cp "$CRS/status/conflicts" "$WORK/cr-before"; echo q >"$CR-lanes/c/shared.txt"; touch "$CRS/status/C"
+cr conflicts --now >"$WORK/cr-now.out" 2>&1
+check "conflicts --now reads git afresh" grep -q '^  A and C: 1 file(s): shared.txt' "$WORK/cr-now.out"
+check "conflicts --now writes nothing" cmp -s "$CRS/status/conflicts" "$WORK/cr-before"
+rm -f "$CR-lanes/c/shared.txt"
+printf 'CONFLICT_IGNORE="notes.md"\n' >>"$CRC"
+cr conflict-scan
+check "radar: CONFLICT_IGNORE drops a file, and the pair it made clears" bash -c "! grep -q notes.md '$CRS/status/conflicts' && grep -q 'CONFLICT-CLEAR B C' '$CRL' && [ ! -e '$CRS/status/conflicts.d/B-C' ]"
+gc_ "$CR" add shared.txt z.txt; gc_ "$CR" commit -qm a; touch "$CRS/status/A"    # A lands its change on main
+cr conflict-scan
+check "radar: once a file is in the base, the lane that landed it no longer counts it" bash -c "grep -q 'CONFLICT-CLEAR A B' '$CRL' && [ ! -s '$CRS/status/conflicts' ]"
+gc_ "$CR" merge -q --no-edit parallel/b >/dev/null 2>&1; gc_ "$CR" checkout -q --theirs shared.txt 2>/dev/null; gc_ "$CR" commit -qam merge 2>/dev/null
+echo b2 >"$CR/notes2.md"; echo b2 >"$CR-lanes/b/notes2.md"
+cr conflict-scan
+check "radar: a lane merged into main counts only what came after the merge" bash -c "grep -qx 'A B notes2.md' '$CRS/status/conflicts' && ! grep -q 'shared.txt' '$CRS/status/conflicts'"
+CC_PARALLEL_CONF="$CRC" "$CCP" doctor >"$WORK/doctor-cr.out" 2>&1
+check "doctor: names the radar's base" grep -q '^ok    the conflict radar measures each lane against main' "$WORK/doctor-cr.out"
+printf 'CONFLICT_RADAR=off\n' >>"$CRC"; rm -f "$CRS/status/conflicts"; cr conflict-scan
+check "radar: CONFLICT_RADAR=off looks at nothing" test ! -e "$CRS/status/conflicts"
+# The relay looks on its own, every CONFLICT_EVERY polls (here every second poll, a poll a second).
+printf 'CONFLICT_EVERY=2\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"
+kill "$(cat "$XDG_STATE_HOME/cc-parallel/relay/log/relay.pid")" 2>/dev/null; sleep 1; "$CCP" up >/dev/null
+echo r >"$R-lanes/e/radar.txt"; echo r >"$R-lanes/f/radar.txt"; touch "$XDG_STATE_HOME/cc-parallel/status/E" "$XDG_STATE_HOME/cc-parallel/status/F"
+check "relay: notes an overlap on its own and logs it" wait_for "grep -q 'CONFLICT E F: 1 file(s) changed in both: radar.txt' '$RL'" 60
+rm -f "$R-lanes/e/radar.txt" "$R-lanes/f/radar.txt"; touch "$XDG_STATE_HOME/cc-parallel/status/E"
+check "relay: ... and that it cleared" wait_for "grep -q 'CONFLICT-CLEAR E F' '$RL'" 60
+
 check "nothing in the inbox was deleted: every file is in sent/ or rejected/" test "$(ls "$XDG_STATE_HOME/cc-parallel/relay/inbox"/*.txt 2>/dev/null | wc -l)" -eq 0
 
 echo; echo "$pass passed, $fail failed"
