@@ -58,7 +58,7 @@ export PATH="$WORK/bin:$PATH"
 R="$WORK/repo"; git init -q -b main "$R"; git -C "$R" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m init
 
 "$CCP" init --repo "$R" --lanes 6 >/dev/null
-printf 'POLL=1\nCLAUDE_BIN=%q\n' "$WORK/bin/claude" >>"$XDG_CONFIG_HOME/cc-parallel/config"
+printf 'POLL=1\nCLAUDE_BIN=%q\nBUDGET_CHECK=100000\n' "$WORK/bin/claude" >>"$XDG_CONFIG_HOME/cc-parallel/config"   # the main relay checks caps once, at its start
 check "init makes six lanes (one checkout and five worktrees)" test "$(git -C "$R" worktree list | wc -l)" -eq 6
 check "init writes the four kickoff templates" test "$(ls "$XDG_CONFIG_HOME/cc-parallel/kickoff" | wc -l)" -eq 4
 
@@ -540,8 +540,8 @@ check "metrics: the running task's tokens, each message once, from every session
 check "metrics: by model, how many landed" grep -q 'opus: 2 ran, 2 done (100%), 1h30m and 5k output tokens per done' "$WORK/status-met.out"
 check "metrics: status wrote nothing" bash -c "[ -f '$MS/status/A.sprint' ] && [ \"\$(wc -l <'$MS/status/sprints.log')\" -eq 4 ]"
 CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-met" "$CCP" launch A t1.md opus task >/dev/null 2>&1
-check "metrics: launch closes the open task with its tokens" grep -Eq " A M1 opus task left $n0 15 100 3000 1000\$" "$MS/status/sprints.log"
-check "metrics: and opens the new one" grep -q ' T1 opus task$' "$MS/status/A.sprint"
+check "metrics: launch closes the open task with its tokens" grep -Eq " A M1 opus task left $n0 15 100 3000 1000 -\$" "$MS/status/sprints.log"
+check "metrics: and opens the new one" grep -q ' T1 opus task -$' "$MS/status/A.sprint"
 printf '{"session_id":"s-9","transcript_path":"/tmp/s9.jsonl"}' | CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$MS/status" "$CCP" hook working
 printf '{"session_id":"s-9","transcript_path":"/tmp/s9.jsonl"}' | CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$MS/status" "$CCP" hook idle
 check "metrics: the hooks list each session of the task once" test "$(grep -c '^s-9 /tmp/s9.jsonl$' "$MS/status/A.sessions")" -eq 1
@@ -554,10 +554,66 @@ sed "s|^STATE_DIR=.*|STATE_DIR=$FS|" "$XDG_CONFIG_HOME/cc-parallel/config-met" >
 CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-fx" "$CCP" status >"$WORK/status-fx.out" 2>&1
 check "metrics: a real-format transcript counts only its messages' own usage, with its subagents" grep -Eq '^  A .* F1 opus running 1h30m 4k/48k/597$' "$WORK/status-fx.out"
 CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-fx" "$CCP" launch A t1.md opus task >/dev/null 2>&1
-check "metrics: a real-format transcript closes with exact counts" grep -Eq " A F1 opus task left $n0 12 3900 47800 597\$" "$FS/status/sprints.log"
+check "metrics: a real-format transcript closes with exact counts" grep -Eq " A F1 opus task left $n0 12 3900 47800 597 -\$" "$FS/status/sprints.log"
 rm -rf -- "$FX/0b9c7f1e-1111-4a2b-9c3d-000000000001"; printf '%s F2 opus task\n' "$n0" >"$FS/status/A.sprint" && printf 's1 %s\n' "$FX1" >"$FS/status/A.sessions"
 CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-fx" "$CCP" launch A t1.md opus task >/dev/null 2>&1
-check "metrics: a transcript without subagents counts its own messages" grep -Eq " A F2 opus task left $n0 4 1600 31200 407\$" "$FS/status/sprints.log"
+check "metrics: a transcript without subagents counts its own messages" grep -Eq " A F2 opus task left $n0 4 1600 31200 407 -\$" "$FS/status/sprints.log"
+# Models per task: a task's "**Tags:**" line picks its model through MODEL_TAGS; MODEL_FLOOR raises or refuses what
+# ranks below it. Its own state and prompt dir, and a claude that records its arguments.
+MC="$XDG_CONFIG_HOME/cc-parallel/config-models"; MSD="$WORK/models-state"; MP="$WORK/models-prompts"; mkdir -p "$MSD/status" "$MP"
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"$HOME/models-args"\n' >"$WORK/bin/claude-args"; chmod +x "$WORK/bin/claude-args"
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$MC"
+printf 'STATE_DIR=%q\nPROMPT_DIR=%q\nSESSION=no-such-session\nCLAUDE_BIN=%q\nMODELS="opus sonnet fable mystery"\nMODEL_TAGS="docs=sonnet hard=fable"\n' "$MSD" "$MP" "$WORK/bin/claude-args" >>"$MC"
+md() { CC_PARALLEL_CONF="$MC" "$CCP" "$@"; }
+printf '# MD1 · write the docs\n**Tags:** Docs, small\n' >"$MP/md1.md"; printf '# MD2 · the hard part\nTag: hard\n' >"$MP/md2.md"
+printf '# MD3 · untagged\nNo tags here.\n' >"$MP/md3.md"; printf '# MD4 · unmapped\n**Tag:** misc\n' >"$MP/md4.md"
+check "models: a task's Tags line picks its model" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md1.md | grep -qx 'sonnet (tag docs) · tags: docs small · counted under: docs'"
+check "models: the first mapped tag wins, Tag: works too" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md2.md | grep -q '^fable (tag hard)'"
+check "models: an untagged task runs DEFAULT_MODEL" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md3.md | grep -qx 'opus (DEFAULT_MODEL) · tags: none · counted under: -'"
+check "models: an unmapped tag runs DEFAULT_MODEL, counted under its tag" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md4.md | grep -qx 'opus (DEFAULT_MODEL) · tags: misc · counted under: misc'"
+check "models: a named model beats the tag" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md1.md opus | grep -q '^opus (named)'"
+md launch A md1.md >"$WORK/models-l1.out" 2>&1
+check "models: launch with no model runs the tag's" bash -c "grep -A1 -x -- --model '$HOME/models-args' | grep -qx sonnet && grep -q 'MD1 · sonnet (tag docs)' '$WORK/models-l1.out'"
+check "models: the task is opened under its tag" grep -q ' MD1 sonnet task docs$' "$MSD/status/A.sprint"
+md launch A md2.md auto >/dev/null 2>&1
+check "models: the next launch closes it in sprints.log with its tag" grep -Eq ' A MD1 sonnet task left [0-9]+ 0 0 0 0 docs$' "$MSD/status/sprints.log"
+printf 'MODEL_FLOOR=opus\n' >>"$MC"
+md launch A md1.md >"$WORK/models-l2.out" 2>&1
+check "models: MODEL_FLOOR raises a tag's cheaper model, and says so" bash -c "grep -A1 -x -- --model '$HOME/models-args' | grep -qx opus && grep -q 'opus (tag docs; sonnet raised to MODEL_FLOOR)' '$WORK/models-l2.out'"
+check "models: ... and a named one" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md1.md sonnet | grep -q '^opus (named; sonnet raised to MODEL_FLOOR)'"
+check "models: a stronger model than the floor is kept" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md2.md | grep -q '^fable (tag hard)'"
+check "models: a model MODEL_RANK does not name counts as below the floor" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md3.md mystery | grep -q '^opus (named; mystery raised to MODEL_FLOOR)'"
+printf 'MODEL_FLOOR_ACTION=refuse\n' >>"$MC"; rm -f "$HOME/models-args"
+md launch A md1.md >"$WORK/models-l3.out" 2>&1; mrc=$?
+check "models: MODEL_FLOOR_ACTION=refuse launches nothing below the floor" bash -c "[ $mrc != 0 ] && [ ! -e '$HOME/models-args' ] && grep -q 'not launched: sonnet (tag docs) is below MODEL_FLOOR opus' '$WORK/models-l3.out'"
+check "models: queue refuses it too, and writes nothing" bash -c "! CC_PARALLEL_CONF='$MC' '$CCP' queue A md1.md >/dev/null 2>&1 && [ -z \"\$(ls '$MSD/relay/inbox' 2>/dev/null)\" ]"
+md queue B md2.md >/dev/null 2>&1
+check "models: with MODEL_TAGS set, queue's default model is auto" bash -c "cat '$MSD'/relay/inbox/B-*-launch.txt | grep -q '^md2.md auto task '"
+md doctor >"$WORK/doctor-models.out" 2>&1
+check "doctor: a tag whose model the floor refuses fails" grep -q '^FAIL  MODEL_TAGS: tag docs names sonnet, below MODEL_FLOOR opus: its tasks are refused' "$WORK/doctor-models.out"
+check "doctor: names the floor" grep -q '^ok    MODEL_FLOOR opus (refuse)' "$WORK/doctor-models.out"
+# The relay checks the floor before it launches: an inbox line written by hand for a model below it is rejected.
+# Its own tmux session, lanes B and C at a shell, so the auto launch is typed and runs the recording claude.
+sed_i 's/^SESSION=no-such-session$/SESSION=models/' "$MC"; rm -f "$HOME/models-args"
+tmux new-session -d -s models -n B -e CC_PARALLEL_CONF="$MC"; tmux new-window -d -t models -n C -e CC_PARALLEL_CONF="$MC"
+printf 'md1.md sonnet task %s\n' "$(sha256 "$MP/md1.md" | cut -c1-8)" >"$MSD/relay/inbox/C-20260101T000000-00-launch.txt"
+md relay >/dev/null 2>&1 & mrelay=$!
+check "models: the relay rejects a launch below MODEL_FLOOR" wait_for "[ -f '$MSD/relay/rejected/C-20260101T000000-00-launch.txt' ]"
+check "... and logs why" grep -q 'REJECT C-20260101T000000-00-launch.txt: sonnet (named) is below MODEL_FLOOR opus' "$MSD/relay/log/relay.log"
+check "... and launches an auto one by its tag" bash -c "$(declare -f wait_for); wait_for \"grep -A1 -x -- --model '$HOME/models-args' 2>/dev/null | grep -qx fable\""
+kill "$mrelay" 2>/dev/null; wait "$mrelay" 2>/dev/null; tmux kill-session -t models 2>/dev/null
+# status: each tag's tasks by the model that ran them, the better choice marked.
+now_e=$(date +%s)
+{ printf '%s A G1 sonnet task done %s 100 0 1000 20000 docs\n' $(( now_e - 900 )) $(( now_e - 4500 ))
+  printf '%s A G2 sonnet task stop %s 1 1 1 1 docs\n' $(( now_e - 800 )) $(( now_e - 1000 ))
+  printf '%s B G3 opus task done %s 100 0 1000 30000 docs\n' $(( now_e - 700 )) $(( now_e - 2500 ))
+  printf '%s B G4 opus task done %s 100 0 1000 10000 docs\n' $(( now_e - 600 )) $(( now_e - 2400 ))
+  printf '%s C G5 opus task done %s 1 1 1 1 hard\n' $(( now_e - 500 )) $(( now_e - 600 ))
+  printf '%s C G6 opus task done %s 1 1 1 1\n' $(( now_e - 400 )) $(( now_e - 500 )); } >"$MSD/status/sprints.log"
+md status >"$WORK/status-models.out" 2>&1
+check "status: by tag and model, with the rate, time and tokens of a landed task" grep -Eq '^  docs +opus +2 +2 +0 +100%  0h30m +100/1k/20k +best$' "$WORK/status-models.out"
+check "status: ... the other model for that tag beside it" grep -Eq '^  docs +sonnet +2 +1 +1 +50%  1h00m +100/1k/20k *$' "$WORK/status-models.out"
+check "status: a tag one model ran is listed, unmarked; untagged lines are left out" bash -c "grep -Eq '^  hard +opus +1 +1 +0 +100% .*1 *\$' '$WORK/status-models.out' && [ \"\$(grep -c '^  [a-z][a-z]* \+\(opus\|sonnet\) \+[0-9]' '$WORK/status-models.out')\" -eq 3 ]"
 # plan: one goal split across lanes. Its own state, prompt dir and a tmux session that does not exist (no lane busy).
 PC="$XDG_CONFIG_HOME/cc-parallel/config-plan"; PS="$WORK/plan-state"; PP="$WORK/plan-prompts"; mkdir -p "$PS/status" "$PP"
 cp "$XDG_CONFIG_HOME/cc-parallel/config" "$PC"; printf 'STATE_DIR=%q\nPROMPT_DIR=%q\nSESSION=no-such-session\nSTOP_GLOB=plan-stop/STOP.md\n' "$PS" "$PP" >>"$PC"
@@ -676,6 +732,67 @@ check "... and logs the burst" grep -q 'WAKE gathered a burst for 1[0-9]s' "$AS/
 printf 'WAKE_ADAPTIVE=off\n' >>"$CC4"
 ad status >"$WORK/status-ad.out" 2>&1
 check "status: WAKE_ADAPTIVE=off shows the fixed cadence" grep -q '^  cadence: fixed; a batch gathers 6s, runs 600s apart' "$WORK/status-ad.out"
+# Spend caps: a lane over its task or 24 h cap, or a plan over its own, is capped; the relay then sends it nothing.
+BS="$WORK/bud-state"; mkdir -p "$BS/status"; BC="$XDG_CONFIG_HOME/cc-parallel/config-bud"
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$BC"
+printf 'STATE_DIR=%q\nLANES="A B C D"\nCLAUDE_BIN=true\nWAKE_LANE_GLOBS=\nWAKE_GLOBAL_GLOBS=\nWAKE_TRUSTED_QUIET=\nHOLD_FILE=\nWAKE_CMD=true\nWAKE_BATCH_SLEEP=600\n' "$BS" >>"$BC"
+printf 'BUDGET_TOKENS=1.5k\nBUDGET_DAY_USD_B=1\nBUDGET_TOKENS_C=x9\nON_CHANGE=%q\n' 'echo "$LANE $STATE $EVENT" >>"$HOME/bud-onchange"' >>"$BC"
+bud() { CC_PARALLEL_CONF="$BC" "$CCP" "$@"; }
+b0=$(( $(date +%s) - 600 ))
+printf '%s B1 opus task\n' "$b0" >"$BS/status/A.sprint"; printf 's1 %s\n' "$FX1" >"$BS/status/A.sessions"   # 4 + 1600 + 407 tokens
+printf '%s B Q1 sonnet task done %s 100000 0 0 100000\n' $(( b0 + 100 )) "$b0" >"$BS/status/sprints.log"        # $1.20 at sonnet prices
+printf '%s B Q0 sonnet task done %s 900000 0 0 900000\n' $(( b0 - 90000 )) $(( b0 - 91000 )) >>"$BS/status/sprints.log"   # over a day ago
+bud budget >"$WORK/bud-show.out" 2>&1
+check "budget: shows each lane's task and 24 h spend against its caps" grep -Eq '^  A +B1 opus +2k/1.5k +\$0.02 +2k +\$0.02 +ok$' "$WORK/bud-show.out"
+check "budget: the 24 h count leaves out tasks that ended over a day ago, and prices by model" grep -Eq '^  B +0/1.5k +\$0.00 +200k +\$1.20/\$1.00 +ok$' "$WORK/bud-show.out"
+check "budget: names a cap it cannot read" grep -q 'cannot read BUDGET_TOKENS (no cap)' "$WORK/bud-show.out"
+check "budget: show writes nothing" bash -c "[ ! -e '$BS/status/A.spend' ] && [ ! -e '$BS/status/A.capped' ]"
+bud budget watch
+check "budget: a lane over its task's token cap is capped" grep -q '^[0-9]* task its task B1 used 2k tokens, over its cap of 1.5k$' "$BS/status/A.capped"
+check "budget: a lane over its 24 h dollar cap is capped" grep -q '^[0-9]* day it used about \$1.20 in 24 h, over its cap of \$1.00$' "$BS/status/B.capped"
+check "budget: the relay log says why, and how to lift it" grep -q 'CAP A (task): its task B1 used 2k tokens, over its cap of 1.5k; no launch or relay goes to it until cc-parallel budget lift A' "$BS/relay/log/relay.log"
+check "budget: the wake gets a CAP event" grep -q " A CAP $BS/status/A.capped\$" "$BS/wake/pending"
+check "budget: ON_CHANGE runs with STATE=capped" wait_for "grep -q '^A capped CAP$' '$HOME/bud-onchange'"
+check "budget: the count is kept for the next check" test -s "$BS/status/A.spend"
+bud budget watch
+check "budget: a lane is capped once, not on every check" test "$(grep -c 'CAP A ' "$BS/relay/log/relay.log")" -eq 1
+bud status >"$WORK/bud-status.out" 2>&1
+check "status: names the capped lanes" grep -q '^budget: A capped (its task B1 used 2k tokens, over its cap of 1.5k); B capped' "$WORK/bud-status.out"
+bud doctor >"$WORK/bud-doctor.out" 2>&1
+check "doctor: warns of a capped lane and a cap it cannot read" bash -c "grep -q '^warn  lane A is capped' '$WORK/bud-doctor.out' && grep -q '^warn  lane C: cannot read BUDGET_TOKENS' '$WORK/bud-doctor.out'"
+printf '{"session_id":"s-b","hook_event_name":"PreToolUse","tool_name":"Bash"}' | CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$BS/status" "$CCP" hook working 2>"$WORK/bud-hook.err"; hrc=$?
+check "budget: with BUDGET_ACTION=hold the hooks let tools run" test "$hrc" = 0
+printf 'BUDGET_ACTION=block\n' >>"$BC"
+printf '{"session_id":"s-b","hook_event_name":"PreToolUse","tool_name":"Bash"}' | CC_PARALLEL_CONF="$BC" CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$BS/status" "$CCP" hook working 2>"$WORK/bud-hook.err"; hrc=$?
+check "budget: with BUDGET_ACTION=block a capped lane's tool call is refused (exit 2), and Claude is told why" bash -c "[ $hrc = 2 ] && grep -q 'lane A is over its spend cap (its task B1 used 2k tokens' '$WORK/bud-hook.err'"
+check "... and its state still shows working" grep -q '^working ' "$BS/status/A"
+printf '{"session_id":"s-b","hook_event_name":"UserPromptSubmit"}' | CC_PARALLEL_CONF="$BC" CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$BS/status" "$CCP" hook working 2>/dev/null; hrc=$?
+check "... but a prompt is never refused" test "$hrc" = 0
+printf '{"session_id":"s-b","hook_event_name":"PreToolUse"}' | CC_PARALLEL_CONF="$BC" CC_PARALLEL_LANE=D CC_PARALLEL_STATUS="$BS/status" "$CCP" hook working 2>/dev/null; hrc=$?
+check "... nor a lane that is not capped" test "$hrc" = 0
+bud budget lift A >/dev/null
+check "budget: lift uncaps a lane until its next launch" bash -c "[ ! -e '$BS/status/A.capped' ] && [ -e '$BS/status/A.lift' ]"
+bud budget watch
+check "budget: a lifted lane is not capped again" test ! -e "$BS/status/A.capped"
+printf 'BUDGET_DAY_USD_B=5\n' >>"$BC"; bud budget watch
+check "budget: a raised cap uncaps the lane" bash -c "[ ! -e '$BS/status/B.capped' ] && grep -q 'UNCAP B: back under its caps' '$BS/relay/log/relay.log'"
+bud launch A t1.md opus task >/dev/null 2>&1
+check "budget: a launch starts its task with no lift and no count" bash -c "[ ! -e '$BS/status/A.lift' ] && [ ! -e '$BS/status/A.spend' ]"
+# A plan's cap counts every sprint of the plan since it went, the running ones too, and caps the lanes running them.
+BP="$BS/plans/P9"; mkdir -p "$BP"; printf '# P9C1 · one\n' >"$BP/c1.md"; printf '# P9C2 · two\n' >"$BP/c2.md"; printf '# P9D · three\n' >"$BP/d.md"
+printf 'lane C c1.md opus task touch=src/*\nlane C c2.md opus task touch=src/*\nlane D d.md opus task touch=docs/*\nbudget tokens=2500 usd=50\n' >"$BP/plan.md"
+printf '%s x\n' "$b0" >"$BP/go"
+printf '%s C P9C1 opus task done %s 1000 500 0 500\n' $(( b0 + 50 )) $(( b0 + 10 )) >>"$BS/status/sprints.log"
+printf '%s C P9C1 opus task done %s 9000 9000 0 9000\n' $(( b0 - 5 )) $(( b0 - 50 )) >>"$BS/status/sprints.log"   # before the plan went
+printf '%s P9C2 opus task\n' $(( b0 + 60 )) >"$BS/status/C.sprint"; printf 's1 %s\n' "$FX1" >"$BS/status/C.sessions"
+bud budget >"$WORK/bud-plan.out" 2>&1
+check "budget: a plan's spend is its sprints since it went, the running one included" grep -q '^plan P9: 4k tokens of 2.5k, about \$0.04 of \$50.00$' "$WORK/bud-plan.out"
+bud budget watch
+check "budget: a plan over its cap is capped, and so is the lane running its sprint" bash -c "[ -e '$BP/capped' ] && grep -q '^[0-9]* plan:P9 plan P9 used 4k tokens' '$BS/status/C.capped' && [ ! -e '$BS/status/D.capped' ]"
+bud budget lift C >"$WORK/bud-lift.out"
+check "budget: lifting the lane alone does not lift its plan's cap" bash -c "[ -e '$BS/status/C.capped' ] && grep -q 'lift that with cc-parallel budget lift --plan P9' '$WORK/bud-lift.out'"
+bud budget lift --plan P9 >/dev/null; bud budget watch
+check "budget: lift --plan uncaps the plan and its lanes for good" bash -c "[ ! -e '$BP/capped' ] && [ ! -e '$BS/status/C.capped' ] && [ -e '$BP/budget-lifted' ]"
 mkdir -p "$WORK/gone"; cp "$CCP" "$WORK/gone/cc-parallel"
 wait_for "[ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = bash ]"
 tmux send-keys -t parallel:D "'$WORK/gone/cc-parallel' launch D t1.md opus task" Enter
@@ -684,6 +801,16 @@ rm -rf "$WORK/gone"
 "$CCP" doctor >"$WORK/doctor-gone.out" 2>&1; drc=$?
 check "doctor fails when a lane's hooks run a cc-parallel that is gone" bash -c "[ $drc = 1 ] && grep -q \"^FAIL  lane D's hooks run $WORK/gone/cc-parallel, which is gone\" '$WORK/doctor-gone.out'"
 tmux send-keys -t parallel:D /exit Enter
+# The relay sends a capped lane nothing, and goes on once its caps are lifted.
+check "budget: lane D is back at a shell" wait_for "[ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = bash ]"
+printf '%s task its task T1 used 9M tokens, over its cap of 5M\n' "$(date +%s)" >"$XDG_STATE_HOME/cc-parallel/status/D.capped"
+rm -f "$HOME/claude-args-D"; "$CCP" queue D t1.md opus task >/dev/null
+check "budget: the relay holds a capped lane's launch, and says why" wait_for "grep -q 'HOLD D-[0-9T-]*-launch.txt: lane D is capped: its task T1 used 9M tokens, over its cap of 5M. Lift: cc-parallel budget lift D' '$XDG_STATE_HOME/cc-parallel/relay/log/relay.log'"
+sleep 2; check "... and launches nothing" test ! -e "$HOME/claude-args-D"
+"$CCP" budget lift D >/dev/null
+check "budget: once lifted, the held launch goes" wait_for "[ -f '$HOME/claude-args-D' ]"
+check "... and the new task starts uncapped" bash -c "[ ! -e '$XDG_STATE_HOME/cc-parallel/status/D.capped' ] && [ ! -e '$XDG_STATE_HOME/cc-parallel/status/D.lift' ]"
+wait_for "[ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = claude ]"; tmux send-keys -t parallel:D /exit Enter
 
 # A reboot: the tmux server dies with Claude Code running in lanes B and C. `up` resumes both under a wrapper shell,
 # which tmux names as the pane's command ("bash"), so the relay must look at the pane's foreground group, not the name.

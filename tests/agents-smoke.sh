@@ -99,8 +99,9 @@ printf 'A ruling.\n' >"$HOME/Downloads/r1.md"
 check "send types the checked line into the Codex session" wait_for "grep -q 'Read $HOME/Downloads/r1.md whole' '$HOME/codex-input-B' 2>/dev/null"
 
 printf '# T2 · next\n' >"$HOME/Downloads/t2.md"
-"$CCP" queue B t2.md opus task >/dev/null
-check "a model not in MODELS_codex is refused for a Codex lane" wait_for "grep -q 'REJECT B-.*model must be one of: default gpt-x' '$LOG'"
+check "queue refuses a model not in MODELS_codex for a Codex lane" bash -c "'$CCP' queue B t2.md opus task 2>&1 | grep -q 'opus (named) is not one of MODELS_codex: default gpt-x'"
+printf 't2.md opus task %s\n' "$(sha256sum "$HOME/Downloads/t2.md" 2>/dev/null | cut -c1-8 || shasum -a 256 "$HOME/Downloads/t2.md" | cut -c1-8)" >"$XDG_STATE_HOME/cc-parallel/relay/inbox/B-20260101T000000-launch.txt"
+check "... and so does the relay, for an inbox line written by hand" wait_for "grep -q 'REJECT B-20260101T000000-launch.txt: model must be auto or one of: default gpt-x' '$LOG'"
 "$CCP" queue B t2.md gpt-x task --after-done >/dev/null
 sleep 3
 check "--after-done waits while the Codex lane has not run done" bash -c "! grep -q 'T2 · lane B' '$HOME/codex-args-B'"

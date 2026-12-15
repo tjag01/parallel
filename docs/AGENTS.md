@@ -1,6 +1,6 @@
 # Other coding agents as lanes
 
-A lane runs Claude Code unless you say otherwise. Since 0.2.23, a lane can run another coding agent instead:
+A lane runs Claude Code unless you say otherwise. Since 0.2.25, a lane can run another coding agent instead:
 OpenAI's Codex CLI and Google's Gemini CLI are built in, and you can add any other terminal agent in your config.
 Worktrees, tmux, the inbox, the queue, holds, `done`, plans and the wall work the same for every agent. What differs
 per agent is small, and lives in an **adapter**.
@@ -74,3 +74,6 @@ command can do it.
 
 Supervisor rounds that Parallel runs itself, `plan new`, `plan close` and the examples in `docs/SUPERVISOR.md`, still
 use `claude -p`. Remote Control (`REMOTE_CONTROL`) and `LAUNCH_SETTINGS_EXTRA` apply to Claude Code lanes only.
+Models by tag (`MODEL_TAGS`) and `MODEL_FLOOR` pick among Claude models: on another agent's lane a launch's `auto`
+is that agent's `DEFAULT_MODEL_<agent>`, and the floor does not apply. Spend caps count tokens from Claude Code
+transcripts, so they never cap another agent's lane.
