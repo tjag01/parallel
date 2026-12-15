@@ -63,7 +63,7 @@ keeps the record going if the floor is ever lowered.
 
 ## The record
 
-Every task's line in `status/sprints.log` ends with its tag (`-` for none; lines written before 0.2.22 have no
+Every task's line in `status/sprints.log` ends with its tag (`-` for none; lines written before 0.2.23 have no
 field). `cc-parallel status` adds a table of the last `METRICS_DAYS` days:
 
 ```
