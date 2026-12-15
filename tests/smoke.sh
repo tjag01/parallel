@@ -902,6 +902,69 @@ held="D-20261215T000000-relay.txt"; printf 't1.md %s\n' "$(sha256 "$HOME/Downloa
 check "a relay held past HELD_WARN_MIN gets one WARN line, with its reason" wait_for "grep -q 'WARN HELD $held for 2 min (over HELD_WARN_MIN=1): lane D is ' '$LOG'"
 sleep 2; check "... once, though it is checked on every poll" test "$(grep -c "WARN HELD $held" "$LOG")" -eq 1
 rm -f "$IN/$held"
+
+# Machine pressure (HOLD_MIN_FREE_MB, HOLD_MAX_LOAD, HOLD_MAX_TEMP_C): readings come from files here, laid out as
+# /proc and /sys lay them out, so the same checks run on Linux, macOS and WSL. Load is per core, as cc-parallel counts.
+MP="$WORK/mp"; mkdir -p "$MP/tz0" "$MP/tz1" "$MP/tz2"
+CORES="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null)"; [[ "$CORES" =~ ^[1-9][0-9]*$ ]] || CORES=1
+mp_set() { # free-MB load-per-core temp-C
+  printf 'MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable: %8d kB\n' "$(( $1 * 1024 ))" >"$MP/meminfo"
+  printf '%s 0.50 0.40 1/200 999\n' "$(awk -v l="$2" -v c="$CORES" 'BEGIN { printf "%.2f", l * c }')" >"$MP/loadavg"
+  echo "$(( $3 * 1000 ))" >"$MP/tz0/temp"; echo 0 >"$MP/tz1/temp"; echo 200000 >"$MP/tz2/temp"   # unwired, and bogus
+}
+mp_conf() { printf 'MEMINFO=%q\nLOADAVG=%q\nTHERMAL_GLOB=%q\n' "$MP/meminfo" "$MP/loadavg" "$MP/tz*/temp"; }
+PS5="$WORK/mp-state"; CC5="$XDG_CONFIG_HOME/cc-parallel/config-mp"
+{ cat "$XDG_CONFIG_HOME/cc-parallel/config"; printf 'STATE_DIR=%q\nHOLD_FILE=\nWAKE_CMD=\n' "$PS5"; mp_conf
+  printf 'HOLD_MIN_FREE_MB=1024\nHOLD_MAX_LOAD=2\nHOLD_MAX_TEMP_C=80\n'; } >"$CC5"
+mp() { CC_PARALLEL_CONF="$CC5" "$CCP" "$@"; }
+mp_set 6000 0.25 61
+mp status >"$WORK/status-mp.out" 2>&1
+check "status: the machine's readings and the thresholds (an unwired and a bogus sensor are skipped)" grep -q '^machine: OK · free RAM 6000 MB · load 0.25/core · temp 61°C (holds under 1024 MB free, over 2 load/core, over 80°C)' "$WORK/status-mp.out"
+mp_set 600 3 61
+mp status >"$WORK/status-mp.out" 2>&1
+check "status: a busy machine and why" grep -q '^machine: BUSY, launches wait: machine busy (free RAM under 1024 MB, load over 2 per core) · free RAM 600 MB · load 3.00/core' "$WORK/status-mp.out"
+mp doctor >"$WORK/doctor-mp.out" 2>&1
+check "doctor: each threshold with this machine's reading, and the busy machine" bash -c "grep -q '^ok    HOLD_MIN_FREE_MB=1024: this machine reads free RAM 600 MB' '$WORK/doctor-mp.out' && grep -q '^ok    HOLD_MAX_TEMP_C=80: this machine reads temperature 61°C' '$WORK/doctor-mp.out' && grep -q '^warn  machine busy (free RAM under 1024 MB, load over 2 per core): launches wait' '$WORK/doctor-mp.out'"
+check "status and doctor leave no busy mark (they only read)" test ! -e "$PS5/machine-busy"
+printf 'THERMAL_GLOB=%q\n' "$MP/none*/temp" >>"$CC5"; mp_set 6000 0.25 99
+mp doctor >"$WORK/doctor-mp.out" 2>&1
+check "doctor: a sensor this machine lacks is named and ignored, not held on" bash -c "grep -q '^warn  HOLD_MAX_TEMP_C=80: this machine has no temperature reading, so it is ignored' '$WORK/doctor-mp.out' && ! grep -q 'machine busy' '$WORK/doctor-mp.out'"
+printf 'HOLD_MAX_LOAD=high\n' >>"$CC5"
+mp doctor >"$WORK/doctor-mp.out" 2>&1; drc=$?
+check "doctor fails on a threshold that is not a number, and it holds" bash -c "[ $drc = 1 ] && grep -q '^FAIL  machine hold (not a number: HOLD_MAX_LOAD=high): every launch holds' '$WORK/doctor-mp.out'"
+check "with no thresholds set, status says the machine is not checked" bash -c "'$CCP' status | grep -q '^machine: not checked'"
+
+# ... and in the relay: a busy machine holds launches, a cooldown follows, and launches then go one gap apart.
+mp_set 500 0.25 50; printf 'FREE\n' >"$WORK/hold"
+{ mp_conf; printf 'HOLD_MIN_FREE_MB=1024\nHOLD_MAX_LOAD=2\nHOLD_MAX_TEMP_C=80\nHOLD_COOLDOWN=4\nHOLD_LAUNCH_GAP=5\n'; } >>"$XDG_CONFIG_HOME/cc-parallel/config"
+for l in B D; do tmux kill-window -t "parallel:$l"; rm -f "$HOME/claude-args-$l"; done
+kill "$(cat "$XDG_STATE_HOME/cc-parallel/relay/log/relay.pid")" 2>/dev/null; sleep 1; n0="$(grep -c '' "$RL")"
+"$CCP" up --no-restore >/dev/null
+wait_for "tail -n +$((n0 + 1)) '$RL' | grep -q 'START relay'"
+rl_new() { tail -n +$((n0 + 1)) "$RL"; }
+check "the relay names its machine checks and this machine's readings" bash -c "tail -n +$((n0 + 1)) '$RL' | grep -q 'MACHINE checks: holds under 1024 MB free, over 2 load/core, over 80°C · free RAM 500 MB · load 0.25/core · temp 50°C\$'"
+check "the relay logs MACHINE HOLD with the cause and the readings" wait_for "rl_new | grep -q 'MACHINE HOLD: machine busy (free RAM under 1024 MB) · free RAM 500 MB'"
+wait_for "[ \"\$(tmux display-message -p -t parallel:B '#{pane_current_command}')\" = bash ] && [ \"\$(tmux display-message -p -t parallel:D '#{pane_current_command}')\" = bash ]"
+"$CCP" queue B t1.md opus task >/dev/null; "$CCP" queue D t1.md opus task >/dev/null; sleep 4
+check "a busy machine holds a queued launch" bash -c "[ ! -e '$HOME/claude-args-B' ] && [ ! -e '$HOME/claude-args-D' ]"
+mp_set 450 0.25 50; sleep 3
+check "... and logs the hold once, though the reading moved" test "$(rl_new | grep -c 'HOLD B-.*machine busy (free RAM under 1024 MB)')" -eq 1
+mp_set 8000 0.25 95
+check "a hot machine holds too" wait_for "rl_new | grep -q 'HOLD B-.*machine busy (temperature over 80°C)'"
+mp_set 8000 0.25 50; tc="$(date +%s)"
+check "back under every threshold: a cooldown holds first" wait_for "rl_new | grep -q 'HOLD B-.*machine cooling down (was temperature over 80°C'"
+check "after the cooldown the first launch starts" wait_for "[ -e '$HOME/claude-args-B' ] || [ -e '$HOME/claude-args-D' ]" 60
+t1="$(date +%s)"
+check "... not before HOLD_COOLDOWN passed" test $((t1 - tc)) -ge 3
+check "... and only one: the other waits HOLD_LAUNCH_GAP" bash -c "! { [ -e '$HOME/claude-args-B' ] && [ -e '$HOME/claude-args-D' ]; }"
+check "the relay logs the wait for the gap" wait_for "rl_new | grep -q 'HOLD [BD]-.*waits 5s after the last launch (HOLD_LAUNCH_GAP)'" 60
+check "... then the other starts" wait_for "[ -e '$HOME/claude-args-B' ] && [ -e '$HOME/claude-args-D' ]" 60
+t2="$(date +%s)"
+check "... one gap after the first" test $((t2 - t1)) -ge 4
+check "the relay logs MACHINE FREE with the readings" grep -q 'MACHINE FREE · free RAM 8000 MB · load 0.25/core · temp 50°C' "$RL"
+for l in B D; do tmux send-keys -t "parallel:$l" /exit Enter; done
+sed_i -E '/^(HOLD_MIN_FREE_MB|HOLD_MAX_LOAD|HOLD_MAX_TEMP_C|HOLD_COOLDOWN|HOLD_LAUNCH_GAP|MEMINFO|LOADAVG|THERMAL_GLOB)=/d' "$XDG_CONFIG_HOME/cc-parallel/config"
+
 # dash: the wall as a read-only web page. Its own state (lanes A-C), a relay outside tmux with DASH=on, then a LAN bind.
 if command -v python3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
 DS="$WORK/dash-state"; mkdir -p "$DS/status" "$DS/relay/inbox"; DC="$XDG_CONFIG_HOME/cc-parallel/config-dash"; DP=$(( 20000 + $$ % 20000 ))
