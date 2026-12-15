@@ -30,6 +30,10 @@ sprint files (SUPERVISOR.md, section 1), each starting with a `# <CODE> ...` hea
   `src/a/x.rs` overlap, and so do `src/a*` and `src/ab/**`; `src/a/**` and `src/b/**` do not. A glob that starts
   with a wildcard overlaps everything. It errs on the side of refusing.
 
+A plan may also carry a spend cap for all its sprints together, as a line `budget tokens=40M usd=150` (either
+half may be left out). Over it, the lanes running its sprints are capped and its queued sprints wait; see
+[BUDGETS.md](BUDGETS.md).
+
 ## Commands
 
 ```

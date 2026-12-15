@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.24 (15 Dec 2026)
+## 0.2.25 (15 Dec 2026)
 
 - **Conflict radar: see two lanes editing the same files before the merge.** Every `CONFLICT_EVERY` (6) polls the
   relay lists each lane's changed files (its commits since the merge-base with `main`, or `origin/HEAD` when that is
@@ -13,6 +13,18 @@ Earlier versions are described in their commit messages (`git log`).
   lane's list is read from git again only after its hooks ran, its HEAD or the base moved, or 10 minutes passed, and
   git is only read (`GIT_OPTIONAL_LOCKS=0`, no fetch). STOP and wake signal files never count; `CONFLICT_IGNORE` drops
   others. `CONFLICT_RADAR="off"` turns it off. docs/RELAY.md.
+
+## 0.2.24 (15 Dec 2026)
+
+- **Spend caps per lane and per plan.** `BUDGET_TOKENS` and `BUDGET_USD` cap a lane's current task, and
+  `BUDGET_DAY_TOKENS` and `BUDGET_DAY_USD` the lane over any 24 h; `NAME_<lane>` sets one lane's. A plan caps all of
+  its sprints with a `budget tokens=... usd=...` line in `plan.md`. Tokens are fresh input + cache writes + output,
+  from the same transcripts as the sprint metrics; dollars are an estimate at `PRICE_<model>` (API list prices).
+  Every `BUDGET_CHECK` (60) seconds the relay counts, and a lane over a cap is capped: it gets no launch and no
+  relay line, the wake gets a `CAP` event and `ON_CHANGE` runs with `STATE=capped`. `BUDGET_ACTION="block"` also has
+  its hooks refuse tool calls, so the running turn winds down; the relay never types into a lane to pause it.
+  `cc-parallel budget` shows spend against caps (read-only), `budget lift LANE` lifts a lane's caps until its next
+  launch, `budget lift --plan CODE` a plan's. `status` and `doctor` name capped lanes. docs/BUDGETS.md.
 
 ## 0.2.23 (15 Dec 2026)
 
