@@ -173,6 +173,11 @@ after waiting `TRUST_MAX_QUIET` (4 h). A new or stopping lane is not trusted, so
 STOP events always wake unless you name them. `cc-parallel status` lists the trusted lanes. Plan events
 (`PLAN_DONE`) carry no lane and always wake.
 
+**Overlaps (`CONFLICT`).** The conflict radar (below) adds a `CONFLICT` event, with no lane, the first time two lanes
+have changed the same file; its path is `status/conflicts.d/<lane>-<lane>`, which lists the files one per line. A pair
+wakes once: it wakes again only after it has cleared and come back. `CONFLICT_WAKE="off"` keeps the radar but sends
+no event; or name `CONFLICT` in `WAKE_QUIET_NAMES` to let it ride the next batch.
+
 **Batches.** Each event is one line in `wake/pending`. When a pending event is not quiet (`WAKE_QUIET_NAMES`, default
 `PAUSED`), the relay starts a detached batch and goes straight back to its loop. The batch:
 
@@ -249,3 +254,31 @@ Write the prompt so that the round only reads, writes ruling files into `PROMPT_
 relay records (`cc-parallel send` or `cc-parallel queue`), never by typing into a pane, then exits. The relay's checks
 then apply to everything it does. Give it the same hard limits you give lanes, and read "Permissions" in the README
 before you add `--dangerously-skip-permissions`.
+
+## The conflict radar
+
+Two lanes that edit the same file will meet at merge time. The relay tells you while they still work.
+
+Every `CONFLICT_EVERY` polls (6, so once a minute at `POLL=10`) it lists, for each lane, the files it has changed:
+the lane's commits since it left the base, plus staged, unstaged and new untracked files (`git diff --name-only
+<merge-base>` and `git ls-files --others --exclude-standard`). A file in two lanes' lists is an overlap.
+
+- **The base** is `CONFLICT_BASE` when set. Otherwise it is the main checkout's `main` (or `master`), or `origin/HEAD`
+  when local `main` only trails it. Each lane is measured from its merge-base with it, so work every lane got with the
+  base is never counted, and a lane merged into `main` counts only what came after. A lane on `main` itself counts
+  only its uncommitted changes.
+- **Cheap.** A lane's list is cached in `status/<lane>.files` and read from git again only when its hooks have run
+  since (every tool call writes its status), its `HEAD` or the base moved, or the list is `CONFLICT_MAX_AGE` (600)
+  seconds old. git is only read: no fetch, and `GIT_OPTIONAL_LOCKS=0`, so a look never writes a lane's index while its
+  agent works.
+- **Not counted:** files matching `CONFLICT_IGNORE` (globs, matched against the path and the file name, e.g.
+  `"Cargo.lock *.snap"`), and Parallel's own signal files (`STOP_GLOB`, `WAKE_LANE_GLOBS`), which every lane writes.
+  `VERSION` and `CHANGELOG.md` do count: those are merges you want to see coming.
+- **Where it shows.** `status/conflicts` holds one `<lane> <lane> <file>` line per shared file. `cc-parallel status`
+  lists each pair and its files; `cc-parallel conflicts` shows the same, and `cc-parallel conflicts --now` reads git
+  afresh without writing anything. In the wall, the bottom line counts the overlaps in amber and each lane's title
+  names the lanes it shares files with (`⇄ B D`, `<> B D` without UTF-8). `relay.log` gets `CONFLICT A B: n file(s)
+  changed in both: ...` when a pair appears or grows, and `CONFLICT-CLEAR A B` when it is gone. With `WAKE_CMD` set, a
+  new pair is a `CONFLICT` event (see above).
+- `CONFLICT_RADAR="off"` turns it off. `cc-parallel doctor` says which base it measures against.
+
