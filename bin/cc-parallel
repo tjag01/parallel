@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.24"
+VERSION="0.2.25"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -133,6 +133,15 @@ PLAN_MODEL="opus"                  # the model of the planner round (plan new) a
 PLAN_REPORT="on"                   # on: when every sprint of a plan has landed, the relay starts its closing round (plan close)
 PLAN_TIMEOUT=1800                  # a planner or closing round is stopped after this many seconds
 METRICS_DAYS=30                    # status's sprint metrics count the sprints that ended in the last N days
+CONFLICT_RADAR="on"                # on: the relay notes files that two lanes have both changed (their branch since the base,
+                                   # plus staged, unstaged and untracked files), so an overlap shows before the merge
+CONFLICT_BASE=""                   # the ref lanes branch from; empty: main or master, or origin/HEAD when that is newer
+CONFLICT_IGNORE=""                 # globs of files an overlap never counts, e.g. "Cargo.lock *.snap" (VERSION and
+                                   # CHANGELOG.md do count: they are the merges you want to see coming)
+CONFLICT_EVERY=6                   # the relay looks every N polls (60 s at POLL=10); a lane's files are read again only when
+                                   # its hooks ran, its HEAD or the base moved, or CONFLICT_MAX_AGE seconds have passed
+CONFLICT_MAX_AGE=600
+CONFLICT_WAKE="on"                 # with WAKE_CMD: a new overlap is a CONFLICT event (once per pair, until it clears)
 # Spend caps (docs/BUDGETS.md). Empty or 0: no cap. NAME_<lane> (e.g. BUDGET_TOKENS_C="5M") overrides NAME for a lane.
 # Tokens = fresh input + cache writes + output; numbers take k, M or G. A plan's cap is a line in its plan.md.
 # shellcheck disable=SC2034  # read indirectly, by lane_var and price_of
@@ -462,6 +471,8 @@ cmd_bar() {
     [ "$waiting" -gt 0 ] && out+="$sep#[fg=colour214]$waiting waiting#[fg=$BAR_DIM]"
     [ "$stop" -gt 0 ] && out+="$sep#[fg=colour203,bold]$stop STOP#[fg=$BAR_DIM,nobold]"
     [ "$dn" -gt 0 ] && out+="$sep#[fg=colour75]$dn done#[fg=$BAR_DIM]"
+    local ov=0; conflict_on && [ -f "$STATUS/conflicts" ] && ov="$(awk '$3 != "" { print $1, $2 }' "$STATUS/conflicts" | sort -u | grep -c '')"
+    [ "$ov" -gt 0 ] && out+="$sep#[fg=colour214,bold]$ov overlap$([ "$ov" -gt 1 ] && echo s)#[fg=$BAR_DIM,nobold]"
     printf '%s #[default]' "$out"; return 0
   fi
   local l="${1:-}"
@@ -473,8 +484,11 @@ cmd_bar() {
   fi
   lane_look "$l"
   local bold=""; [ "$look_key" = stop ] && bold=",bold"
-  printf '#[bg=%s,fg=%s,bold] %s #[bg=%s,fg=%s%s] %s %s#[fg=%s,nobold]%s%s #[fg=%s]%s #[default]' \
+  local ov="" arrow="⇄"; utf8 || arrow="<>"; ov="$(lane_overlaps "$l")"
+  printf '#[bg=%s,fg=%s,bold] %s #[bg=%s,fg=%s%s] %s %s#[fg=%s,nobold]%s%s #[fg=%s]%s ' \
     "$look_col" "$INK" "$l" "$BAR_BG" "$look_col" "$bold" "$look_mark" "$look_word" "$BAR_FG" "$sep" "$look_lab" "$BAR_DIM" "$look_time"
+  [ -n "$ov" ] && printf '#[fg=colour214,bold]%s %s#[nobold] ' "$arrow" "$ov"
+  printf '#[default]'
 }
 # wall_look SOCKET-ARGS... LANES: style one wall's tmux server (cmd_wall and cmd_statusbar run it).
 wall_look() {
@@ -1368,6 +1382,137 @@ cmd_plan() {
 # status: one line per lane, then the relay, the hold, the inbox, recent rejects and the wake. Read-only: it changes
 # no file and types into no window, so it is safe to run at any time, from anywhere, as often as you like.
 # ---------------------------------------------------------------------------------------------------------------
+# ---------------------------------------------------------------------------------------------------------------
+# Conflict radar: which files each lane has changed since it left the base (its commits, plus staged, unstaged and
+# untracked files), and which of them another lane has changed too. The relay looks every CONFLICT_EVERY polls and
+# keeps $STATUS/conflicts, one "<lane> <lane> <file>" line per file a pair shares. Each lane's own list is cached in
+# $STATUS/<lane>.files and read from git again only when its hooks ran, its HEAD or the base moved, or the list is
+# CONFLICT_MAX_AGE old. A pair that appears, grows or clears is logged in relay.log (CONFLICT, CONFLICT-CLEAR), and a
+# new pair is a CONFLICT wake event naming $STATUS/conflicts.d/<lane>-<lane> (its files). git is only read: no fetch,
+# and GIT_OPTIONAL_LOCKS=0, so a diff never writes a lane's index while its agent works.
+# ---------------------------------------------------------------------------------------------------------------
+conflict_on() { case "${CONFLICT_RADAR,,}" in on|1|true|yes) true ;; *) false ;; esac; }
+cgit() { GIT_OPTIONAL_LOCKS=0 git -c core.quotepath=off "$@"; }
+conflict_base() { # -> the ref the lanes are measured against ("" when none resolves: only uncommitted changes count)
+  [ -n "$REPO" ] || return 0
+  if [ -n "$CONFLICT_BASE" ]; then cgit -C "$REPO" rev-parse -q --verify "$CONFLICT_BASE^{commit}" >/dev/null 2>&1 && printf '%s' "$CONFLICT_BASE"; return 0; fi
+  local loc="" rem="" b
+  for b in main master; do cgit -C "$REPO" rev-parse -q --verify "refs/heads/$b" >/dev/null 2>&1 && { loc="$b"; break; }; done
+  cgit -C "$REPO" rev-parse -q --verify refs/remotes/origin/HEAD >/dev/null 2>&1 && rem=origin/HEAD
+  # Local main holds merges not pushed yet; origin's is newer when local main only trails it. Take the newer one, so
+  # work every lane already has (it came with the base) is never counted as theirs.
+  if [ -n "$loc" ] && [ -n "$rem" ] && cgit -C "$REPO" merge-base --is-ancestor "$loc" "$rem" 2>/dev/null; then printf '%s' "$rem"
+  else printf '%s' "${loc:-$rem}"; fi
+}
+conflict_ignored() { # file -> 0 when CONFLICT_IGNORE names it (a glob matched against its path or its name), or it is
+  # one of Parallel's own signal files (STOP_GLOB, WAKE_LANE_GLOBS): every lane writes those, so they never overlap
+  local g gs=() p ps=(); read -r -a gs <<<"$CONFLICT_IGNORE"; read -r -a ps <<<"$STOP_GLOB $WAKE_LANE_GLOBS"   # read -a: no globbing
+  # shellcheck disable=SC2254  # each entry is a glob
+  for p in "${ps[@]}"; do p="${p#*=}"; case "$1" in $p) return 0 ;; esac; done
+  # shellcheck disable=SC2254  # each entry is a glob
+  for g in "${gs[@]}"; do case "$1" in $g) return 0 ;; esac; case "${1##*/}" in $g) return 0 ;; esac; done
+  return 1
+}
+conflict_files() { # lane base-sha [ro] -> the files the lane has changed, one per line; ro: never write the cache
+  local l="$1" b="$2" ro="${3:-}" c="$STATUS/$1.files" d head key old="" m mb f out kept=""
+  d="$(lane_dir "$l")"; [ -d "$d" ] || return 0
+  head="$(cgit -C "$d" rev-parse -q --verify HEAD 2>/dev/null)" || return 0
+  key="$head $b $CONFLICT_IGNORE"
+  if [ -f "$c" ] && [ -f "$c.key" ]; then   # still good: same HEAD, base and ignores, and no hook ran since (to the second)
+    IFS= read -r old <"$c.key"; m="$(mtime "$c" || echo 0)"
+    [ "$old" = "$key" ] && [ "$(mtime "$STATUS/$l" 2>/dev/null || echo 0)" -lt "$m" ] && [ $(( $(date +%s) - m )) -lt "$CONFLICT_MAX_AGE" ] && { cat -- "$c"; return 0; }
+  fi
+  mb="$head"; [ -n "$b" ] && { mb="$(cgit -C "$d" merge-base "$b" HEAD 2>/dev/null)" || mb="$head"; }
+  out="$({ cgit -C "$d" diff --name-only --no-renames "$mb" -- 2>/dev/null; cgit -C "$d" ls-files --others --exclude-standard 2>/dev/null; } | LC_ALL=C sort -u)"
+  while IFS= read -r f; do [ -n "$f" ] && ! conflict_ignored "$f" && kept+="$f"$'\n'; done <<<"$out"
+  if [ -z "$ro" ] && mkdir -p "$STATUS" 2>/dev/null; then
+    printf '%s' "$kept" >"$c.$$" && mv -f -- "$c.$$" "$c" && printf '%s\n' "$key" >"$c.key"
+  fi
+  printf '%s' "$kept"
+}
+conflict_pairs() { # [ro] -> "<lane> <lane> <file>" for each file two lanes have both changed, sorted
+  local ro="${1:-}" b bs="" l f i j
+  local -a ls
+  local -A who=()
+  b="$(conflict_base)"; [ -n "$b" ] && bs="$(cgit -C "$REPO" rev-parse -q --verify "$b^{commit}" 2>/dev/null)"
+  for l in $LANES; do
+    while IFS= read -r f; do [ -n "$f" ] && who["$f"]+="$l "; done < <(conflict_files "$l" "$bs" "$ro")
+  done
+  for f in "${!who[@]}"; do
+    read -r -a ls <<<"${who[$f]}"; [ "${#ls[@]}" -ge 2 ] || continue
+    for ((i = 0; i < ${#ls[@]}; i++)); do for ((j = i + 1; j < ${#ls[@]}; j++)); do
+      [ "$(lane_dir "${ls[$i]}")" = "$(lane_dir "${ls[$j]}")" ] && continue   # two names for one directory
+      printf '%s %s %s\n' "${ls[$i]}" "${ls[$j]}" "$f"
+    done; done
+  done | LC_ALL=C sort
+}
+conflict_list() { # newline-separated files -> "a, b, c and 2 more" (at most 5 named)
+  local f n=0 out=""
+  while IFS= read -r f; do [ -n "$f" ] || continue; n=$((n + 1)); [ "$n" -le 5 ] && out+="${out:+, }$f"; done <<<"$1"
+  [ "$n" -gt 5 ] && out+=" and $((n - 5)) more"
+  printf '%s' "$out"
+}
+conflict_scan() { # the relay, every CONFLICT_EVERY polls: refresh $STATUS/conflicts, log what changed, wake on a new pair
+  conflict_on && [ -n "$REPO" ] || return 0
+  mkdir -p "$STATUS/conflicts.d" "$RELAY/log" || return 0
+  local tmp="$STATUS/.conflicts.$$" a b f k n pf woke=0
+  local -A was=() cur=()
+  conflict_pairs >"$tmp" || { rm -f -- "$tmp"; return 0; }
+  [ -f "$STATUS/conflicts" ] && while read -r a b f; do [ -n "$f" ] && was["$a $b"]+="$f"$'\n'; done <"$STATUS/conflicts"
+  while read -r a b f; do [ -n "$f" ] && cur["$a $b"]+="$f"$'\n'; done <"$tmp"
+  for k in "${!cur[@]}"; do
+    n="$(printf '%s' "${cur[$k]}" | grep -c '')"; pf="$STATUS/conflicts.d/${k/ /-}"
+    [ "${cur[$k]}" = "${was[$k]:-}" ] && continue
+    printf '%s' "${cur[$k]}" >"$pf"
+    if [ -z "${was[$k]:-}" ]; then
+      printf '%s CONFLICT %s: %s file(s) changed in both: %s\n' "$(now)" "$k" "$n" "$(conflict_list "${cur[$k]}")" >>"$RELAY/log/relay.log"
+      if [ -n "$WAKE_CMD" ] && case "${CONFLICT_WAKE,,}" in on|1|true|yes) true ;; *) false ;; esac && wake_lock; then
+        printf '%s - CONFLICT %s\n' "$(now)" "$pf" >>"$WAKE/pending"; wlog "EVENT - CONFLICT $pf"; wake_unlock; woke=1
+      fi
+    elif [ "$n" -gt "$(printf '%s' "${was[$k]}" | grep -c '')" ]; then
+      printf '%s CONFLICT %s: now %s file(s) changed in both: %s\n' "$(now)" "$k" "$n" "$(conflict_list "${cur[$k]}")" >>"$RELAY/log/relay.log"
+    fi
+  done
+  for k in "${!was[@]}"; do
+    [ -n "${cur[$k]:-}" ] && continue
+    printf '%s CONFLICT-CLEAR %s: no file changed in both now\n' "$(now)" "$k" >>"$RELAY/log/relay.log"; rm -f -- "$STATUS/conflicts.d/${k/ /-}"
+  done
+  mv -f -- "$tmp" "$STATUS/conflicts"
+  [ "$woke" = 0 ] || wake_scan ""   # starts a batch for it
+  return 0
+}
+conflict_report() { # pairs file -> "  A B: n file(s): ..." per pair
+  local a b f k
+  local -A by=(); local order=()
+  while read -r a b f; do [ -n "$f" ] || continue; k="$a $b"; [ -n "${by[$k]:-}" ] || order+=("$k"); by["$k"]+="$f"$'\n'; done <"$1"
+  for k in "${order[@]}"; do printf '  %s: %s file(s): %s\n' "${k/ / and }" "$(printf '%s' "${by[$k]}" | grep -c '')" "$(conflict_list "${by[$k]}")"; done
+}
+conflict_status() { # status's lines on overlaps (read-only)
+  conflict_on || { echo "overlaps: off (CONFLICT_RADAR)"; return 0; }
+  local c="$STATUS/conflicts" b n age; b="$(conflict_base)"
+  [ -f "$c" ] || { echo "overlaps: not looked at yet (the relay looks every $(( POLL * CONFLICT_EVERY ))s)"; return 0; }
+  age="$(age_str $(( $(date +%s) - $(mtime "$c" || date +%s) )))"
+  n="$(awk '$3 != "" { print $1, $2 }' "$c" | sort -u | grep -c '')"
+  if [ "$n" = 0 ]; then echo "overlaps: none, no two lanes have changed the same file (looked $age ago, against ${b:-their HEAD})"
+  else echo "overlaps: $n pair(s) of lanes have changed the same files (looked $age ago, against ${b:-their HEAD}):"; conflict_report "$c"; fi
+}
+lane_overlaps() { # lane -> the lanes it shares changed files with, space separated ("" when none, or the radar is off)
+  conflict_on && [ -f "$STATUS/conflicts" ] || return 0
+  awk -v l="$1" '$3 != "" && $1 == l { o[$2] = 1 } $3 != "" && $2 == l { o[$1] = 1 } END { for (k in o) print k }' "$STATUS/conflicts" | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'
+}
+cmd_conflicts() { # conflicts [--now]: the overlaps the relay last saw; --now reads git afresh (and writes nothing)
+  need_repo; conflict_on || { echo "the conflict radar is off (CONFLICT_RADAR=$CONFLICT_RADAR)"; return 0; }
+  case "${1:-}" in
+    --now) local t; t="$(mktemp "${TMPDIR:-/tmp}/ccp-conflicts.XXXXXX")" || die "conflicts: no temp file"
+           conflict_pairs ro >"$t"
+           if [ -s "$t" ]; then echo "overlaps now (against $(b="$(conflict_base)"; printf '%s' "${b:-each lane HEAD}")):"; conflict_report "$t"; echo "every file changed in both:"; awk '{ print "    " $1 " " $2 "  " substr($0, length($1) + length($2) + 3) }' "$t"
+           else echo "overlaps now: none"; fi
+           rm -f -- "$t" ;;
+    "") conflict_status ;;
+    *) die "conflicts: usage: cc-parallel conflicts [--now]" ;;
+  esac
+}
+
 age_str() { local s="$1"; [ "$s" -ge 0 ] 2>/dev/null || s=0
   if [ "$s" -lt 60 ]; then printf '%ss' "$s"; elif [ "$s" -lt 3600 ]; then printf '%sm' "$((s / 60))"
   elif [ "$s" -lt 172800 ]; then printf '%sh' "$((s / 3600))"; else printf '%sd' "$((s / 86400))"; fi; }
@@ -1398,6 +1543,7 @@ cmd_status() {
   status_metrics "$now_s"
   status_budget
   local pg; for pg in "$PLANS"/*/go; do [ -e "$pg" ] || continue; pg="$(basename -- "$(dirname -- "$pg")")"; echo "plan $pg: $(plan_summary "$pg")"; done
+  conflict_status
   echo
   local rv hb; rv="$(relay_version)"
   if relay_running; then
@@ -1612,6 +1758,15 @@ cmd_doctor() {
     local r; r="$(grep ' WAKE ran ' "$RELAY/log/wake.log" 2>/dev/null | tail -n 1)"
     case "$r" in "") ;; *" rc=0 "*) d_ok "the last wake run succeeded (${r%% *})" ;; *) d_warn "the last wake run failed: ${r#* }" ;; esac
     if [ -f "$WAKE/retry" ]; then read -r r _ <"$WAKE/retry"; [ "$r" = gaveup ] && d_warn "the wake gave up retrying a failed batch; the next new event starts a fresh one"; fi
+  fi
+  # The conflict radar.
+  if ! conflict_on; then d_ok "the conflict radar is off (CONFLICT_RADAR)"
+  else
+    local cb; cb="$(conflict_base)"
+    if [ -n "$cb" ]; then d_ok "the conflict radar measures each lane against $cb"
+    elif [ -n "$CONFLICT_BASE" ]; then d_warn "CONFLICT_BASE $CONFLICT_BASE is not a commit in $REPO: overlaps count only uncommitted changes"
+    else d_warn "no main, master or origin/HEAD in $REPO: overlaps count only uncommitted changes (set CONFLICT_BASE)"; fi
+    [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] || d_warn "CONFLICT_EVERY ($CONFLICT_EVERY) is not a whole number of polls: the relay never looks"
   fi
   if [ -n "$ON_CHANGE" ]; then
     local oc; oc="$(cmd_name "$ON_CHANGE")"
@@ -1886,6 +2041,7 @@ cmd_relay() {
     fi
     for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] || continue; handle "$(basename -- "$p")"; done
     [ $((n % 6)) -eq 3 ] && plan_watch
+    [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % CONFLICT_EVERY)) -eq 1 ] && conflict_scan
     [ $((t - BT)) -ge "$BUDGET_CHECK" ] && { budget_watch; BT="$t"; }
     now >"$RELAY/log/heartbeat"
     n=$((n + 1)); sleep "$POLL"
@@ -2257,6 +2413,8 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          and why, recent rejects and the wake (read-only)
   cc-parallel doctor                     check tools, config, the lanes' hooks, the relay, inbox, hold file and wake
                                          without touching the lanes (read-only; exit 1 when a check fails)
+  cc-parallel conflicts [--now]          files two lanes have both changed, as the relay last saw them (--now:
+                                         read git afresh); status, the wall and relay.log show them too
   cc-parallel plan [new GOAL|show|check|go CODE]   one goal split across lanes: plan it, list, show, check
                                          or queue a plan in
                                          $PLANS/CODE (docs/PLANS.md)
@@ -2291,6 +2449,8 @@ case "$sub" in
   hook) cmd_hook "$@" ;;
   status) cmd_status "$@" ;;
   plan) cmd_plan "$@" ;;
+  conflicts) cmd_conflicts "$@" ;;
+  conflict-scan) conflict_scan ;;   # internal: what the relay runs every CONFLICT_EVERY polls
   budget) cmd_budget "$@" ;;
   doctor) cmd_doctor "$@" ;;
   done) cmd_done "$@" ;;
