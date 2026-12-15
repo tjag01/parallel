@@ -62,6 +62,9 @@ One bash script (`cc-parallel`), tmux and git. No daemon, no account, no network
     dark terminals; without a UTF-8 locale the marks are plain ASCII. `cc-parallel statusbar` applies it to open
     windows and walls; `up` and `wall` run it.
   - `ON_CHANGE` runs a command whenever a lane turns idle or waiting, for example a desktop notification.
+  - The dash (`DASH=on`): the wall as a read-only web page, for a browser here or, opt-in with a token, your phone
+    on your own network. Lanes, hold, inbox, wake, plans and sprint metrics; never a prompt, a pane's screen or a
+    token. See [docs/DASH.md](docs/DASH.md).
 - **Conflict radar:** once a minute the relay checks which files each lane has changed (its branch since `main`, plus
   uncommitted and untracked files). When two lanes have changed the same file, `status` lists the pair and the files,
   the wall shows `⇄ B` on each lane's title and counts the overlaps, `relay.log` records it, and the wake gets a
@@ -253,6 +256,7 @@ change:
 | `CONFLICT_IGNORE` | empty | Globs of files an overlap never counts, e.g. `"Cargo.lock *.snap"`. |
 | `BUDGET_TOKENS`, `BUDGET_USD`, `BUDGET_DAY_TOKENS`, `BUDGET_DAY_USD` | empty | Spend caps: a lane's current task, and the lane over any 24 h, in tokens (fresh input + cache writes + output) or estimated dollars (at `PRICE_<model>`). `NAME_<lane>` sets one lane's. A lane over a cap gets no launch or relay until `cc-parallel budget lift`, and the wake a `CAP` event. A plan's cap is a `budget tokens=... usd=...` line in its `plan.md`. See [docs/BUDGETS.md](docs/BUDGETS.md). |
 | `BUDGET_ACTION` | `hold` | `block`: a capped lane's hooks also refuse its tool calls, so its turn winds down. |
+| `DASH`, `DASH_BIND`, `DASH_PORT` | `off`, `127.0.0.1`, `8765` | `on`: the relay keeps a read-only web page of the wall and serves it (needs `python3`). Loopback by default; `DASH_BIND=0.0.0.0` opens it to your network behind a token (`cc-parallel dash url`). See [docs/DASH.md](docs/DASH.md). |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. A launch queued for a resumed session nobody has given work to replaces it with a fresh session. |
 | `AUTOSTART_POLL` | `30` | Seconds between two looks at `HOLD_FILE` while `autostart run` waits at boot ([docs/AUTOSTART.md](docs/AUTOSTART.md)). |
 | `HELD_WARN_MIN` | 15 | The relay logs one `WARN HELD` line for an inbox file it has held this many minutes. `0`: no warning. |
