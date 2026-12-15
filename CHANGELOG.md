@@ -2,6 +2,23 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.31 (15 Dec 2026)
+
+- **The relay updates itself.** `AUTO_UPDATE` (default `restart`): between two polls, when the installed
+  cc-parallel declares a newer `VERSION` than the running relay, the relay hands over to it (`exec`: the same pid
+  and window, a fresh `START` line), so an upgrade no longer needs the relay window killed by hand. With
+  `AUTO_UPDATE="pull"` it also fetches its own checkout every `AUTO_UPDATE_EVERY` (600) s and fast-forwards it to a
+  newer upstream version, but only with no local changes or own commits, with the machine free (`HOLD_FILE` and the
+  pressure thresholds), with every GitHub check on that commit passed (`AUTO_UPDATE_CI`, via `gh` or the public API)
+  and with the new script parsing and reporting its version. It never restarts into a script that does not. Every
+  pull, restart and wait is an `UPDATE` line in `relay.log`, each wait once. `doctor` reports the mode. `off` keeps
+  the old behaviour. See [docs/UPDATE.md](docs/UPDATE.md).
+- Tests: `tests/update-smoke.sh` (a local upstream, holds, local changes, a broken script, the three modes); CI runs
+  it on Linux and macOS.
+- **A finished lane's clock stops.** The time on a lane's status line ran from its launch for ever, so a lane that
+  finished days ago read `110h16m`. It now stops when the lane runs `cc-parallel done` (the `.done` file's time) or
+  when its session ends or STOPs (its last state change); it runs on only while the lane is on its task.
+
 ## 0.2.30 (15 Dec 2026)
 
 - **Lanes on other machines, over SSH.** `LANE_HOST_<lane>="user@host"` runs that lane on another computer, in a

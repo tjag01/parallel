@@ -373,6 +373,16 @@ cp "$RV" "$RV.real"; echo 0.0.1 >"$RV"
 check "bar: a relay on an older version shows it in red, with what is installed" bash -c "'$CCP' bar B | grep -q '^#\[bg=colour203[^]]*\] PARALLEL v0.0.1 #.*installed v$(cat "$RV.real"): restart relay'"
 mv "$RV.real" "$RV"
 check "bar --border: a wall pane's title has no version badge" bash -c "! '$CCP' bar --border B | grep -q PARALLEL"
+# The clock on a lane: running while it is on its task, stopped when the task is done or the session has ended.
+SD="$XDG_STATE_HOME/cc-parallel/status"; mkdir -p "$SD/keep-F"; for f in F F.code F.done; do [ -e "$SD/$f" ] && mv "$SD/$f" "$SD/keep-F/"; done
+echo T9 >"$SD/F.code"; touch -t "$(ago 7200)" "$SD/F.code"
+echo working >"$SD/F"; touch -t "$(ago 3600)" "$SD/F"
+check "bar: a working lane's clock runs from its launch" bash -c "'$CCP' bar F | grep -q '\]2h00m '"
+echo ended >"$SD/F"; touch -t "$(ago 3600)" "$SD/F"
+check "bar: an ended lane's clock stops when its session ended" bash -c "'$CCP' bar F | grep -q '\]1h00m '"
+echo idle >"$SD/F"; touch "$SD/F"; : >"$SD/F.done"; touch -t "$(ago 1800)" "$SD/F.done"
+check "bar: a done lane's clock stops when it ran cc-parallel done" bash -c "'$CCP' bar F | grep -q '\]1h30m '"
+rm -f "$SD/F" "$SD/F.code" "$SD/F.done"; mv "$SD/keep-F/"* "$SD/" 2>/dev/null; rmdir "$SD/keep-F"
 
 # macOS's tmux names a pane by its executable, and Claude Code's native installer runs a binary named by its version.
 mkdir -p "$WORK/stub2"; cp "$(command -v bash)" "$WORK/stub2/2.1.31"

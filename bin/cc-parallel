@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.30"
+VERSION="0.2.31"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -94,6 +94,11 @@ POLL=10                            # relay poll, seconds
 GC_GLOBS=""                        # build caches the relay may remove, as globs under each lane dir, e.g. "target/*-scratch/clone/target"
 GC_MIN_FREE_GB=100                 # the relay collects when the lanes' disk has less free than this (and after any lane says done)
 GC_MIN_AGE_MIN=60                  # never remove a cache touched in the last N minutes
+AUTO_UPDATE="restart"              # restart: the relay restarts itself, between two polls, when the installed cc-parallel is a
+                                   # newer version than the one it runs. pull: also fetch this checkout's upstream every
+                                   # AUTO_UPDATE_EVERY s and fast-forward to a newer version first. off: neither (docs/UPDATE.md)
+AUTO_UPDATE_EVERY=600              # pull: seconds between two fetches
+AUTO_UPDATE_CI="on"                # pull: only a commit whose GitHub checks have all passed (gh, or the public API with curl)
 # How the status line names each model: MODEL_LABEL_<model>, read indirectly by label_model (unset = the model name).
 # shellcheck disable=SC2034
 MODEL_LABEL_opus="Opus 5.5"
@@ -833,11 +838,6 @@ lane_look() {
   local l="$1" st="" since el
   [ -f "$STATUS/$l" ] && read -r st _ <"$STATUS/$l"
   look_lab="-"; [ -f "$STATUS/$l.label" ] && look_lab="$(<"$STATUS/$l.label")"; look_lab="${look_lab//#/}"
-  look_time="-"
-  if [ -f "$STATUS/$l.code" ]; then
-    since="$(mtime "$STATUS/$l.code" || date +%s)"; el=$(( ($(date +%s) - since) / 60 ))
-    look_time="$(( el / 60 ))h$(printf '%02d' $(( el % 60 )))m"
-  fi
   case "$st" in
     working) look_key=working; look_col=colour71; look_word=working ;;
     waiting|idle|starting) look_key=waiting; look_col=colour214; look_word="$st" ;;
@@ -847,6 +847,18 @@ lane_look() {
   elif [ "$st" != working ] && lane_stopped "$l"; then look_key=stop; look_col=colour203; look_word=STOP; fi
   if is_remote "$l" && [ -f "$STATUS/$l.host" ]; then   # its host cannot be reached: what is shown may be old
     local hs=""; read -r hs _ <"$STATUS/$l.host"; [ "$hs" = down ] && { look_key=ended; look_col=colour245; look_word=offline; }
+  fi
+  # The time on the task: from its launch until now while the lane is on it; once it is done, stopped or its session
+  # has ended, until then (the .done file, or the last state change), so a finished lane's clock does not run on.
+  look_time="-"
+  if [ -f "$STATUS/$l.code" ]; then
+    local end; end="$(date +%s)"; since="$(mtime "$STATUS/$l.code" || echo "$end")"
+    case "$look_key" in
+      done) end="$(mtime "$STATUS/$l.done" || echo "$end")" ;;
+      stop|ended) [ "$look_word" = offline ] || [ ! -f "$STATUS/$l" ] || end="$(mtime "$STATUS/$l" || echo "$end")" ;;
+    esac
+    [ "$end" -ge "$since" ] 2>/dev/null || end="$since"
+    el=$(( (end - since) / 60 )); look_time="$(( el / 60 ))h$(printf '%02d' $(( el % 60 )))m"
   fi
   if utf8; then case "$look_key" in done) look_mark="✓" ;; stop) look_mark="■" ;; ended) look_mark="○" ;; *) look_mark="●" ;; esac
   else case "$look_key" in done) look_mark="+" ;; stop) look_mark="!" ;; ended) look_mark="-" ;; *) look_mark="*" ;; esac; fi
@@ -948,6 +960,33 @@ cmd_statusbar() {
     wall_look -S "$sock" "${tag//_/ }"
   done
   return 0
+}
+file_version() { sed -n 's/^VERSION="\([^"]*\)".*/\1/p' "$1" 2>/dev/null | head -n 1; }   # FILE: the VERSION a cc-parallel script declares
+ver_newer() { # A B: 0 when version A is newer than B (numeric parts compared in turn; anything else is not newer)
+  local IFS=. i a b; local -a x y; read -r -a x <<<"$1"; read -r -a y <<<"$2"
+  for ((i = 0; i < ${#x[@]} || i < ${#y[@]}; i++)); do
+    a="${x[i]:-0}"; b="${y[i]:-0}"; [[ $a =~ ^[0-9]+$ && $b =~ ^[0-9]+$ ]] || return 1
+    ((10#$a > 10#$b)) && return 0; ((10#$a < 10#$b)) && return 1
+  done; return 1; }
+script_runs() { # FILE VERSION: the script parses and, run, reports that version (what the relay checks before it runs one)
+  bash -n "$1" 2>/dev/null && [ "$(bash "$1" version 2>/dev/null)" = "cc-parallel $2" ]; }
+ci_state() { # DIR SHA: "success", or why not ("pending ...", "failure ...", "unknown ..."): the GitHub check runs of SHA
+  local up url repo json
+  up="$(git -C "$1" rev-parse --abbrev-ref '@{u}' 2>/dev/null)"; url="$(git -C "$1" remote get-url "${up%%/*}" 2>/dev/null)"
+  repo="$(printf '%s' "$url" | sed -nE 's#^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+)$#\2#p')"; repo="${repo%.git}"
+  [ -n "$repo" ] || { echo "unknown (the upstream is not on GitHub)"; return 0; }
+  if command -v gh >/dev/null 2>&1 && json="$(gh api "repos/$repo/commits/$2/check-runs?per_page=100" 2>/dev/null)"; then :
+  elif command -v curl >/dev/null 2>&1 && json="$(curl -fsS -m 30 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$repo/commits/$2/check-runs?per_page=100" 2>/dev/null)"; then :
+  else echo "unknown (GitHub could not be reached)"; return 0; fi
+  command -v python3 >/dev/null 2>&1 || { echo "unknown (python3 is needed to read GitHub's answer)"; return 0; }
+  printf '%s' "$json" | python3 -c '
+import json, sys
+try: runs = json.load(sys.stdin)["check_runs"]
+except Exception: print("unknown (an answer GitHub did not mean)"); sys.exit()
+if not runs: print("pending (no checks have run yet)"); sys.exit()
+busy = [r["name"] for r in runs if r.get("status") != "completed"]
+bad = [r["name"] for r in runs if r.get("status") == "completed" and r.get("conclusion") not in ("success", "neutral", "skipped")]
+print("failure (%s)" % ", ".join(bad) if bad else "pending (%s)" % ", ".join(busy) if busy else "success")'
 }
 relay_running() { # a relay that died but was never reaped (a zombie: kill -0 still answers) is not running
   local p; [ -f "$RELAY/log/relay.pid" ] && p="$(cat "$RELAY/log/relay.pid")" && kill -0 "$p" 2>/dev/null || return 1
@@ -2406,6 +2445,17 @@ cmd_doctor() {
     local fg; fg="$(free_gb)"
     [ -n "$fg" ] && { [ "$fg" -lt "$GC_MIN_FREE_GB" ] && d_warn "$fg GB free on the lanes' disk, under GC_MIN_FREE_GB ($GC_MIN_FREE_GB)" || d_ok "$fg GB free on the lanes' disk"; }
   fi
+  case "$AUTO_UPDATE" in
+    off) d_ok "AUTO_UPDATE is off: after an upgrade, restart the relay yourself" ;;
+    restart) d_ok "AUTO_UPDATE=restart: the relay restarts itself into a newer installed version" ;;
+    pull)
+      local ud; ud="$(cd "$(dirname "$SELF")/.." && pwd -P)"
+      if ! git -C "$ud" rev-parse -q --verify '@{u}' >/dev/null 2>&1; then d_fail "AUTO_UPDATE=pull, but $ud is not a git checkout with an upstream"
+      elif [ -n "$(git -C "$ud" status --porcelain --untracked-files=no 2>/dev/null)" ]; then d_warn "AUTO_UPDATE=pull, but $ud has local changes: nothing is pulled until they are gone"
+      else d_ok "AUTO_UPDATE=pull: the relay fast-forwards $ud to newer versions of $(git -C "$ud" rev-parse --abbrev-ref '@{u}') every ${AUTO_UPDATE_EVERY}s$([ "$AUTO_UPDATE_CI" = on ] && echo ', once their CI has passed')"; fi
+      [[ $AUTO_UPDATE_EVERY =~ ^[0-9]+$ ]] || d_fail "AUTO_UPDATE_EVERY ($AUTO_UPDATE_EVERY) is not a number of seconds" ;;
+    *) d_fail "AUTO_UPDATE is \"$AUTO_UPDATE\": it must be off, restart or pull" ;;
+  esac
 
   if dash_on; then
     command -v python3 >/dev/null 2>&1 && d_ok "python3 is there to serve the dash" || d_fail "DASH is on but python3 is not installed"
@@ -2748,6 +2798,7 @@ cmd_relay() {
   mkdir -p "$RELAY"/{inbox,sent,rejected,panes,log} "$STATUS"
   local LOG="$RELAY/log/relay.log"
   log() { printf '%s %s\n' "$(now)" "$*" >>"$LOG"; }
+  local -a RELAY_ARGS=("$@")
   pane_cmd() { lane_cmd "$1"; }
   is_cc() { lane_runs_agent "$1"; }   # the lane's agent (Claude Code unless AGENT says otherwise) is in front
   is_shell() { case "$(pane_cmd "$1")" in bash|zsh|sh|fish) return 0 ;; *) return 1 ;; esac; }
@@ -2974,6 +3025,41 @@ cmd_relay() {
     log "DASH serving $(dash_url) (pid $DASH_PID$(dash_local || echo ', token needed'))"
   }
   dash_stop() { [ -n "$DASH_PID" ] && [ "$DASH_PID" != none ] && kill "$DASH_PID" 2>/dev/null; rm -f "$DASH_DIR/server.pid"; return 0; }
+  UPD_AT=0; UPD_SAID=""
+  upd_say() { [ "$1" = "$UPD_SAID" ] || { log "UPDATE $1"; UPD_SAID="$1"; }; }   # each news once, not on every poll
+  update_pull() { # AUTO_UPDATE=pull: now and then, fast-forward this checkout to a newer version its upstream has
+    local t d upv sha tmp ci; t="$(date +%s)"
+    [ $((t - UPD_AT)) -ge "$AUTO_UPDATE_EVERY" ] || return 0; UPD_AT="$t"
+    d="$(cd "$(dirname "$SELF")/.." && pwd -P)"
+    [ "$(cd "$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null && pwd -P)" = "$d" ] || { upd_say "no pull: $d is not a git checkout"; return 0; }
+    git -C "$d" rev-parse -q --verify '@{u}' >/dev/null 2>&1 || { upd_say "no pull: the branch in $d has no upstream"; return 0; }
+    if command -v timeout >/dev/null 2>&1; then timeout 120 git -C "$d" fetch -q 2>/dev/null; else git -C "$d" fetch -q 2>/dev/null; fi \
+      || { upd_say "no pull: fetch failed in $d (offline?)"; return 0; }
+    tmp="$(mktemp "${TMPDIR:-/tmp}/ccp-update.XXXXXX")"
+    git -C "$d" show '@{u}:bin/cc-parallel' >"$tmp" 2>/dev/null; upv="$(file_version "$tmp")"
+    if [ -z "$upv" ] || ! ver_newer "$upv" "$(file_version "$SELF")"; then rm -f "$tmp"; return 0; fi
+    sha="$(git -C "$d" rev-parse '@{u}')"
+    local why=""
+    if [ -n "$(git -C "$d" status --porcelain --untracked-files=no 2>/dev/null)" ]; then why="$d has local changes"
+    elif ! git -C "$d" merge-base --is-ancestor HEAD "$sha" 2>/dev/null; then why="$d has commits of its own (not a fast-forward)"
+    elif machine_hold; then why="$HOLD_WHY"
+    elif [ "$AUTO_UPDATE_CI" = on ] && ci="$(ci_state "$d" "$sha")" && [ "$ci" != success ]; then why="its CI is $ci"
+    elif ! script_runs "$tmp" "$upv"; then why="it does not run here (bash -n, or its version line)"; fi
+    rm -f "$tmp"
+    [ -z "$why" ] || { upd_say "v$upv is upstream (${sha:0:8}); not pulled: $why"; return 0; }
+    if git -C "$d" merge -q --ff-only "$sha" >/dev/null 2>&1; then log "UPDATE pulled v$upv (${sha:0:8}) into $d"; UPD_SAID=""
+    else upd_say "v$upv is upstream (${sha:0:8}); git merge --ff-only failed in $d"; fi
+  }
+  update_restart() { # the installed cc-parallel is newer than this relay: hand over to it, between two polls
+    local v; v="$(file_version "$SELF")"
+    [ -n "$v" ] && ver_newer "$v" "$VERSION" || return 0
+    if machine_hold; then upd_say "v$v is installed; the relay restarts into it when the machine is free ($HOLD_WHY)"; return 0; fi
+    script_runs "$SELF" "$v" || { upd_say "v$v is installed but does not run (bash -n, or its version line); the relay stays on v$VERSION"; return 0; }
+    log "UPDATE relay v$VERSION -> v$v: restarting (pid $$)"
+    dash_stop; trap - EXIT TERM; log "EXIT relay (pid $$) for the update"
+    rm -f "$RELAY/log/relay.pid"
+    exec "$SELF" relay "${RELAY_ARGS[@]}"
+  }
   trap 'dash_stop; log "EXIT relay (pid $$)"' EXIT
   trap 'log "TERM relay (pid $$)"; exit 143' TERM
   echo "$VERSION" >"$RELAY/log/relay.version"
@@ -3011,6 +3097,7 @@ cmd_relay() {
     if [ -n "$GC_GLOBS" ] && { [ "${GC_DUE:-0}" = 1 ] || { [ $((n % 30)) -eq 0 ] && [ "$(free_gb)" -lt "$GC_MIN_FREE_GB" ]; }; }; then
       log "GC start (free $(free_gb) GB)"; cmd_gc 2>&1 | while IFS= read -r line; do log "$line"; done; log "GC end (free $(free_gb) GB)"; GC_DUE=0
     fi
+    case "$AUTO_UPDATE" in pull) update_pull; update_restart ;; restart) update_restart ;; esac   # before the inbox: a launch goes out on the new version
     for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] || continue; handle "$(basename -- "$p")"; done
     [ $((n % 6)) -eq 3 ] && plan_watch
     [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % CONFLICT_EVERY)) -eq 1 ] && conflict_scan
