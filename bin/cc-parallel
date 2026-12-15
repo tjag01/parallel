@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.27"
+VERSION="0.2.29"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -104,6 +104,18 @@ MODEL_LABEL_sonnet="Sonnet"
 STOP_GLOB="target/*-scratch/drafts/STOP_QUESTIONS.md"   # a lane is "stopped" (red) when such a file, under its dir, is newer than its last launch or relay
 WALL_MAX="${WALL_MAX:-9}"                         # lanes per wall before cc-parallel asks you to pick a subset
 HOLD_FILE=""                       # a file whose first line says HOLD or FREE; while it says anything but FREE the relay starts no launch
+# Machine pressure: the relay also holds launches while the machine itself is busy (docs/RELAY.md, "Machine
+# pressure"). Each threshold is off while empty. A sensor this machine lacks (no temperature on macOS or in WSL)
+# is skipped, and doctor says so; a threshold that is not a number holds, as a broken HOLD_FILE does.
+HOLD_MIN_FREE_MB=""                # hold while available RAM is under this many MB, e.g. 4096
+HOLD_MAX_LOAD=""                   # hold while the 1-minute load average per CPU core is over this, e.g. 1.5
+HOLD_MAX_TEMP_C=""                 # hold while the hottest CPU temperature sensor reads over this many °C, e.g. 90
+HOLD_COOLDOWN=120                  # after the last reading over a threshold, keep holding this many seconds (no flapping)
+HOLD_LAUNCH_GAP=30                 # with any threshold set: at least this many seconds between two launches, so the
+                                   # next reading sees the last one's Claude Code loaded before another starts
+MEMINFO="/proc/meminfo"            # where the readings come from on Linux and WSL (macOS uses vm_stat and sysctl)
+LOADAVG="/proc/loadavg"
+THERMAL_GLOB="/sys/class/thermal/thermal_zone*/temp"
 # The wake: run WAKE_CMD once per batch of lane events, so a supervisor agent can act when a lane stops or finishes.
 WAKE_CMD=""                        # a command (run with sh -c) given WAKE_EVENTS_FILE; empty: no wake
 WAKE_LANE_GLOBS=""                 # NAME=glob pairs under each lane dir; a new or changed match is an event, e.g. "STOP=target/*-scratch/drafts/STOP_QUESTIONS.md"
@@ -168,6 +180,13 @@ PRICE_sonnet="2 2.50 0.10 10"
 PRICE_fable="8 10 0.20 40"
 # shellcheck disable=SC2034
 PRICE_haiku="0.10 0.125 0.01 0.50"
+DASH="off"                         # on: the relay keeps a read-only web page of the wall and serves it (python3; cc-parallel dash)
+DASH_BIND="127.0.0.1"              # where the page listens: loopback by default. 0.0.0.0 (or a LAN address) opens it to your
+                                   # network and then needs the token in DASH_TOKEN_FILE (made for you; cc-parallel dash url)
+DASH_PORT=8765                     # its port (a second session on the same machine, with its own config, needs another)
+DASH_TOKEN_FILE=""                 # the token's file; empty: $CONF_DIR/dash.token
+DASH_EVERY=30                      # the relay rewrites the page every N seconds
+DASH_REFRESH=15                    # the page reloads itself every N seconds
 # Agents (docs/AGENTS.md). A lane runs Claude Code unless AGENT, or AGENT_<lane> for one lane, names another adapter.
 AGENT="claude"                     # claude | codex | gemini | one you define in this config
 AGENT_IDLE_SECS=45                 # an agent whose state is read from its pane is idle once the pane is still this long
@@ -207,19 +226,19 @@ codex_notify() { # -c override: Codex runs this on every agent-turn-complete, wi
   printf 'notify=["%s","hook","idle","--argv"]' "$q"
 }
 agent_codex_launch() {
-  local mf=(); [ "$1" = default ] || mf=(--model "$1")
+  local modelflag=(); [ "$1" = default ] || modelflag=(--model "$1")
   # shellcheck disable=SC2086  # CODEX_FLAGS is a list of words
-  exec "$CODEX_BIN" ${mf[@]+"${mf[@]}"} -c "$(codex_notify)" $CODEX_FLAGS "$2"
+  exec "$CODEX_BIN" ${modelflag[@]+"${modelflag[@]}"} -c "$(codex_notify)" $CODEX_FLAGS "$2"
 }
 agent_codex_resume() {
-  local mf=(); [ "$2" = default ] || mf=(--model "$2")
+  local modelflag=(); [ "$2" = default ] || modelflag=(--model "$2")
   # shellcheck disable=SC2086
-  exec "$CODEX_BIN" resume ${mf[@]+"${mf[@]}"} -c "$(codex_notify)" $CODEX_FLAGS "$1"
+  exec "$CODEX_BIN" resume ${modelflag[@]+"${modelflag[@]}"} -c "$(codex_notify)" $CODEX_FLAGS "$1"
 }
 agent_gemini_launch() {
-  local mf=(); [ "$1" = default ] || mf=(--model "$1")
+  local modelflag=(); [ "$1" = default ] || modelflag=(--model "$1")
   # shellcheck disable=SC2086  # GEMINI_FLAGS is a list of words
-  exec "$GEMINI_BIN" ${mf[@]+"${mf[@]}"} $GEMINI_FLAGS --prompt-interactive "$2"
+  exec "$GEMINI_BIN" ${modelflag[@]+"${modelflag[@]}"} $GEMINI_FLAGS --prompt-interactive "$2"
 }
 codex_transcript() { # thread id -> its rollout file under CODEX_HOME, if there is one
   local f; for f in "${CODEX_HOME:-$HOME/.codex}"/sessions/*/*/*/rollout-*"$1".jsonl; do [ -f "$f" ] && { printf '%s' "$f"; return 0; }; done; return 1; }
@@ -340,6 +359,10 @@ DEFAULT_MODEL="$DEFAULT_MODEL"
 DEFAULT_MODE="$DEFAULT_MODE"
 CLAUDE_FLAGS=""
 # ON_CHANGE='$onchange'
+# Hold launches while the machine is busy (docs/RELAY.md, "Machine pressure"); each is off while unset:
+# HOLD_MIN_FREE_MB=4096            # available RAM, MB
+# HOLD_MAX_LOAD=1.5                # 1-minute load average per CPU core
+# HOLD_MAX_TEMP_C=90               # hottest temperature sensor, °C (none on macOS)
 EOF
     echo "wrote $CONF"
   fi
@@ -416,7 +439,9 @@ cmd_up() {
   local l d why sid held=""
   # Under a machine hold no session is resumed (a resumed session can start work, as a launch does): the lanes come
   # back at a shell, and `cc-parallel restore LANE` brings each back once HOLD_FILE says FREE.
-  [ "$restore" = on ] && machine_hold && held="$HOLD_WHY"
+  # A busy machine (HOLD_MIN_FREE_MB and the rest) does not stop a restore: a reboot's load would leave every lane at a
+  # shell for good. Only HOLD_FILE, which a person or a build script sets, does.
+  [ "$restore" = on ] && file_hold && held="$HOLD_WHY"
   for l in $LANES; do
     d="$(lane_dir "$l")"; [ -d "$d" ] || { echo "lane $l: $d does not exist (run cc-parallel init)" >&2; continue; }
     [ -n "$(win "$l")" ] && continue
@@ -629,7 +654,12 @@ cmd_statusbar() {
 relay_running() { # a relay that died but was never reaped (a zombie: kill -0 still answers) is not running
   local p; [ -f "$RELAY/log/relay.pid" ] && p="$(cat "$RELAY/log/relay.pid")" && kill -0 "$p" 2>/dev/null || return 1
   case "$(ps -o stat= -p "$p" 2>/dev/null)" in *Z*) return 1 ;; esac; return 0; }
-machine_hold() { # 0 = held (why in HOLD_WHY); 1 = free. No HOLD_FILE: always free. Fail-closed: missing, empty or unknown holds.
+machine_hold() { # 0 = held (why in HOLD_WHY): HOLD_FILE holds or the machine is busy; 1 = free. Gates every launch.
+  file_hold && return 0
+  machine_busy && { HOLD_WHY="$BUSY_WHY"; return 0; }
+  HOLD_WHY=""; return 1
+}
+file_hold() { # 0 = held (why in HOLD_WHY); 1 = free. No HOLD_FILE: always free. Fail-closed: missing, empty or unknown holds.
   HOLD_WHY=""; [ -n "$HOLD_FILE" ] || return 1
   [ -f "$HOLD_FILE" ] && [ -r "$HOLD_FILE" ] || { HOLD_WHY="machine hold ($HOLD_FILE missing or unreadable)"; return 0; }
   local w; read -r w _ <<<"$(first_line "$HOLD_FILE")"
@@ -639,6 +669,66 @@ machine_hold() { # 0 = held (why in HOLD_WHY); 1 = free. No HOLD_FILE: always fr
     *) HOLD_WHY="machine hold ($HOLD_FILE line 1 is neither HOLD nor FREE)" ;;
   esac
   return 0
+}
+
+# Machine pressure. machine_read sets M_FREE_MB (available RAM), M_LOAD (1-minute load per core, two decimals) and
+# M_TEMP (hottest sensor, whole °C); each is empty when this machine has no such reading. Cached for 2 seconds.
+pressure_on() { [ -n "$HOLD_MIN_FREE_MB$HOLD_MAX_LOAD$HOLD_MAX_TEMP_C" ]; }
+M_AT=""
+machine_read() {
+  [ -n "$M_AT" ] && [ $((SECONDS - M_AT)) -lt 2 ] && return 0
+  M_AT="$SECONDS"; M_FREE_MB=""; M_LOAD=""; M_TEMP=""
+  local cores l1 f t v best=""
+  if [ -r "$MEMINFO" ]; then
+    M_FREE_MB="$(awk '$1 == "MemAvailable:" { print int($2 / 1024); exit }' "$MEMINFO" 2>/dev/null)"
+  elif command -v vm_stat >/dev/null 2>&1; then   # macOS: free + inactive + speculative pages are there for the taking
+    M_FREE_MB="$(vm_stat 2>/dev/null | awk '/page size of/ { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) ps = $i }
+      /^Pages (free|inactive|speculative):/ { gsub(/\./, "", $NF); n += $NF } END { if (ps && n) print int(n * ps / 1048576) }')"
+  fi
+  cores="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null)"
+  [[ "$cores" =~ ^[1-9][0-9]*$ ]] || cores=1
+  if [ -r "$LOADAVG" ]; then read -r l1 _ <"$LOADAVG"
+  else l1="$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{ print $1 }')"; fi   # macOS: "{ 1.23 1.45 1.67 }"
+  [[ "${l1:-}" =~ ^[0-9]+([.,][0-9]+)?$ ]] && M_LOAD="$(awk -v l="${l1/,/.}" -v c="$cores" 'BEGIN { printf "%.2f", l / c }')"
+  for f in $THERMAL_GLOB; do   # millidegrees; 0, negative and over 150 °C are a sensor that is not wired up
+    [ -r "$f" ] || continue; v=""; read -r v <"$f" 2>/dev/null || continue
+    [[ "$v" =~ ^[0-9]+$ ]] || continue; t=$((v / 1000))
+    [ "$t" -gt 0 ] && [ "$t" -lt 150 ] && { [ -z "$best" ] || [ "$t" -gt "$best" ]; } && best="$t"
+  done
+  M_TEMP="$best"
+}
+pressure_limits() { # "holds under 4096 MB free, over 1.5 load/core" for the thresholds that are set
+  local o=""
+  [ -z "$HOLD_MIN_FREE_MB" ] || o+="${o:+, }under $HOLD_MIN_FREE_MB MB free"
+  [ -z "$HOLD_MAX_LOAD" ] || o+="${o:+, }over $HOLD_MAX_LOAD load/core"
+  [ -z "$HOLD_MAX_TEMP_C" ] || o+="${o:+, }over $HOLD_MAX_TEMP_C°C"
+  printf 'holds %s' "$o"
+}
+machine_seen() { # the readings, for the log and status: "free RAM 3021 MB · load 0.42/core · temp 64°C"
+  machine_read
+  printf 'free RAM %s · load %s · temp %s' "${M_FREE_MB:-n/a}${M_FREE_MB:+ MB}" "${M_LOAD:-n/a}${M_LOAD:+/core}" "${M_TEMP:-n/a}${M_TEMP:+°C}"
+}
+machine_busy() { # 0 = busy (why in BUSY_WHY, worded the same while the cause lasts, so a hold logs once); 1 = not.
+  # Writes $STATE_DIR/machine-busy ("<epoch> <cause>") on a reading over a threshold, unless READ_ONLY is set (status,
+  # doctor): for HOLD_COOLDOWN seconds after that, still busy ("cooling down"), so a launch does not flap the reading.
+  BUSY_WHY=""; pressure_on || return 1
+  local over="" bad="" k v
+  for k in HOLD_MIN_FREE_MB HOLD_MAX_TEMP_C; do v="${!k}"; [ -z "$v" ] || [[ "$v" =~ ^[0-9]+$ ]] || bad+=" $k=$v"; done
+  [ -z "$HOLD_MAX_LOAD" ] || [[ "$HOLD_MAX_LOAD" =~ ^[0-9]+(\.[0-9]+)?$ ]] || bad+=" HOLD_MAX_LOAD=$HOLD_MAX_LOAD"
+  [ -z "$bad" ] || { BUSY_WHY="machine hold (not a number:$bad)"; return 0; }
+  machine_read
+  [ -n "$HOLD_MIN_FREE_MB" ] && [ -n "$M_FREE_MB" ] && [ "$M_FREE_MB" -lt "$HOLD_MIN_FREE_MB" ] && over+="${over:+, }free RAM under $HOLD_MIN_FREE_MB MB"
+  [ -n "$HOLD_MAX_LOAD" ] && [ -n "$M_LOAD" ] && awk -v l="$M_LOAD" -v m="$HOLD_MAX_LOAD" 'BEGIN { exit !(l > m) }' && over+="${over:+, }load over $HOLD_MAX_LOAD per core"
+  [ -n "$HOLD_MAX_TEMP_C" ] && [ -n "$M_TEMP" ] && [ "$M_TEMP" -gt "$HOLD_MAX_TEMP_C" ] && over+="${over:+, }temperature over $HOLD_MAX_TEMP_C°C"
+  local mf="$STATE_DIR/machine-busy" at cause
+  if [ -n "$over" ]; then
+    BUSY_WHY="machine busy ($over)"
+    [ -n "${READ_ONLY:-}" ] || { mkdir -p "$STATE_DIR" && printf '%s %s\n' "$(date +%s)" "$over" >"$mf"; }
+    return 0
+  fi
+  [ -f "$mf" ] && read -r at cause <"$mf" && [[ "$at" =~ ^[0-9]+$ ]] && [ $(( $(date +%s) - at )) -lt "$HOLD_COOLDOWN" ] &&
+    { BUSY_WHY="machine cooling down (was $cause; free once ${HOLD_COOLDOWN}s pass with every reading under)"; return 0; }
+  return 1
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -785,7 +875,7 @@ cmd_restore() {
   is_lane "$lane" || die "restore: usage: cc-parallel restore <lane>"
   dir="$(lane_dir "$lane")"; [ -d "$dir" ] || die "restore: lane directory not found: $dir"
   why="$(restorable "$lane")" || die "restore: lane $lane has nothing to resume: $why"
-  machine_hold && die "restore: $HOLD_WHY; not resuming lane $lane until it says FREE"
+  file_hold && die "restore: $HOLD_WHY; not resuming lane $lane until it says FREE"
   id="$(session_id "$lane")"
   local agent model was; agent="$(launched_agent "$lane")"; was="$(lane_model "$lane")"; model="$was"
   [ "$agent" != claude ] || model="$(floored "$was")" || die "restore: lane $lane ran $was, below MODEL_FLOOR $MODEL_FLOOR (MODEL_FLOOR_ACTION refuse); not resumed"
@@ -1669,8 +1759,11 @@ cmd_status() {
     echo
   else echo "relay:  not running (cc-parallel up starts it)"; fi
   if [ -z "$HOLD_FILE" ]; then echo "hold:   no HOLD_FILE set (launches are never held for the machine)"
-  elif machine_hold; then echo "hold:   HOLD, launches wait: $HOLD_WHY"
+  elif file_hold; then echo "hold:   HOLD, launches wait: $HOLD_WHY"
   else echo "hold:   FREE ($HOLD_FILE)"; fi
+  if ! pressure_on; then echo "machine: not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD or HOLD_MAX_TEMP_C set)"
+  elif READ_ONLY=1 machine_busy; then echo "machine: BUSY, launches wait: $BUSY_WHY · $(machine_seen)"
+  else echo "machine: OK · $(machine_seen) ($(pressure_limits))"; fi
   local p f n=0 why t r
   for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] && n=$((n + 1)); done
   echo "inbox:  $n waiting"
@@ -1687,6 +1780,13 @@ cmd_status() {
     if [ "$n" -gt 3 ]; then echo "rejected in the last 24 h: $n, the last 3:"; else echo "rejected in the last 24 h: $n"; fi
     [ "$n" -gt 0 ] && tail -n 20000 "$RELAY/log/relay.log" | awk -v c="$cut" '$1 >= c && $2 == "REJECT"' | tail -n 3 | sed 's/^/  /'
   fi
+  if dash_on; then
+    local dp pa; dp="$(cat "$DASH_DIR/server.pid" 2>/dev/null)"; pa="$(mtime "$DASH_DIR/index.html")"
+    printf 'dash:   on, %s' "$(dash_url)"
+    if [ -n "$dp" ] && kill -0 "$dp" 2>/dev/null; then printf ' (server pid %s%s)' "$dp" "$(dash_local || echo ', token needed: cc-parallel dash url')"
+    else printf ' (no server running; the relay starts it)'; fi
+    [ -n "$pa" ] && printf ', page written %s ago' "$(age_str $(( now_s - pa )))"; echo
+  else echo "dash:   off (DASH=on shows the wall as a read-only web page)"; fi
   if [ -z "$WAKE_CMD" ]; then echo "wake:   off (WAKE_CMD is empty)"; return 0; fi
   local pend=0 quiet=0 _t _l nm _p bp
   if [ -s "$WAKE/pending" ]; then
@@ -1865,8 +1965,25 @@ cmd_doctor() {
 
   # The hold file.
   if [ -z "$HOLD_FILE" ]; then d_ok "no HOLD_FILE: launches are never held for the machine"
-  elif machine_hold; then d_warn "$HOLD_WHY: launches and resumes wait for FREE"
+  elif file_hold; then d_warn "$HOLD_WHY: launches and resumes wait for FREE"
   else d_ok "HOLD_FILE $HOLD_FILE says FREE"; fi
+
+  # Machine pressure.
+  if ! pressure_on; then d_ok "machine pressure is not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD or HOLD_MAX_TEMP_C)"
+  else
+    machine_read
+    local k v r
+    local u
+    for k in "HOLD_MIN_FREE_MB:M_FREE_MB: MB:free RAM" "HOLD_MAX_LOAD:M_LOAD:/core:load" "HOLD_MAX_TEMP_C:M_TEMP:°C:temperature"; do
+      IFS=: read -r v r u _ <<<"$k"; [ -n "${!v}" ] || continue
+      if [ -n "${!r}" ]; then d_ok "$v=${!v}: this machine reads ${k##*:} ${!r}$u"
+      else d_warn "$v=${!v}: this machine has no ${k##*:} reading, so it is ignored"; fi
+    done
+    if READ_ONLY=1 machine_busy; then
+      case "$BUSY_WHY" in "machine hold (not a number"*) d_fail "$BUSY_WHY: every launch holds until it is fixed" ;;
+        *) d_warn "$BUSY_WHY: launches wait (resumes do not)" ;; esac
+    fi
+  fi
 
   # The wake.
   if [ -z "$WAKE_CMD" ]; then d_ok "the wake is off (WAKE_CMD is empty)"
@@ -1911,8 +2028,289 @@ cmd_doctor() {
     [ -n "$fg" ] && { [ "$fg" -lt "$GC_MIN_FREE_GB" ] && d_warn "$fg GB free on the lanes' disk, under GC_MIN_FREE_GB ($GC_MIN_FREE_GB)" || d_ok "$fg GB free on the lanes' disk"; }
   fi
 
+  if dash_on; then
+    command -v python3 >/dev/null 2>&1 && d_ok "python3 is there to serve the dash" || d_fail "DASH is on but python3 is not installed"
+    [[ $DASH_PORT =~ ^[0-9]+$ ]] || d_fail "DASH_PORT is not a port number"
+    if dash_local; then d_ok "the dash listens on loopback only ($(dash_url))"
+    else
+      local tf; tf="$(dash_token_file)"
+      if [ ! -s "$tf" ]; then d_warn "the dash listens on $DASH_BIND with no token yet in $tf (the relay makes one)"
+      elif [ -n "$(find "$tf" -perm -004 -o -perm -040 2>/dev/null)" ]; then d_warn "the dash token file $tf can be read by others (chmod 600 it)"
+      else d_ok "the dash listens on $DASH_BIND, with a token only you can read"; fi
+    fi
+    local pa; pa="$(mtime "$DASH_DIR/index.html")"
+    if [ -z "$pa" ]; then d_warn "the dash page is not written yet (the relay writes it)"
+    elif [ $(( now_s - pa )) -gt $(( DASH_EVERY * 4 + 60 )) ]; then d_warn "the dash page is $(age_str $(( now_s - pa ))) old"
+    else d_ok "the dash page was written $(age_str $(( now_s - pa ))) ago"; fi
+  fi
+
   echo; echo "doctor: $nok ok, $nwarn warning(s), $nfail failure(s)"
   [ "$nfail" -eq 0 ]
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# dash: the wall as a read-only web page, for a browser on this machine or (opt-in, with a token) a phone on the
+# LAN. With DASH="on" the relay rewrites $STATE_DIR/dash/index.html every DASH_EVERY seconds and runs a small
+# python3 server for it. The page shows what status shows (lanes, state, task, hold, inbox, wake, plans, sprints);
+# it never shows a prompt, a task file's text, a pane's screen, a Claude argument, a command line or a token.
+# The server answers GET and HEAD for / alone: it has no form, no script and nothing that writes.
+#   dash render     write the page now
+#   dash serve      serve it in the foreground (the relay runs this when DASH="on")
+#   dash url        the address to open; for a LAN bind it holds the token, so keep it to yourself
+#   dash token      make the token file if there is none (--new: a fresh token; open the new url once)
+# ---------------------------------------------------------------------------------------------------------------
+DASH_DIR="$STATE_DIR/dash"
+dash_on() { case "${DASH,,}" in on|1|true|yes) true ;; *) false ;; esac; }
+dash_token_file() { printf '%s' "${DASH_TOKEN_FILE:-$CONF_DIR/dash.token}"; }
+dash_local() { case "$DASH_BIND" in 127.*|localhost|::1) true ;; *) false ;; esac; }   # loopback: no token needed
+h() { # HTML-escape; quoted replacements, so bash 5.2's patsub_replacement leaves & alone
+  local s="$1"; s="${s//&/"&amp;"}"; s="${s//</"&lt;"}"; s="${s//>/"&gt;"}"; s="${s//\"/"&quot;"}"; s="${s//\'/"&#39;"}"; printf '%s' "$s"; }
+dash_token_make() { # [--new]: a token file only the owner can read; never printed here
+  local f; f="$(dash_token_file)"
+  [ "${1:-}" != --new ] && [ -s "$f" ] && return 0
+  command -v python3 >/dev/null 2>&1 || die "dash: python3 is needed to make a token"
+  mkdir -p "$(dirname -- "$f")" || return 1
+  (umask 077; python3 -I -c 'import secrets; print(secrets.token_urlsafe(24))' >"$f.new" && mv -f -- "$f.new" "$f")
+}
+dash_host() { # an address of this machine for the url: DASH_BIND itself, or for 0.0.0.0 / :: a LAN address
+  case "$DASH_BIND" in
+    0.0.0.0|::|"") local a=""
+      a="$(hostname -I 2>/dev/null | awk '{ print $1 }')"
+      [ -n "$a" ] || a="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null)"   # macOS
+      printf '%s' "${a:-$(hostname)}" ;;
+    *:*) printf '[%s]' "$DASH_BIND" ;;
+    *) printf '%s' "$DASH_BIND" ;;
+  esac
+}
+dash_url() { # the address without the token
+  printf 'http://%s:%s/' "$(dash_host)" "$DASH_PORT"; }
+
+dash_card() { # lane now -> one lane's card in $card (and lane_look's look_* for the counts)
+  local l="$1" st="" ts="" age="" now_s="$2"
+  lane_look "$l"
+  [ -f "$STATUS/$l" ] && read -r st ts _ <"$STATUS/$l"
+  [ -n "$ts" ] && age="$(age_str $(( now_s - ts )))"
+  local mark; case "$look_key" in done) mark="✓" ;; stop) mark="■" ;; ended) mark="○" ;; *) mark="●" ;; esac
+  printf -v card '<li class="lane %s"><span class="chip">%s</span><div><p class="st"><b>%s %s</b>%s</p><p class="task">%s</p><p class="dim">%s</p></div></li>\n' \
+    "$look_key" "$(h "$l")" "$mark" "$(h "$look_word")" "${age:+ <span class=\"dim\">for $(h "$age")</span>}" \
+    "$([ "$look_lab" = - ] || h "$look_lab")" "$([ "$look_time" = - ] && echo "no task yet" || echo "on this task $(h "$look_time")")"
+}
+dash_page() { # the page, on stdout
+  local now_s l n=0 working=0 waiting=0 stop=0 dn=0 cards="" card=""; now_s="$(date +%s)"
+  for l in $LANES; do
+    dash_card "$l" "$now_s"; cards+="$card"; n=$((n + 1))
+    case "$look_key" in working) working=$((working + 1)) ;; waiting) waiting=$((waiting + 1)) ;; stop) stop=$((stop + 1)) ;; done) dn=$((dn + 1)) ;; esac
+  done
+  local sum="$n lanes"
+  [ "$working" -gt 0 ] && sum+=" · <span class=\"c-working\">$working working</span>"
+  [ "$waiting" -gt 0 ] && sum+=" · <span class=\"c-waiting\">$waiting waiting</span>"
+  [ "$stop" -gt 0 ] && sum+=" · <span class=\"c-stop\"><b>$stop STOP</b></span>"
+  [ "$dn" -gt 0 ] && sum+=" · <span class=\"c-done\">$dn done</span>"
+  cat <<EOF
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="${DASH_REFRESH}">
+<meta name="robots" content="noindex">
+<title>Parallel · $(h "$SESSION")$([ "$stop" -gt 0 ] && echo " · $stop STOP")</title>
+<style>
+:root { color-scheme: light dark; --bg: #f6f6f4; --fg: #1d1d1b; --dim: #6b6b66; --card: #ffffff; --line: #deded8;
+  --working: #2e8b3e; --waiting: #b26a00; --stop: #c8322e; --done: #1f6fb8; --ended: #77776f; }
+@media (prefers-color-scheme: dark) { :root { --bg: #1b1b1a; --fg: #e6e6e1; --dim: #9a9a93; --card: #262624; --line: #3a3a37;
+  --working: #6cc47a; --waiting: #f0b040; --stop: #ff6b66; --done: #6cb2f0; --ended: #8f8f88; } }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg); font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 960px; margin-inline: auto; }
+h1 { font-size: 18px; margin: 0; letter-spacing: .08em; } h1 span { font-weight: 400; letter-spacing: 0; color: var(--dim); }
+h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 22px 0 8px; }
+p { margin: 2px 0; } .dim { color: var(--dim); } .sum { margin-top: 6px; }
+ul { list-style: none; margin: 0; padding: 0; }
+.lanes { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; }
+.lane { display: flex; gap: 10px; background: var(--card); border: 1px solid var(--line); border-left: 6px solid var(--k); border-radius: 8px; padding: 10px; }
+.lane .chip { flex: none; min-width: 34px; height: 34px; border-radius: 6px; background: var(--k); color: #fff; font-weight: 700; display: grid; place-items: center; }
+@media (prefers-color-scheme: dark) { .lane .chip { color: #111; } }
+.lane .st b { color: var(--k); } .lane .task { overflow-wrap: anywhere; }
+.working { --k: var(--working); } .waiting { --k: var(--waiting); } .stop { --k: var(--stop); } .done { --k: var(--done); } .ended { --k: var(--ended); }
+.c-working { color: var(--working); } .c-waiting { color: var(--waiting); } .c-stop { color: var(--stop); } .c-done { color: var(--done); }
+.box { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.box li + li { margin-top: 6px; } .bad { color: var(--stop); font-weight: 600; } .good { color: var(--working); }
+pre { margin: 0; overflow-x: auto; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.stale { background: var(--stop); color: #fff; padding: 8px 12px; border-radius: 8px; margin-top: 12px; font-weight: 600; }
+footer { margin-top: 22px; margin-bottom: 40px; font-size: 12px; }
+.badge { position: fixed; left: 0; bottom: 0; margin: 0; padding: 4px 10px; font-size: 13px; background: #2a2a28; color: #e6e6e1; border-top-right-radius: 8px; }
+.badge b { background: var(--done); color: #fff; padding: 1px 6px; border-radius: 4px; margin-right: 4px; }
+.badge.old { color: #ffb3b0; } .badge.old b { background: var(--stop); }
+</style></head><body>
+<header><h1>PARALLEL <span>$(h "$SESSION")</span></h1>
+<p class="sum">$sum</p></header>
+<!--STALE-->
+<h2>Lanes</h2>
+<ul class="lanes">
+${cards}</ul>
+EOF
+  echo '<h2>Machine</h2><ul class="box">'
+  local rv="" hb; [ -f "$RELAY/log/relay.version" ] && rv="$(<"$RELAY/log/relay.version")"; [ -n "$rv" ] || rv="$(relay_version)"
+  if relay_running; then
+    hb="$(mtime "$RELAY/log/heartbeat")"; hb="${hb:+$(( now_s - hb ))}"
+    printf '<li>relay <span class="good">running</span>, version %s, last poll %s ago' "$(h "${rv:-?}")" "$(age_str "${hb:-0}")"
+    [ -n "$hb" ] && [ "$hb" -gt $(( POLL * 3 + 60 )) ] && printf ' <span class="bad">(stalled?)</span>'
+    echo '</li>'
+  else echo '<li>relay <span class="bad">not running</span></li>'; fi
+  if [ -z "$HOLD_FILE" ]; then echo '<li>hold: none set</li>'
+  elif machine_hold; then printf '<li>hold: <span class="bad">HOLD</span>, launches wait (%s)</li>\n' "$(h "$HOLD_WHY")"
+  else echo '<li>hold: <span class="good">FREE</span></li>'; fi
+  echo '</ul>'
+  local p f cnt=0 why t r
+  for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] && cnt=$((cnt + 1)); done
+  printf '<h2>Inbox · %s waiting</h2><ul class="box">\n' "$cnt"
+  [ "$cnt" -eq 0 ] && echo '<li class="dim">nothing waiting</li>'
+  for p in "$RELAY"/inbox/*.txt; do
+    [ -e "$p" ] || continue; f="$(basename -- "$p")"
+    why="$(held_why "$f")"
+    if [ -n "$why" ]; then t="${why%% *}"; r="${why#* }"; why="held for $(age_str "$(iso_age "$t")"): $r"; else why="not looked at yet"; fi
+    printf '<li><b>%s</b> %s<br><span class="dim">%s</span></li>\n' "$(h "$f")" "$(h "$(inbox_line "$p")")" "$(h "$why")"
+  done
+  echo '</ul>'
+  if [ -f "$RELAY/log/relay.log" ]; then
+    local rej; rej="$(tail -n 20000 "$RELAY/log/relay.log" | awk -v c="$(iso_ago 86400)" '$1 >= c && $2 == "REJECT"')"
+    if [ -n "$rej" ]; then
+      printf '<h2>Rejected · last 24 h · %s</h2><ul class="box">\n' "$(grep -c '' <<<"$rej")"
+      while IFS= read -r r; do printf '<li>%s</li>\n' "$(h "$r")"; done < <(tail -n 3 <<<"$rej")
+      echo '</ul>'
+    fi
+  fi
+  echo '<h2>Wake</h2><ul class="box">'
+  if [ -z "$WAKE_CMD" ]; then echo '<li class="dim">off</li>'
+  else
+    local pend=0 bp
+    [ -s "$WAKE/pending" ] && pend="$(grep -c '' "$WAKE/pending")"
+    bp="$(cat "$WAKE/batch.d/pid" 2>/dev/null)"
+    printf '<li>on, %s event(s) queued%s</li>\n' "$pend" "$([ -n "$bp" ] && kill -0 "$bp" 2>/dev/null && echo ', a run is going')"
+    if [ -f "$WAKE/retry" ]; then read -r r t <"$WAKE/retry"
+      if [ "$r" = gaveup ]; then printf '<li class="bad">gave up after %s failed run(s)</li>\n' "$(h "$t")"
+      else printf '<li class="bad">%s failed run(s) in a row</li>\n' "$(h "$r")"; fi
+    fi
+    r="$(grep ' WAKE ran ' "$RELAY/log/wake.log" 2>/dev/null | tail -n 1)"   # "<time> WAKE ran rc=N events=N log=..."
+    [ -n "$r" ] && printf '<li>last run %s, %s, %s</li>\n' "$(h "${r%% *}")" "$(h "$(awk '{ print $4 }' <<<"$r")")" "$(h "$(awk '{ print $5 }' <<<"$r")")"
+  fi
+  echo '</ul>'
+  local pg first=1; for pg in "$PLANS"/*/go; do [ -e "$pg" ] || continue
+    [ "$first" = 1 ] && { echo '<h2>Plans</h2><ul class="box">'; first=0; }
+    pg="$(basename -- "$(dirname -- "$pg")")"; printf '<li><b>%s</b> %s</li>\n' "$(h "$pg")" "$(h "$(plan_summary "$pg")")"
+  done
+  [ "$first" = 0 ] && echo '</ul>'
+  printf '<h2>Sprints</h2><div class="box"><pre>%s</pre></div>\n' "$(h "$(status_metrics "$now_s" 2>/dev/null)")"
+  local bv=""; relay_running && bv="$rv"   # the badge, as ver_badge: the running relay's version; red when not the installed one
+  if [ -n "$bv" ] && [ "$bv" != "$VERSION" ]; then
+    printf '<p class="badge old"><b>PARALLEL v%s</b> installed v%s: restart relay</p>\n' "$(h "$bv")" "$(h "$VERSION")"
+  else printf '<p class="badge"><b>PARALLEL v%s</b></p>\n' "$(h "${bv:-$VERSION}")"; fi
+  printf '<footer class="dim">updated %s · cc-parallel %s · read-only · refreshes every %ss</footer>\n</body></html>\n' \
+    "$(date '+%H:%M:%S %Z, %d %b')" "$(h "$VERSION")" "$DASH_REFRESH"
+}
+dash_render() { # write the page whole, then move it into place; one render at a time
+  mkdir -p "$DASH_DIR" || return 1
+  local old; old="$(mtime "$DASH_DIR/render.lock" 2>/dev/null)"
+  [ -n "$old" ] && [ $(( $(date +%s) - old )) -gt 300 ] && rmdir "$DASH_DIR/render.lock" 2>/dev/null   # left by a killed render
+  mkdir "$DASH_DIR/render.lock" 2>/dev/null || return 0
+  local tmp="$DASH_DIR/.index.$$.html" rc=0
+  if dash_page >"$tmp" 2>/dev/null; then mv -f -- "$tmp" "$DASH_DIR/index.html"; else rc=1; rm -f -- "$tmp"; fi
+  rmdir "$DASH_DIR/render.lock" 2>/dev/null; return "$rc"
+}
+
+# The server: python3's standard library only. Serves $DASH_DIR/index.html at / and nothing else, GET and HEAD only.
+# A bind off loopback needs the token: ?t=TOKEN once (answered with a cookie and a redirect to /, so the token leaves
+# the address bar), then the cookie; or "Authorization: Bearer TOKEN". On loopback the Host header must be loopback
+# too (a page elsewhere cannot read it through DNS rebinding). Logs nothing per request (a url may hold the token).
+# Exits when the process that started it (the relay) is gone.
+DASH_PY='
+import hmac, http.server, os, socket, sys, threading, time, urllib.parse
+d, bind, port, tokf, stale = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
+local = bind.startswith("127.") or bind in ("localhost", "::1")
+def token():
+    try:
+        with open(tokf) as f: t = f.readline().strip()
+    except OSError: return ""
+    return t if len(t) >= 16 else ""
+if not local and not token():
+    sys.exit("cc-parallel dash: a bind off loopback needs a token of 16+ characters in " + tokf + " (cc-parallel dash token)")
+SEC = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+       "X-Frame-Options": "DENY", "Content-Security-Policy": "default-src \x27none\x27; style-src \x27unsafe-inline\x27; base-uri \x27none\x27; form-action \x27none\x27; frame-ancestors \x27none\x27"}
+class H(http.server.BaseHTTPRequestHandler):
+    server_version = "cc-parallel-dash"; sys_version = ""
+    def log_message(self, *a): pass
+    def send(self, code, body=b"", ctype="text/plain; charset=utf-8", extra=()):
+        self.send_response(code)
+        for k, v in list(SEC.items()) + list(extra): self.send_header(k, v)
+        self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body))); self.end_headers()
+        if self.command != "HEAD": self.wfile.write(body)
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path)
+        if local:
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
+            if not (host.startswith("127.") or host in ("localhost", "::1")): return self.send(403, b"forbidden\n")
+        if u.path not in ("/", "/index.html"): return self.send(404, b"not found\n")
+        if not local:
+            t = token(); q = urllib.parse.parse_qs(u.query).get("t", [""])[0]
+            ck = ""
+            for part in (self.headers.get("Cookie") or "").split(";"):
+                k, _, v = part.strip().partition("=")
+                if k == "ccp_dash": ck = v
+            auth = self.headers.get("Authorization") or ""
+            bearer = auth[7:] if auth.startswith("Bearer ") else ""
+            ok = lambda s: bool(t) and bool(s) and hmac.compare_digest(s.encode(), t.encode())
+            if ok(q): return self.send(303, extra=[("Location", "/"), ("Set-Cookie", "ccp_dash=" + t + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000")])
+            if not (ok(ck) or ok(bearer)): return self.send(401, b"cc-parallel dash: open the url from `cc-parallel dash url` once\n")
+        p = os.path.join(d, "index.html")
+        try:
+            with open(p, "rb") as f: body = f.read(); age = time.time() - os.fstat(f.fileno()).st_mtime
+        except OSError:
+            return self.send(503, b"cc-parallel dash: no page yet (the relay writes it)\n")
+        if age > stale:
+            body = body.replace(b"<!--STALE-->", ("<p class=\"stale\">This page is %d min old: the relay may have stopped.</p>" % (age // 60)).encode(), 1)
+        self.send(200, body, "text/html; charset=utf-8")
+    do_HEAD = do_GET
+    def do_POST(self): self.send(405, b"read-only\n", extra=[("Allow", "GET, HEAD")])
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_POST
+class S(http.server.ThreadingHTTPServer):
+    address_family = socket.AF_INET6 if ":" in bind else socket.AF_INET
+    daemon_threads = True
+for i in range(20):   # a relay restart: the last server lets go of the port within a few seconds
+    try: srv = S((bind, port), H); break
+    except OSError as e:
+        if i == 19: sys.exit("cc-parallel dash: cannot listen on %s:%d: %s" % (bind, port, e))
+        time.sleep(0.5)
+ppid = os.getppid()
+def watch():
+    while True:
+        time.sleep(2)
+        if os.getppid() != ppid: os._exit(0)
+threading.Thread(target=watch, daemon=True).start()
+print("cc-parallel dash: serving %s on %s:%d (%s)" % (d, bind, port, "loopback" if local else "token needed"), flush=True)
+srv.serve_forever()
+'
+dash_serve() {
+  command -v python3 >/dev/null 2>&1 || die "dash: python3 is needed to serve the page"
+  [[ $DASH_PORT =~ ^[0-9]+$ ]] && [ "$DASH_PORT" -ge 1 ] && [ "$DASH_PORT" -le 65535 ] || die "dash: DASH_PORT must be a port number"
+  dash_local || dash_token_make || die "dash: could not write $(dash_token_file)"
+  mkdir -p "$DASH_DIR"; [ -f "$DASH_DIR/index.html" ] || dash_render
+  local stale=$(( DASH_EVERY * 4 )); [ "$stale" -ge 180 ] || stale=180
+  exec python3 -I -c "$DASH_PY" "$DASH_DIR" "$DASH_BIND" "$DASH_PORT" "$(dash_token_file)" "$stale"
+}
+cmd_dash() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    render) dash_render || die "dash: could not write $DASH_DIR/index.html"; echo "wrote $DASH_DIR/index.html" ;;
+    serve) dash_serve ;;
+    url)
+      if dash_local; then dash_url; echo
+      else
+        [ -s "$(dash_token_file)" ] || die "dash: no token yet (cc-parallel dash token, or let the relay start the server)"
+        printf '%s?t=%s\n' "$(dash_url)" "$(first_line "$(dash_token_file)")"
+        echo "(this url holds the token: open it once on your phone, then bookmark the page it moves to)" >&2
+      fi ;;
+    token) dash_token_make "$@" || die "dash: could not write $(dash_token_file)"
+      echo "token in $(dash_token_file)$([ "${1:-}" = --new ] && echo " (new: a running server reads it on the next request; open cc-parallel dash url again)")" ;;
+    *) die "dash: usage: cc-parallel dash render | serve | url | token [--new]" ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -2134,6 +2532,9 @@ cmd_relay() {
       hold "$f" "waits for $e, queued earlier for lane $lane"; return
     done
     machine_hold && { hold "$f" "$HOLD_WHY"; return; }   # before arming and /exit: under a hold, a lane is not ended either
+    if pressure_on && [ -n "$LAST_LAUNCH" ] && [ $(( $(date +%s) - LAST_LAUNCH )) -lt "$HOLD_LAUNCH_GAP" ]; then
+      hold "$f" "waits ${HOLD_LAUNCH_GAP}s after the last launch (HOLD_LAUNCH_GAP), so the machine reading sees it"; return
+    fi
     if [ "$ex" = next ] && [ ! -e "$RELAY/inbox/.armed-$f" ]; then
       # One armed follow-on per lane at a time, and only once the current task has said it is done.
       compgen -G "$RELAY/inbox/.armed-$lane-*" >/dev/null && { hold "$f" "another follow-on for $lane is starting"; return; }
@@ -2165,7 +2566,7 @@ cmd_relay() {
       hold "$f" "lane $lane still running $(agent_label "$(lane_agent "$lane")")"; return
     fi
     is_shell "$lane" || { hold "$f" "lane $lane is at '$(pane_cmd "$lane")'"; return; }
-    type_line "$lane" "$(printf '%q' "$SELF") launch $lane $file $model $mode" && { sent "$f" "launched $lane $file $model $mode"; LAUNCHED[$lane]="$(date +%s)"; }
+    type_line "$lane" "$(printf '%q' "$SELF") launch $lane $file $model $mode" && { sent "$f" "launched $lane $file $model $mode"; LAUNCHED[$lane]="$(date +%s)"; LAST_LAUNCH="${LAUNCHED[$lane]}"; }
     [ -e "$RELAY/inbox/.exit-sent-$f" ] && mv -f -- "$RELAY/inbox/.exit-sent-$f" "$RELAY/sent/.exit-sent-$f"
     [ -e "$RELAY/inbox/.armed-$f" ] && mv -f -- "$RELAY/inbox/.armed-$f" "$RELAY/sent/.armed-$f"
     return 0
@@ -2174,10 +2575,33 @@ cmd_relay() {
   if relay_running; then die "relay: already running (pid $(cat "$RELAY/log/relay.pid"))"; fi
   echo $$ >"$RELAY/log/relay.pid"
   trap '' INT
-  trap 'log "EXIT relay (pid $$)"' EXIT
+  DASH_PID=""; DASH_AT=0; DASH_TRY=0
+  dash_tick() { # the relay's part: rewrite the page now and then (detached), and keep the server up
+    local t; t="$(date +%s)"
+    if [ $(( t - DASH_AT )) -ge "$DASH_EVERY" ]; then DASH_AT="$t"; ( "$SELF" dash render >/dev/null 2>>"$RELAY/log/dash.log" & ); fi
+    [ -n "$DASH_PID" ] && kill -0 "$DASH_PID" 2>/dev/null && return 0
+    [ $(( t - DASH_TRY )) -ge 60 ] || return 0
+    [ -n "$DASH_PID" ] && log "DASH server (pid $DASH_PID) is gone; see $RELAY/log/dash.log. Starting it again"
+    DASH_TRY="$t"
+    if ! command -v python3 >/dev/null 2>&1; then [ -n "$DASH_PID" ] || log "DASH not served: python3 is not installed"; DASH_PID=none; return 0; fi
+    "$SELF" dash serve >>"$RELAY/log/dash.log" 2>&1 &
+    DASH_PID=$!; echo "$DASH_PID" >"$DASH_DIR/server.pid" 2>/dev/null
+    log "DASH serving $(dash_url) (pid $DASH_PID$(dash_local || echo ', token needed'))"
+  }
+  dash_stop() { [ -n "$DASH_PID" ] && [ "$DASH_PID" != none ] && kill "$DASH_PID" 2>/dev/null; rm -f "$DASH_DIR/server.pid"; return 0; }
+  trap 'dash_stop; log "EXIT relay (pid $$)"' EXIT
   trap 'log "TERM relay (pid $$)"; exit 143' TERM
   echo "$VERSION" >"$RELAY/log/relay.version"
   log "START relay $VERSION (pid $$) lanes: $LANES${HOLD_FILE:+ hold file: $HOLD_FILE}${WAKE_CMD:+ wake: on}"
+  local PRESSURE_SEEN="" LAST_LAUNCH=""
+  if pressure_on; then   # say once which thresholds this machine can read; one it cannot is ignored, not held on
+    PRESSURE_SEEN=1; machine_read
+    local miss=""
+    [ -z "$HOLD_MIN_FREE_MB" ] || [ -n "$M_FREE_MB" ] || miss+=" RAM"
+    [ -z "$HOLD_MAX_LOAD" ] || [ -n "$M_LOAD" ] || miss+=" load"
+    [ -z "$HOLD_MAX_TEMP_C" ] || [ -n "$M_TEMP" ] || miss+=" temperature"
+    log "MACHINE checks: $(pressure_limits) · $(machine_seen)${miss:+ · no reading here for:$miss (ignored)}"
+  fi
   [ -z "$WAKE_CMD" ] || { wake_baseline; wake_scan ""; }   # events a stopped relay or a lost batch left in pending
   echo "relay $VERSION watching $RELAY/inbox (Ctrl-C is ignored; stop it with: kill $$)"
   local n=0 p ms MS="" t tick="" BT=0
@@ -2190,9 +2614,9 @@ cmd_relay() {
     [ $((n % 6)) -eq 0 ] && snapshot
     watch_panes
     watch_states
-    if [ -n "$HOLD_FILE" ]; then   # logged once per change; not passed to ON_CHANGE (that hook is per lane)
-      if machine_hold; then ms=HOLD; else ms=FREE; fi
-      [ "$ms" = "${MS:-}" ] || { log "MACHINE $ms${HOLD_WHY:+: $HOLD_WHY}"; MS="$ms"; }
+    if [ -n "$HOLD_FILE" ] || pressure_on; then   # logged once per change; not passed to ON_CHANGE (that hook is per lane)
+      if machine_hold; then ms="HOLD${HOLD_WHY:+: $HOLD_WHY}"; else ms=FREE; fi
+      [ "$ms" = "${MS:-}" ] || { log "MACHINE $ms${PRESSURE_SEEN:+ · $(machine_seen)}"; MS="$ms"; }
     fi
     if [ -n "$GC_GLOBS" ] && { [ "${GC_DUE:-0}" = 1 ] || { [ $((n % 30)) -eq 0 ] && [ "$(free_gb)" -lt "$GC_MIN_FREE_GB" ]; }; }; then
       log "GC start (free $(free_gb) GB)"; cmd_gc 2>&1 | while IFS= read -r line; do log "$line"; done; log "GC end (free $(free_gb) GB)"; GC_DUE=0
@@ -2201,6 +2625,7 @@ cmd_relay() {
     [ $((n % 6)) -eq 3 ] && plan_watch
     [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % CONFLICT_EVERY)) -eq 1 ] && conflict_scan
     [ $((t - BT)) -ge "$BUDGET_CHECK" ] && { budget_watch; BT="$t"; }
+    if dash_on; then mkdir -p "$DASH_DIR"; dash_tick; fi
     now >"$RELAY/log/heartbeat"
     n=$((n + 1)); sleep "$POLL"
   done
@@ -2741,6 +3166,8 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          $PLANS/CODE (docs/PLANS.md)
   cc-parallel budget [lift LANE | lift --plan CODE]   each lane's and plan's spend against its caps (read-only);
                                          lift a capped lane's caps until its next launch, or a plan's (docs/BUDGETS.md)
+  cc-parallel dash render|serve|url|token   the wall as a read-only web page (DASH=on: the relay keeps it up);
+                                         loopback by default, a LAN bind needs the token that "dash url" includes
   cc-parallel send LANE FILE             relay: type "read FILE and follow it" into a lane's running session
   cc-parallel queue LANE FILE [MODEL] [MODE] [--exit|--after-done]   relay: launch FILE in a lane once it is free
                                          (--after-done: once the lane's current task runs "cc-parallel done")
@@ -2777,6 +3204,7 @@ case "$sub" in
   conflict-scan) conflict_scan ;;   # internal: what the relay runs every CONFLICT_EVERY polls
   budget) cmd_budget "$@" ;;
   doctor) cmd_doctor "$@" ;;
+  dash) cmd_dash "$@" ;;
   done) cmd_done "$@" ;;
   gc) cmd_gc "$@" ;;
   send) cmd_send "$@" ;;
