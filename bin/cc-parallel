@@ -1399,7 +1399,7 @@ pre { margin: 0; overflow-x: auto; font: 12px/1.45 ui-monospace, SFMono-Regular,
 .stale { background: var(--stop); color: #fff; padding: 8px 12px; border-radius: 8px; margin-top: 12px; font-weight: 600; }
 footer { margin-top: 22px; font-size: 12px; }
 </style></head><body>
-<header><h1>PARALLEL <span>$(h "$SESSION")</span></h1>
+<header><h1>PARALLEL v$(h "$VERSION") <span>$(h "$SESSION")</span></h1>
 <p class="sum">$sum</p></header>
 <!--STALE-->
 <h2>Lanes</h2>

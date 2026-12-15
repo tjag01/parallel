@@ -716,7 +716,7 @@ printf 't1.md opus task 12345678 next\n' >"$DS/relay/inbox/B-20261215T000000-00-
 mkdir -p "$DS/relay/panes"; printf 'lane A secret pane text\n' >"$DS/relay/panes/A.txt"
 dc dash render >/dev/null
 DH="$DS/dash/index.html"
-check "dash render: writes the page with each lane's state" bash -c "grep -q 'class=\"lane working\"' '$DH' && grep -q 'class=\"lane done\"' '$DH' && grep -q '1 working' '$DH'"
+check "dash render: writes the page with the version and each lane's state" bash -c "grep -q '<h1>PARALLEL v[0-9]' '$DH' && grep -q 'class=\"lane working\"' '$DH' && grep -q 'class=\"lane done\"' '$DH' && grep -q '1 working' '$DH'"
 check "dash render: a task label is HTML-escaped" grep -q 'T5 &lt;b&gt;bold&lt;/b&gt; &amp; &quot;q&quot;' "$DH"
 check "dash render: shows the inbox and what waits there" grep -q 'B-20261215T000000-00-launch.txt</b> t1.md opus task 12345678 next' "$DH"
 check "dash render: no pane text, prompt text or config path on the page" bash -c "! grep -qE 'secret pane text|Do the thing|config-dash|--settings' '$DH'"
