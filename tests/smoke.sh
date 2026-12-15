@@ -965,6 +965,56 @@ check "the relay logs MACHINE FREE with the readings" grep -q 'MACHINE FREE · f
 for l in B D; do tmux send-keys -t "parallel:$l" /exit Enter; done
 sed_i -E '/^(HOLD_MIN_FREE_MB|HOLD_MAX_LOAD|HOLD_MAX_TEMP_C|HOLD_COOLDOWN|HOLD_LAUNCH_GAP|MEMINFO|LOADAVG|THERMAL_GLOB)=/d' "$XDG_CONFIG_HOME/cc-parallel/config"
 
+# dash: the wall as a read-only web page. Its own state (lanes A-C), a relay outside tmux with DASH=on, then a LAN bind.
+if command -v python3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+DS="$WORK/dash-state"; mkdir -p "$DS/status" "$DS/relay/inbox"; DC="$XDG_CONFIG_HOME/cc-parallel/config-dash"; DP=$(( 20000 + $$ % 20000 ))
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$DC"
+printf 'STATE_DIR=%q\nLANES="A B C"\nSESSION=no-such-session\nHOLD_FILE=\nWAKE_CMD=\nDASH=on\nDASH_PORT=%s\nDASH_EVERY=1\nDASH_TOKEN_FILE=%q\n' "$DS" "$DP" "$WORK/dash.token" >>"$DC"
+dc() { CC_PARALLEL_CONF="$DC" "$CCP" "$@"; }
+hc() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+echo "working $(date +%s)" >"$DS/status/A"; printf 'Opus 5.5 · T5 <b>bold</b> & "q"\n' >"$DS/status/A.label"; touch "$DS/status/A.code"
+echo "idle $(date +%s)" >"$DS/status/B"; touch "$DS/status/B.done"
+printf 't1.md opus task 12345678 next\n' >"$DS/relay/inbox/B-20261215T000000-00-launch.txt"
+mkdir -p "$DS/relay/panes"; printf 'lane A secret pane text\n' >"$DS/relay/panes/A.txt"
+dc dash render >/dev/null
+DH="$DS/dash/index.html"
+check "dash render: writes the page with the version and each lane's state" bash -c "grep -q '<p class=\"badge\"><b>PARALLEL v[0-9]' '$DH' && grep -q 'class=\"lane working\"' '$DH' && grep -q 'class=\"lane done\"' '$DH' && grep -q '1 working' '$DH'"
+check "dash render: a task label is HTML-escaped" grep -q 'T5 &lt;b&gt;bold&lt;/b&gt; &amp; &quot;q&quot;' "$DH"
+check "dash render: shows the inbox and what waits there" grep -q 'B-20261215T000000-00-launch.txt</b> t1.md opus task 12345678 next' "$DH"
+check "dash render: no pane text, prompt text or config path on the page" bash -c "! grep -qE 'secret pane text|Do the thing|config-dash|--settings' '$DH'"
+check "dash render: the page has no script and no form" bash -c "! grep -qiE '<script|<form' '$DH'"
+mkdir -p "$DS/relay/log"; echo $$ >"$DS/relay/log/relay.pid"; echo 0.0.1 >"$DS/relay/log/relay.version"   # a live pid: a relay "running" an old version
+dc dash render >/dev/null
+check "dash render: a relay on another version turns the badge red, with what is installed" grep -q '<p class="badge old"><b>PARALLEL v0.0.1</b> installed v[0-9.]*: restart relay' "$DH"
+rm -f "$DS/relay/log/relay.pid" "$DS/relay/log/relay.version"
+check "dash: status says it is on and where" bash -c "CC_PARALLEL_CONF='$DC' '$CCP' status | grep -q '^dash:   on, http://127.0.0.1:$DP/'"
+rm -f "$DH"
+CC_PARALLEL_CONF="$DC" "$CCP" relay >/dev/null 2>&1 &
+DRP=$!
+check "dash: the relay with DASH=on writes the page and serves it on loopback" wait_for "[ \"\$(hc http://127.0.0.1:$DP/)\" = 200 ]" 60
+check "dash: ... and logs where" grep -q "DASH serving http://127.0.0.1:$DP/" "$DS/relay/log/relay.log"
+check "dash: it serves / alone (no other file of the state dir)" bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' --path-as-is http://127.0.0.1:$DP/../relay/panes/A.txt)\" = 404 ] && [ \"\$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$DP/server.pid)\" = 404 ]"
+check "dash: it is read-only: POST is refused" test "$(hc -X POST http://127.0.0.1:$DP/)" = 405
+check "dash: on loopback, a request for another host name is refused (DNS rebinding)" test "$(hc -H 'Host: evil.example' http://127.0.0.1:$DP/)" = 403
+check "dash: no-store, no framing, a CSP that allows no script" bash -c "curl -sI http://127.0.0.1:$DP/ | tr -d '\r' | grep -q '^Cache-Control: no-store' && curl -sI http://127.0.0.1:$DP/ | grep -q \"default-src 'none'\" && curl -sI http://127.0.0.1:$DP/ | grep -q '^X-Frame-Options: DENY'"
+DSP="$(cat "$DS/dash/server.pid" 2>/dev/null)"
+kill "$DRP"; wait "$DRP" 2>/dev/null
+check "dash: the server goes when the relay goes" wait_for "! kill -0 '${DSP:-0}' 2>/dev/null && [ \"\$(hc http://127.0.0.1:$DP/)\" = 000 ]" 40
+DP2=$(( DP + 1 )); printf 'DASH_BIND=0.0.0.0\nDASH_PORT=%s\n' "$DP2" >>"$DC"
+dc dash serve >"$WORK/dash-serve.out" 2>&1 &
+DSV=$!
+check "dash: a LAN bind makes a token file only its owner can read" wait_for "[ -s '$WORK/dash.token' ] && [ -z \"\$(find '$WORK/dash.token' -perm -004 -o -perm -040)\" ]" 40
+wait_for "[ \"\$(hc http://127.0.0.1:$DP2/)\" != 000 ]" 40
+TK="$(cat "$WORK/dash.token")"
+check "dash: a LAN bind refuses a request with no token" test "$(hc http://127.0.0.1:$DP2/)" = 401
+check "dash: ... and with a wrong one" test "$(hc "http://127.0.0.1:$DP2/?t=wrong-wrong-wrong-wrong")" = 401
+check "dash: the token in the url sets a cookie and moves to /, out of the address bar" bash -c "curl -s -D - -o /dev/null 'http://127.0.0.1:$DP2/?t=$TK' | tr -d '\r' | grep -q '^Location: /$'"
+check "dash: ... and the cookie then opens the page" test "$(hc -b "ccp_dash=$TK" "http://127.0.0.1:$DP2/")" = 200
+check "dash url: names the LAN address and the token" bash -c "CC_PARALLEL_CONF='$DC' '$CCP' dash url 2>/dev/null | grep -q ':$DP2/?t=$TK\$'"
+check "dash: doctor finds the LAN bind with a private token" bash -c "CC_PARALLEL_CONF='$DC' '$CCP' doctor 2>/dev/null | grep -q '^ok    the dash listens on 0.0.0.0, with a token only you can read'"
+kill "$DSV" 2>/dev/null; wait "$DSV" 2>/dev/null
+else echo "skip dash tests (needs python3 and curl)"; fi
+
 check "nothing in the inbox was deleted: every file is in sent/ or rejected/" test "$(ls "$XDG_STATE_HOME/cc-parallel/relay/inbox"/*.txt 2>/dev/null | wc -l)" -eq 0
 
 # Autostart: install writes a user service (a LaunchAgent on macOS) for this config and enables it; run waits while
