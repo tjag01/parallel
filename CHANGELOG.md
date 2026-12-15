@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.25 (15 Dec 2026)
+## 0.2.26 (15 Dec 2026)
 
 - **Lanes on other machines, over SSH.** `LANE_HOST_<lane>="user@host"` runs that lane on another computer, in a
   clone at its `LANE_DIR_<lane>` there, while one relay, one wall and one inbox stay on this one. Off unless set:
@@ -17,6 +17,18 @@ Earlier versions are described in their commit messages (`git log`).
   is still running and resumes one on a host that rebooted. `status` and `doctor` cover the hosts. See
   [docs/REMOTE.md](docs/REMOTE.md).
 - Tests: `tests/remote-smoke.sh`, with a stand-in `ssh`, on Linux and macOS in CI.
+
+## 0.2.25 (15 Dec 2026)
+
+- **Conflict radar: see two lanes editing the same files before the merge.** Every `CONFLICT_EVERY` (6) polls the
+  relay lists each lane's changed files (its commits since the merge-base with `main`, or `origin/HEAD` when that is
+  newer, plus staged, unstaged and untracked files) and keeps the files two lanes share in `status/conflicts`.
+  `status` and the new `cc-parallel conflicts [--now]` list each pair and its files; the wall counts the overlaps and
+  each lane's title names the lanes it overlaps (`⇄ B`); `relay.log` gets `CONFLICT` when a pair appears or grows and
+  `CONFLICT-CLEAR` when it is gone; with `WAKE_CMD`, a new pair is a `CONFLICT` wake event (once per pair). Cheap: a
+  lane's list is read from git again only after its hooks ran, its HEAD or the base moved, or 10 minutes passed, and
+  git is only read (`GIT_OPTIONAL_LOCKS=0`, no fetch). STOP and wake signal files never count; `CONFLICT_IGNORE` drops
+  others. `CONFLICT_RADAR="off"` turns it off. docs/RELAY.md.
 
 ## 0.2.24 (15 Dec 2026)
 
