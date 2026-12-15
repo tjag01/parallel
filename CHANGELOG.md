@@ -2,6 +2,16 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.27 (15 Dec 2026)
+
+- **The dash: the wall as a read-only web page.** With `DASH="on"` the relay writes a page of every lane's state,
+  task and time on it, the relay, the hold, the inbox with why each launch waits, recent rejects, the wake, plans and
+  sprint metrics, and serves it with a small `python3` server. Loopback by default; `DASH_BIND="0.0.0.0"` opens it
+  to a phone on your network behind a token (`cc-parallel dash url`, opened once, then a cookie). No script, no
+  form, `GET`/`HEAD` for `/` only; never a prompt, a pane's screen, a Claude argument, a config command line or a
+  token. `status` and `doctor` report it. Bottom-left it carries the same `PARALLEL v<version>` badge as the status
+  bar (red, with `installed vX: restart relay`, when the relay runs another version). See docs/DASH.md.
+
 ## 0.2.26 (15 Dec 2026)
 
 - **Autostart after a boot (optional, off by default).** `cc-parallel autostart install [--now] [--linger] | remove
