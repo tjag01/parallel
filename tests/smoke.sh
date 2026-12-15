@@ -348,7 +348,7 @@ check "gc touches nothing outside its globs" test -d "$LB/keepme/clone/target"
 SD="$XDG_STATE_HOME/cc-parallel/status"
 printf 'Opus · Q2 Two\n' >"$SD/B.label"; printf 'working 0 hook\n' >"$SD/B"
 [ -e "$SD/B.done" ] && { check "bar: a lane that ran done is blue, with done" bash -c "'$CCP' bar B | grep -q 'bg=colour75.* done'"; mv "$SD/B.done" "$SD/B.done.used"; }
-check "bar: a working lane is green and shows lane, state, label and time" bash -c "LANG=C.UTF-8 '$CCP' bar B | grep -q '^#\[bg=colour71,fg=colour16,bold\] B #\[bg=colour236,fg=colour71\] ● working#\[fg=colour252,nobold\] · Opus · Q2 Two #\[fg=colour245\]0h0[0-9]m #\[default\]\$'"
+check "bar: a working lane is green and shows lane, state, label and time" bash -c "LANG=C.UTF-8 '$CCP' bar B | grep -q '^#\[bg=colour75,fg=colour16,bold\] PARALLEL v[0-9.]* #\[bg=colour236,fg=colour252,nobold\] #\[bg=colour71,fg=colour16,bold\] B #\[bg=colour236,fg=colour71\] ● working#\[fg=colour252,nobold\] · Opus · Q2 Two #\[fg=colour245\]0h0[0-9]m #\[default\]\$'"
 check "bar: without UTF-8 the marks are plain ASCII" bash -c "LANG=C LC_ALL=C '$CCP' bar B | grep -q '\] \* working#.*\] | Opus'"
 printf 'waiting 0 hook\n' >"$SD/B"
 check "bar: a waiting lane is amber" bash -c "'$CCP' bar B | grep -q 'bg=colour214.* waiting'"
@@ -363,6 +363,15 @@ check "statusbar: an open wall's status line sums up its own lanes" bash -c "tmu
 check "statusbar: each wall pane's title is its lane's bar" bash -c "tmux -L parallel-wall-A_C show -gv pane-border-format | grep -q 'bar --border #{pane_title}'"
 check "statusbar: a lane in a wall has no status line of its own" test "$(tmux show -t parallel-view-A -v status)" = off
 check "bar --wall: one chip per lane, then the count in each state" bash -c "'$CCP' bar --wall A B | grep -q '\] A #.*\] B #.*2 lanes'"
+RV="$XDG_STATE_HOME/cc-parallel/relay/log/relay.version"
+check "the relay writes the version it runs" test "$(cat "$RV")" = "$("$CCP" version | cut -d' ' -f2)"
+check "bar: the bottom-left corner shows PARALLEL and the relay's version" bash -c "'$CCP' bar B | grep -q '^#\[bg=colour75[^]]*\] PARALLEL v$(cat "$RV") #'"
+check "bar --wall: so does a wall's" bash -c "'$CCP' bar --wall A B | grep -q '^#\[bg=colour75[^]]*\] PARALLEL v$(cat "$RV") #'"
+check "bar: the relay window shows it too" bash -c "'$CCP' bar relay | grep -q 'PARALLEL v$(cat "$RV") #.*relay'"
+cp "$RV" "$RV.real"; echo 0.0.1 >"$RV"
+check "bar: a relay on an older version shows it in red, with what is installed" bash -c "'$CCP' bar B | grep -q '^#\[bg=colour203[^]]*\] PARALLEL v0.0.1 #.*installed v$(cat "$RV.real"): restart relay'"
+mv "$RV.real" "$RV"
+check "bar --border: a wall pane's title has no version badge" bash -c "! '$CCP' bar --border B | grep -q PARALLEL"
 
 # macOS's tmux names a pane by its executable, and Claude Code's native installer runs a binary named by its version.
 mkdir -p "$WORK/stub2"; cp "$(command -v bash)" "$WORK/stub2/2.1.31"

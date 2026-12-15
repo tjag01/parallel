@@ -27,7 +27,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.22"
+VERSION="0.2.23"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -386,12 +386,24 @@ lane_look() {
 # bar LANE            a lane's status line: the lane as a chip in its state's colour, then state · model · sprint · time
 # bar --border LANE   the same, as a wall pane's title
 # bar --wall LANE...  the wall's own status line: one chip per lane, then how many lanes are in each state
+# ver_badge: "PARALLEL v<version>" for the bottom-left corner. The version is the running relay's (relay.version, or
+# its START log line), so a relay left on an old version shows it; red with what is installed when they differ.
+ver_badge() {
+  local rv=""
+  if relay_running; then
+    [ -f "$RELAY/log/relay.version" ] && rv="$(<"$RELAY/log/relay.version")"
+    [ -n "$rv" ] || rv="$(relay_version)"
+  fi
+  if [ -n "$rv" ] && [ "$rv" != "$VERSION" ]; then
+    printf '#[bg=colour203,fg=%s,bold] PARALLEL v%s #[bg=%s,fg=colour203,nobold] installed v%s: restart relay #[fg=%s] ' "$INK" "$rv" "$BAR_BG" "$VERSION" "$BAR_FG"
+  else printf '#[bg=colour75,fg=%s,bold] PARALLEL v%s #[bg=%s,fg=%s,nobold] ' "$INK" "${rv:-$VERSION}" "$BAR_BG" "$BAR_FG"; fi
+}
 cmd_bar() {
   local mode=line; case "${1:-}" in --border) mode=border; shift ;; --wall) mode=wall; shift ;; esac
   local sep=" · "; utf8 || sep=" | "
   if [ "$mode" = wall ]; then
     local l n=0 working=0 waiting=0 stop=0 dn=0 out
-    out="#[bg=colour75,fg=$INK,bold] PARALLEL #[bg=$BAR_BG,fg=$BAR_FG,nobold] "
+    out="$(ver_badge)"
     for l in "$@"; do is_lane "$l" || continue; lane_look "$l"; n=$((n + 1))
       out+="#[bg=$look_col,fg=$INK,bold] $l #[bg=$BAR_BG,fg=$BAR_FG,nobold] "
       case "$look_key" in working) working=$((working + 1)) ;; waiting) waiting=$((waiting + 1)) ;; stop) stop=$((stop + 1)) ;; done) dn=$((dn + 1)) ;; esac
@@ -404,6 +416,7 @@ cmd_bar() {
     printf '%s #[default]' "$out"; return 0
   fi
   local l="${1:-}"
+  [ "$mode" = line ] && ver_badge
   if ! is_lane "$l"; then   # the relay window, or any other
     if [ "$l" = relay ] && relay_running; then printf '#[bg=colour75,fg=%s,bold] relay #[bg=%s,fg=%s,nobold] running #[default]' "$INK" "$BAR_BG" "$BAR_DIM"
     else printf '#[bg=colour245,fg=%s,bold] %s #[default]' "$INK" "$l"; fi
@@ -444,7 +457,7 @@ cmd_statusbar() {
       *) continue ;;
     esac
     tmux set-option -t "=$s:" status-style "bg=$BAR_BG,fg=$BAR_FG" >/dev/null
-    tmux set-option -t "=$s:" status-left-length 160 >/dev/null
+    tmux set-option -t "=$s:" status-left-length 200 >/dev/null
     tmux set-option -t "=$s:" status-left "#($q bar #{window_name})" >/dev/null
     tmux set-option -t "=$s:" status-right "#[fg=$BAR_DIM] %H:%M %d-%b-%y " >/dev/null
     tmux set-option -t "=$s:" status-interval 10 >/dev/null
@@ -1609,6 +1622,7 @@ cmd_relay() {
   trap '' INT
   trap 'log "EXIT relay (pid $$)"' EXIT
   trap 'log "TERM relay (pid $$)"; exit 143' TERM
+  echo "$VERSION" >"$RELAY/log/relay.version"
   log "START relay $VERSION (pid $$) lanes: $LANES${HOLD_FILE:+ hold file: $HOLD_FILE}${WAKE_CMD:+ wake: on}"
   local PRESSURE_SEEN="" LAST_LAUNCH=""
   if pressure_on; then   # say once which thresholds this machine can read; one it cannot is ignored, not held on

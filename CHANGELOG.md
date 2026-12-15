@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.22 (15 Dec 2026)
+## 0.2.23 (15 Dec 2026)
 
 - **Machine-aware launch holds.** The relay can hold launches on its own while the machine is busy:
   `HOLD_MIN_FREE_MB` (available RAM), `HOLD_MAX_LOAD` (1-minute load per CPU core) and `HOLD_MAX_TEMP_C` (hottest
@@ -12,6 +12,15 @@ Earlier versions are described in their commit messages (`git log`).
   thresholds set two launches go `HOLD_LAUNCH_GAP` (30 s) apart, so held launches no longer all start in one poll.
   Resumes by `up` and `restore` are not held for it. The relay logs `MACHINE HOLD`/`FREE` with the readings,
   `status` gains a `machine:` line and `doctor` checks each threshold. Smoke tests feed readings from files.
+
+## 0.2.22 (15 Dec 2026)
+
+- **The version is always in the bottom-left corner.** Every status line (each lane's, the relay window's and a
+  wall's) starts with `PARALLEL v<version>`: the version the running relay is on, which the relay now writes to
+  `relay/log/relay.version` when it starts (an older relay's version is read from its `START` log line). When it
+  differs from the installed cc-parallel the badge turns red and reads `installed v<new>: restart relay`. With no
+  relay running it shows the installed version.
+- Smoke test: the badge on a lane, the relay window and a wall, and a relay on an older version.
 
 ## 0.2.21 (15 Dec 2026)
 
