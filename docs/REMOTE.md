@@ -68,5 +68,7 @@ host's file is missing, unreadable, not FREE, or the host cannot be reached.
 - The planner and closing rounds of `plan` read only this machine's lanes; a remote lane's work is seen through its
   pushed commits and copied-back report.
 - The "replace a resumed session nobody used" rule (0.2.21) applies to local lanes only.
+- Spend caps (docs/BUDGETS.md) count a remote lane's tokens on its host and hold its launches and relays at the cap;
+  `BUDGET_ACTION=block` cannot stop a turn already running there (the host's hooks have no config).
 - `doctor` checks each host (reachable, bash, tmux, git, Claude Code, the lane dir is a git checkout) but changes
   nothing there.

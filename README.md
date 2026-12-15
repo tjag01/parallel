@@ -184,6 +184,14 @@ Hand a running lane a follow-up file (a review, a ruling, a correction):
 cc-parallel send B review-notes.md
 ```
 
+Cap what a lane or a plan may spend, in tokens or estimated dollars; a lane over its cap gets nothing more from the
+relay until you lift it, and the wake hears of it ([docs/BUDGETS.md](docs/BUDGETS.md)):
+
+```
+cc-parallel budget          # BUDGET_TOKENS="8M" and BUDGET_DAY_USD="40" in the config
+cc-parallel budget lift C
+```
+
 See every lane's state, the relay, the hold and what is waiting:
 
 ```
@@ -232,6 +240,8 @@ change:
 | `PLAN_TIMEOUT` | `1800` | Seconds before a planner or closing round is stopped. |
 | `PLAN_REPORT` | `on` | `on`: when every sprint of a plan has landed, the relay starts its closing round, which writes the plan's report. |
 | `METRICS_DAYS` | `30` | `status` counts the sprints that ended in the last N days. |
+| `BUDGET_TOKENS`, `BUDGET_USD`, `BUDGET_DAY_TOKENS`, `BUDGET_DAY_USD` | empty | Spend caps: a lane's current task, and the lane over any 24 h, in tokens (fresh input + cache writes + output) or estimated dollars (at `PRICE_<model>`). `NAME_<lane>` sets one lane's. A lane over a cap gets no launch or relay until `cc-parallel budget lift`, and the wake a `CAP` event. A plan's cap is a `budget tokens=... usd=...` line in its `plan.md`. See [docs/BUDGETS.md](docs/BUDGETS.md). |
+| `BUDGET_ACTION` | `hold` | `block`: a capped lane's hooks also refuse its tool calls, so its turn winds down. |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. A launch queued for a resumed session nobody has given work to replaces it with a fresh session. |
 | `HELD_WARN_MIN` | 15 | The relay logs one `WARN HELD` line for an inbox file it has held this many minutes. `0`: no warning. |
 | `LANE_DIR_<X>` | — | Put one lane anywhere. |

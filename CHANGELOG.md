@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.24 (15 Dec 2026)
+## 0.2.25 (15 Dec 2026)
 
 - **Lanes on other machines, over SSH.** `LANE_HOST_<lane>="user@host"` runs that lane on another computer, in a
   clone at its `LANE_DIR_<lane>` there, while one relay, one wall and one inbox stay on this one. Off unless set:
@@ -17,6 +17,18 @@ Earlier versions are described in their commit messages (`git log`).
   is still running and resumes one on a host that rebooted. `status` and `doctor` cover the hosts. See
   [docs/REMOTE.md](docs/REMOTE.md).
 - Tests: `tests/remote-smoke.sh`, with a stand-in `ssh`, on Linux and macOS in CI.
+
+## 0.2.24 (15 Dec 2026)
+
+- **Spend caps per lane and per plan.** `BUDGET_TOKENS` and `BUDGET_USD` cap a lane's current task, and
+  `BUDGET_DAY_TOKENS` and `BUDGET_DAY_USD` the lane over any 24 h; `NAME_<lane>` sets one lane's. A plan caps all of
+  its sprints with a `budget tokens=... usd=...` line in `plan.md`. Tokens are fresh input + cache writes + output,
+  from the same transcripts as the sprint metrics; dollars are an estimate at `PRICE_<model>` (API list prices).
+  Every `BUDGET_CHECK` (60) seconds the relay counts, and a lane over a cap is capped: it gets no launch and no
+  relay line, the wake gets a `CAP` event and `ON_CHANGE` runs with `STATE=capped`. `BUDGET_ACTION="block"` also has
+  its hooks refuse tool calls, so the running turn winds down; the relay never types into a lane to pause it.
+  `cc-parallel budget` shows spend against caps (read-only), `budget lift LANE` lifts a lane's caps until its next
+  launch, `budget lift --plan CODE` a plan's. `status` and `doctor` name capped lanes. docs/BUDGETS.md.
 
 ## 0.2.23 (15 Dec 2026)
 
