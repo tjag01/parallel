@@ -531,8 +531,8 @@ check "metrics: the running task's tokens, each message once, from every session
 check "metrics: by model, how many landed" grep -q 'opus: 2 ran, 2 done (100%), 1h30m and 5k output tokens per done' "$WORK/status-met.out"
 check "metrics: status wrote nothing" bash -c "[ -f '$MS/status/A.sprint' ] && [ \"\$(wc -l <'$MS/status/sprints.log')\" -eq 4 ]"
 CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-met" "$CCP" launch A t1.md opus task >/dev/null 2>&1
-check "metrics: launch closes the open task with its tokens" grep -Eq " A M1 opus task left $n0 15 100 3000 1000\$" "$MS/status/sprints.log"
-check "metrics: and opens the new one" grep -q ' T1 opus task$' "$MS/status/A.sprint"
+check "metrics: launch closes the open task with its tokens" grep -Eq " A M1 opus task left $n0 15 100 3000 1000 -\$" "$MS/status/sprints.log"
+check "metrics: and opens the new one" grep -q ' T1 opus task -$' "$MS/status/A.sprint"
 printf '{"session_id":"s-9","transcript_path":"/tmp/s9.jsonl"}' | CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$MS/status" "$CCP" hook working
 printf '{"session_id":"s-9","transcript_path":"/tmp/s9.jsonl"}' | CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$MS/status" "$CCP" hook idle
 check "metrics: the hooks list each session of the task once" test "$(grep -c '^s-9 /tmp/s9.jsonl$' "$MS/status/A.sessions")" -eq 1
@@ -545,10 +545,66 @@ sed "s|^STATE_DIR=.*|STATE_DIR=$FS|" "$XDG_CONFIG_HOME/cc-parallel/config-met" >
 CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-fx" "$CCP" status >"$WORK/status-fx.out" 2>&1
 check "metrics: a real-format transcript counts only its messages' own usage, with its subagents" grep -Eq '^  A .* F1 opus running 1h30m 4k/48k/597$' "$WORK/status-fx.out"
 CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-fx" "$CCP" launch A t1.md opus task >/dev/null 2>&1
-check "metrics: a real-format transcript closes with exact counts" grep -Eq " A F1 opus task left $n0 12 3900 47800 597\$" "$FS/status/sprints.log"
+check "metrics: a real-format transcript closes with exact counts" grep -Eq " A F1 opus task left $n0 12 3900 47800 597 -\$" "$FS/status/sprints.log"
 rm -rf -- "$FX/0b9c7f1e-1111-4a2b-9c3d-000000000001"; printf '%s F2 opus task\n' "$n0" >"$FS/status/A.sprint" && printf 's1 %s\n' "$FX1" >"$FS/status/A.sessions"
 CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-fx" "$CCP" launch A t1.md opus task >/dev/null 2>&1
-check "metrics: a transcript without subagents counts its own messages" grep -Eq " A F2 opus task left $n0 4 1600 31200 407\$" "$FS/status/sprints.log"
+check "metrics: a transcript without subagents counts its own messages" grep -Eq " A F2 opus task left $n0 4 1600 31200 407 -\$" "$FS/status/sprints.log"
+# Models per task: a task's "**Tags:**" line picks its model through MODEL_TAGS; MODEL_FLOOR raises or refuses what
+# ranks below it. Its own state and prompt dir, and a claude that records its arguments.
+MC="$XDG_CONFIG_HOME/cc-parallel/config-models"; MSD="$WORK/models-state"; MP="$WORK/models-prompts"; mkdir -p "$MSD/status" "$MP"
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"$HOME/models-args"\n' >"$WORK/bin/claude-args"; chmod +x "$WORK/bin/claude-args"
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$MC"
+printf 'STATE_DIR=%q\nPROMPT_DIR=%q\nSESSION=no-such-session\nCLAUDE_BIN=%q\nMODELS="opus sonnet fable mystery"\nMODEL_TAGS="docs=sonnet hard=fable"\n' "$MSD" "$MP" "$WORK/bin/claude-args" >>"$MC"
+md() { CC_PARALLEL_CONF="$MC" "$CCP" "$@"; }
+printf '# MD1 · write the docs\n**Tags:** Docs, small\n' >"$MP/md1.md"; printf '# MD2 · the hard part\nTag: hard\n' >"$MP/md2.md"
+printf '# MD3 · untagged\nNo tags here.\n' >"$MP/md3.md"; printf '# MD4 · unmapped\n**Tag:** misc\n' >"$MP/md4.md"
+check "models: a task's Tags line picks its model" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md1.md | grep -qx 'sonnet (tag docs) · tags: docs small · counted under: docs'"
+check "models: the first mapped tag wins, Tag: works too" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md2.md | grep -q '^fable (tag hard)'"
+check "models: an untagged task runs DEFAULT_MODEL" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md3.md | grep -qx 'opus (DEFAULT_MODEL) · tags: none · counted under: -'"
+check "models: an unmapped tag runs DEFAULT_MODEL, counted under its tag" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md4.md | grep -qx 'opus (DEFAULT_MODEL) · tags: misc · counted under: misc'"
+check "models: a named model beats the tag" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md1.md opus | grep -q '^opus (named)'"
+md launch A md1.md >"$WORK/models-l1.out" 2>&1
+check "models: launch with no model runs the tag's" bash -c "grep -A1 -x -- --model '$HOME/models-args' | grep -qx sonnet && grep -q 'MD1 · sonnet (tag docs)' '$WORK/models-l1.out'"
+check "models: the task is opened under its tag" grep -q ' MD1 sonnet task docs$' "$MSD/status/A.sprint"
+md launch A md2.md auto >/dev/null 2>&1
+check "models: the next launch closes it in sprints.log with its tag" grep -Eq ' A MD1 sonnet task left [0-9]+ 0 0 0 0 docs$' "$MSD/status/sprints.log"
+printf 'MODEL_FLOOR=opus\n' >>"$MC"
+md launch A md1.md >"$WORK/models-l2.out" 2>&1
+check "models: MODEL_FLOOR raises a tag's cheaper model, and says so" bash -c "grep -A1 -x -- --model '$HOME/models-args' | grep -qx opus && grep -q 'opus (tag docs; sonnet raised to MODEL_FLOOR)' '$WORK/models-l2.out'"
+check "models: ... and a named one" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md1.md sonnet | grep -q '^opus (named; sonnet raised to MODEL_FLOOR)'"
+check "models: a stronger model than the floor is kept" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md2.md | grep -q '^fable (tag hard)'"
+check "models: a model MODEL_RANK does not name counts as below the floor" bash -c "CC_PARALLEL_CONF='$MC' '$CCP' model md3.md mystery | grep -q '^opus (named; mystery raised to MODEL_FLOOR)'"
+printf 'MODEL_FLOOR_ACTION=refuse\n' >>"$MC"; rm -f "$HOME/models-args"
+md launch A md1.md >"$WORK/models-l3.out" 2>&1; mrc=$?
+check "models: MODEL_FLOOR_ACTION=refuse launches nothing below the floor" bash -c "[ $mrc != 0 ] && [ ! -e '$HOME/models-args' ] && grep -q 'not launched: sonnet (tag docs) is below MODEL_FLOOR opus' '$WORK/models-l3.out'"
+check "models: queue refuses it too, and writes nothing" bash -c "! CC_PARALLEL_CONF='$MC' '$CCP' queue A md1.md >/dev/null 2>&1 && [ -z \"\$(ls '$MSD/relay/inbox' 2>/dev/null)\" ]"
+md queue B md2.md >/dev/null 2>&1
+check "models: with MODEL_TAGS set, queue's default model is auto" bash -c "cat '$MSD'/relay/inbox/B-*-launch.txt | grep -q '^md2.md auto task '"
+md doctor >"$WORK/doctor-models.out" 2>&1
+check "doctor: a tag whose model the floor refuses fails" grep -q '^FAIL  MODEL_TAGS: tag docs names sonnet, below MODEL_FLOOR opus: its tasks are refused' "$WORK/doctor-models.out"
+check "doctor: names the floor" grep -q '^ok    MODEL_FLOOR opus (refuse)' "$WORK/doctor-models.out"
+# The relay checks the floor before it launches: an inbox line written by hand for a model below it is rejected.
+# Its own tmux session, lanes B and C at a shell, so the auto launch is typed and runs the recording claude.
+sed_i 's/^SESSION=no-such-session$/SESSION=models/' "$MC"; rm -f "$HOME/models-args"
+tmux new-session -d -s models -n B -e CC_PARALLEL_CONF="$MC"; tmux new-window -d -t models -n C -e CC_PARALLEL_CONF="$MC"
+printf 'md1.md sonnet task %s\n' "$(sha256 "$MP/md1.md" | cut -c1-8)" >"$MSD/relay/inbox/C-20260101T000000-00-launch.txt"
+md relay >/dev/null 2>&1 & mrelay=$!
+check "models: the relay rejects a launch below MODEL_FLOOR" wait_for "[ -f '$MSD/relay/rejected/C-20260101T000000-00-launch.txt' ]"
+check "... and logs why" grep -q 'REJECT C-20260101T000000-00-launch.txt: sonnet (named) is below MODEL_FLOOR opus' "$MSD/relay/log/relay.log"
+check "... and launches an auto one by its tag" bash -c "$(declare -f wait_for); wait_for \"grep -A1 -x -- --model '$HOME/models-args' 2>/dev/null | grep -qx fable\""
+kill "$mrelay" 2>/dev/null; wait "$mrelay" 2>/dev/null; tmux kill-session -t models 2>/dev/null
+# status: each tag's tasks by the model that ran them, the better choice marked.
+now_e=$(date +%s)
+{ printf '%s A G1 sonnet task done %s 100 0 1000 20000 docs\n' $(( now_e - 900 )) $(( now_e - 4500 ))
+  printf '%s A G2 sonnet task stop %s 1 1 1 1 docs\n' $(( now_e - 800 )) $(( now_e - 1000 ))
+  printf '%s B G3 opus task done %s 100 0 1000 30000 docs\n' $(( now_e - 700 )) $(( now_e - 2500 ))
+  printf '%s B G4 opus task done %s 100 0 1000 10000 docs\n' $(( now_e - 600 )) $(( now_e - 2400 ))
+  printf '%s C G5 opus task done %s 1 1 1 1 hard\n' $(( now_e - 500 )) $(( now_e - 600 ))
+  printf '%s C G6 opus task done %s 1 1 1 1\n' $(( now_e - 400 )) $(( now_e - 500 )); } >"$MSD/status/sprints.log"
+md status >"$WORK/status-models.out" 2>&1
+check "status: by tag and model, with the rate, time and tokens of a landed task" grep -Eq '^  docs +opus +2 +2 +0 +100%  0h30m +100/1k/20k +best$' "$WORK/status-models.out"
+check "status: ... the other model for that tag beside it" grep -Eq '^  docs +sonnet +2 +1 +1 +50%  1h00m +100/1k/20k *$' "$WORK/status-models.out"
+check "status: a tag one model ran is listed, unmarked; untagged lines are left out" bash -c "grep -Eq '^  hard +opus +1 +1 +0 +100% .*1 *\$' '$WORK/status-models.out' && [ \"\$(grep -c '^  [a-z][a-z]* \+\(opus\|sonnet\) \+[0-9]' '$WORK/status-models.out')\" -eq 3 ]"
 # plan: one goal split across lanes. Its own state, prompt dir and a tmux session that does not exist (no lane busy).
 PC="$XDG_CONFIG_HOME/cc-parallel/config-plan"; PS="$WORK/plan-state"; PP="$WORK/plan-prompts"; mkdir -p "$PS/status" "$PP"
 cp "$XDG_CONFIG_HOME/cc-parallel/config" "$PC"; printf 'STATE_DIR=%q\nPROMPT_DIR=%q\nSESSION=no-such-session\nSTOP_GLOB=plan-stop/STOP.md\n' "$PS" "$PP" >>"$PC"
