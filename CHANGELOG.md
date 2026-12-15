@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.25 (15 Dec 2026)
+## 0.2.26 (15 Dec 2026)
 
 - **The dash: the wall as a read-only web page.** With `DASH="on"` the relay writes a page of every lane's state,
   task and time on it, the relay, the hold, the inbox with why each launch waits, recent rejects, the wake, plans and
@@ -11,6 +11,18 @@ Earlier versions are described in their commit messages (`git log`).
   form, `GET`/`HEAD` for `/` only; never a prompt, a pane's screen, a Claude argument, a config command line or a
   token. `status` and `doctor` report it. Bottom-left it carries the same `PARALLEL v<version>` badge as the status
   bar (red, with `installed vX: restart relay`, when the relay runs another version). See docs/DASH.md.
+
+## 0.2.25 (15 Dec 2026)
+
+- **Conflict radar: see two lanes editing the same files before the merge.** Every `CONFLICT_EVERY` (6) polls the
+  relay lists each lane's changed files (its commits since the merge-base with `main`, or `origin/HEAD` when that is
+  newer, plus staged, unstaged and untracked files) and keeps the files two lanes share in `status/conflicts`.
+  `status` and the new `cc-parallel conflicts [--now]` list each pair and its files; the wall counts the overlaps and
+  each lane's title names the lanes it overlaps (`⇄ B`); `relay.log` gets `CONFLICT` when a pair appears or grows and
+  `CONFLICT-CLEAR` when it is gone; with `WAKE_CMD`, a new pair is a `CONFLICT` wake event (once per pair). Cheap: a
+  lane's list is read from git again only after its hooks ran, its HEAD or the base moved, or 10 minutes passed, and
+  git is only read (`GIT_OPTIONAL_LOCKS=0`, no fetch). STOP and wake signal files never count; `CONFLICT_IGNORE` drops
+  others. `CONFLICT_RADAR="off"` turns it off. docs/RELAY.md.
 
 ## 0.2.24 (15 Dec 2026)
 
