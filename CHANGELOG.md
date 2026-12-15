@@ -15,6 +15,8 @@ Earlier versions are described in their commit messages (`git log`).
   agent, and `doctor` checks each one's command.
 - **Claude Code lanes are unchanged:** the same command line, hooks, Remote Control, restore, dialogs and metrics.
   Its launch and resume now live in `agent_claude_launch` and `agent_claude_resume`.
+- macOS: a hook or notify program that runs cc-parallel under the system bash 3.2 (a login shell's PATH puts /bin
+  first) now hands over to Homebrew's bash too. The hand-over's marker no longer reaches the agents cc-parallel starts.
 - New smoke test `tests/agents-smoke.sh` with stub `codex` and `gemini`; CI runs it on Linux, macOS and WSL.
 
 ## 0.2.22 (15 Dec 2026)

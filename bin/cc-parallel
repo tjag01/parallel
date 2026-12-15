@@ -20,6 +20,9 @@ if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
   echo "cc-parallel: needs bash 4 or newer; this is bash ${BASH_VERSION:-unknown}. On macOS: brew install bash" >&2
   exit 2
 fi
+# The hand-over is done. Its marker must not reach what this cc-parallel starts: an agent's hook or notify program
+# that runs cc-parallel under macOS's bash 3.2 again (a login shell's PATH puts /bin first) has to hand over too.
+unset CC_PARALLEL_REEXEC
 case "$(uname -s 2>/dev/null)" in
   MINGW*|MSYS*|CYGWIN*)
     echo "cc-parallel: on Windows, run Parallel inside WSL2 (tmux needs a Unix terminal); see docs/WINDOWS.md" >&2
@@ -1518,11 +1521,11 @@ cmd_relay() {
   declare -A PANE_SUM=() PANE_AT=()
   pane_state() { printf '%s %s pane\n' "$2" "$(date +%s)" >"$STATUS/.$1.pane.$$" && mv -f -- "$STATUS/.$1.pane.$$" "$STATUS/$1"; }
   watch_panes() {
-    local l a st sum t
+    local l a st ts src sum t
     for l in $LANES; do
       a="$(lane_agent "$l")"; [ "$(agent_state_src "$a")" = pane ] || continue
       [ -f "$STATUS/$l" ] && has_win "$l" || continue
-      read -r st _ <"$STATUS/$l"; t="$(date +%s)"
+      read -r st ts src _ <"$STATUS/$l"; t="$(date +%s)"
       if ! is_cc "$l"; then
         unset "PANE_SUM[$l]" "PANE_AT[$l]"
         case "$st" in working|idle|waiting) pane_state "$l" ended ;; esac
@@ -1532,6 +1535,8 @@ cmd_relay() {
       if [ "${PANE_SUM[$l]:-}" != "$sum" ]; then
         [ -z "${PANE_SUM[$l]:-}" ] && [ "$st" != starting ] && { PANE_SUM[$l]="$sum"; PANE_AT[$l]="$t"; continue; }  # first sight: no change yet
         PANE_SUM[$l]="$sum"; PANE_AT[$l]="$t"
+        # The agent said idle itself (notify) since the last poll: this change is its turn's last output, not new work.
+        [ "$src" = notify ] && [ "$st" != working ] && [[ $ts =~ ^[0-9]+$ ]] && [ $(( t - ts )) -le $(( POLL + 2 )) ] && continue
         [ "$st" = working ] || pane_state "$l" working   # a resumed session redraws: .restored stays until a relay or launch
       elif [ "$st" = working ] && [ $(( t - ${PANE_AT[$l]:-$t} )) -ge "$AGENT_IDLE_SECS" ]; then
         pane_state "$l" idle
