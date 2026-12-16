@@ -2,6 +2,15 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.34 (16 Dec 2026)
+
+- **Fix: remote lanes failed on a deep state directory.** The shared SSH connection's socket lived at
+  `$STATE_DIR/ssh/%C`; ssh first binds that path plus a 17-character suffix, and with a state directory deeper than
+  about 45 bytes the result passed the unix-socket limit (~107 bytes), so every `ssh` exited 255 and `doctor` reported
+  the host unreachable though `ssh host` worked by hand (found setting up a lane on a second machine). The sockets now
+  move to a short private directory, `/tmp/ccp-ssh-<uid>-<cksum of the state dir>/` (mode 700), when the path would be
+  too long. `SSH_CONTROL=off` remained a workaround.
+
 ## 0.2.33 (16 Dec 2026)
 
 - **Effort per kind of launch.** `EFFORT_task`, `EFFORT_sprint` and `EFFORT_ground` (empty by default) pass Claude

@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.33"
+VERSION="0.2.34"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -364,11 +364,18 @@ shq() { local s="${1//\'/\'\\\'\'}"; printf "'%s'" "$s"; }       # one word for 
 rsess() { printf '%s-lane-%s' "$SESSION" "$1"; }                  # the lane's tmux session on its host
 # shellcheck disable=SC2016  # expanded on the host
 RPATH='PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"; export PATH; '   # where tmux and claude often are
+ssh_sock_dir() { # where the shared-connection sockets live. A unix socket path is capped near 104-108 bytes, and ssh
+  # first binds <path>.<17 random chars>, so with %C (40) the directory may be at most ~45 bytes: a deep STATE_DIR moves
+  # them to a short private directory under /tmp, one per state dir.
+  local d="$STATE_DIR/ssh"
+  if [ $(( ${#d} + 1 + 40 + 18 )) -gt 100 ]; then d="/tmp/ccp-ssh-$(id -u)-$(printf '%s' "$STATE_DIR" | cksum | cut -d' ' -f1)"; fi
+  printf '%s' "$d"; }
 ssh_base() { # sets SSH_ARGS: never prompt, give up on a dead host fast, share one connection per host
   SSH_ARGS=(-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=2)
   if [ "${SSH_CONTROL,,}" = on ]; then
-    mkdir -p "$STATE_DIR/ssh" 2>/dev/null && chmod 700 "$STATE_DIR/ssh" 2>/dev/null
-    SSH_ARGS+=(-o ControlMaster=auto -o "ControlPath=$STATE_DIR/ssh/%C" -o ControlPersist=600)
+    local sd; sd="$(ssh_sock_dir)"
+    mkdir -p "$sd" 2>/dev/null && chmod 700 "$sd" 2>/dev/null
+    SSH_ARGS+=(-o ControlMaster=auto -o "ControlPath=$sd/%C" -o ControlPersist=600)
   fi
   local extra=(); read -r -a extra <<<"$SSH_OPTS"; SSH_ARGS+=(${extra[@]+"${extra[@]}"})
 }

@@ -27,7 +27,7 @@ trap finish EXIT; [ -n "${KEEP:-}" ] && trap "finish; echo kept \$WORK" EXIT
 # $WORK/down exists, or for any other host, it fails as ssh does when a host cannot be reached (exit 255).
 cat >"$WORK/bin/ssh" <<EOF
 #!/usr/bin/env bash
-while [ \$# -gt 0 ]; do case "\$1" in -o|-p|-i|-l|-F|-J) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done
+while [ \$# -gt 0 ]; do case "\$1" in -o) case "\$2" in ControlPath=*) printf '%s\n' "\${2#ControlPath=}" >>"$WORK/ctl.log" ;; esac; shift 2 ;; -p|-i|-l|-F|-J) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done
 h="\$1"; shift
 printf '%s\n' "\$h" >>"$WORK/ssh.log"
 if [ "\$h" != box ] || [ -e "$WORK/down" ]; then echo "ssh: connect to host \$h port 22: Connection refused" >&2; exit 255; fi
@@ -186,6 +186,8 @@ check "... with this machine's paths" grep -q "Read $HOME/Downloads/t9.md" "$HOM
 
 out="$("$CCP" doctor 2>&1)"
 check "doctor reaches the host" grep -q '^ok    host box: reachable over ssh' <<<"$out"
+# ssh binds <ControlPath with %C expanded (40)>.<17 random chars>: it must fit a unix socket path (~104 bytes).
+check "the shared-connection socket path fits a unix socket" bash -c "[ -s '$WORK/ctl.log' ] && awk '{ p=\$0; sub(/%C\$/, \"\", p); if (length(p) + 40 + 18 > 104) bad=1 } END { exit bad }' '$WORK/ctl.log'"
 check "doctor finds lane E's checkout there" grep -q "^ok    lane E: box:$RH/lanes/e is a git checkout" <<<"$out"
 check "doctor finds the host's copy is this cc-parallel" grep -q '^ok    host box: its cc-parallel is this one' <<<"$out"
 if grep -q 'lane E:.*does not exist' <<<"$out"; then no "doctor looks for lane E's directory on this machine"; else ok "doctor does not look for lane E's directory on this machine"; fi
