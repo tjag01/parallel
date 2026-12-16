@@ -273,6 +273,7 @@ change:
 | `HELD_WARN_MIN` | 15 | The relay logs one `WARN HELD` line for an inbox file it has held this many minutes. `0`: no warning. |
 | `LANE_DIR_<X>` | — | Put one lane anywhere. |
 | `API_RESUME`, `API_RESUME_AFTER`, `API_RESUME_MAX`, `API_RESUME_RE`, `API_RESUME_TEXT` | `on`, `90`, `3`, … | A Claude Code lane left idle on a dropped API call gets one resume line, capped per hour. See [docs/LOCKS.md](docs/LOCKS.md). |
+| `EFFORT_task`, `EFFORT_sprint`, `EFFORT_ground` | empty | Claude Code `--effort` (low, medium, high, xhigh) for a launch of that kind; empty passes none. |
 | `LOCKS`, `LOCK_WARN_MIN`, `LOCK_ARCHIVE_HOURS` | empty, `90`, `24` | `NAME=DIR` lock directories your agents take with `mkdir`: status shows the holder and age; old locks are logged; released copies are archived, never deleted. |
 | `AUTO_UPDATE`, `AUTO_UPDATE_EVERY`, `AUTO_UPDATE_CI` | `restart`, `600`, `on` | `restart`: the relay restarts itself into a newer installed version. `pull`: it also fast-forwards its own checkout to a newer upstream version once that commit's CI has passed and the machine is free. `off`: neither. See [docs/UPDATE.md](docs/UPDATE.md). |
 | `LANE_HOST_<X>` | — | Run lane X on another machine over SSH (`user@host`); its `LANE_DIR_<X>` is then a path on that host, where you keep a clone. One relay, one wall and one inbox stay here. Off unless set. See [docs/REMOTE.md](docs/REMOTE.md). |

@@ -2,6 +2,12 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.33 (16 Dec 2026)
+
+- **Effort per kind of launch.** `EFFORT_task`, `EFFORT_sprint` and `EFFORT_ground` (empty by default) pass Claude
+  Code's `--effort` (low, medium, high, xhigh) to a Claude Code launch of that kind, on this machine or a remote host,
+  so a ratified sprint can run at medium while groundings think harder. Empty passes no flag; `doctor` checks values.
+
 ## 0.2.32 (16 Dec 2026)
 
 - **A lane left on a dropped API call resumes.** When a Claude Code lane is idle or waiting and the last lines of its

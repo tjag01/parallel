@@ -25,6 +25,7 @@ G() { git -c user.email=t@example.com -c user.name=t "$@"; }
 cp "$(command -v bash)" "$WORK/stub/claude"
 printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$WORK/stub/claude" "$WORK/stub/claude.sh" >"$WORK/bin/claude"; chmod +x "$WORK/bin/claude"
 cat >"$WORK/stub/claude.sh" <<'EOF'
+printf '%s\n' "$@" >"$HOME/claude-args-$CC_PARALLEL_LANE"
 n=0; quiet=0
 err() { [ "$quiet" = 1 ] && return; n=$((n + 1)); printf '∷ API Error: Connection lost mid-response. (%s)\n❯ Resend your message to try again\n' "$n"; }
 err
@@ -42,7 +43,7 @@ R="$WORK/repo"; git init -q -b main "$R"; G -C "$R" commit -q --allow-empty -m i
 "$CCP" init --repo "$R" --lanes 2 >/dev/null
 CONF="$XDG_CONFIG_HOME/cc-parallel/config"
 LK="$WORK/locks/build.lock"; mkdir -p "$WORK/locks"
-printf 'POLL=1\nCLAUDE_BIN=%q\nBUDGET_CHECK=100000\nAPI_RESUME_AFTER=2\nAPI_RESUME_MAX=2\nLOCKS="build=%s"\nLOCK_WARN_MIN=0\nLOCK_ARCHIVE_HOURS=0\n' \
+printf 'POLL=1\nCLAUDE_BIN=%q\nBUDGET_CHECK=100000\nAPI_RESUME_AFTER=2\nAPI_RESUME_MAX=2\nLOCKS="build=%s"\nLOCK_WARN_MIN=0\nLOCK_ARCHIVE_HOURS=0\nEFFORT_sprint=medium\n' \
   "$WORK/bin/claude" "$LK" >>"$CONF"
 RL="$XDG_STATE_HOME/cc-parallel/relay/log/relay.log"
 
@@ -51,6 +52,7 @@ check "the relay starts" wait_for "[ -f '$XDG_STATE_HOME/cc-parallel/relay/log/h
 printf '# T1\n' >"$HOME/Downloads/t1.md"
 "$CCP" queue A t1.md opus task >/dev/null
 check "the stub lane starts" wait_for "tmux capture-pane -p -t parallel:A | grep -q 'API Error: Connection lost'"
+check "a task launch passes no --effort (EFFORT_task empty)" bash -c "! grep -qx -- --effort '$HOME/claude-args-A'"
 
 # The lane went on after the error and finished: the old error is no longer the last thing on screen.
 tmux send-keys -t parallel:A -l finish; tmux send-keys -t parallel:A Enter
@@ -93,8 +95,9 @@ check "the archiving is logged" grep -q 'LOCK build: archived build.lock.release
 sed 's/^API_RESUME_AFTER=2$/API_RESUME="off"/' "$CONF" >"$CONF.n" && cat "$CONF.n" >"$CONF"
 kill "$(cat "$XDG_STATE_HOME/cc-parallel/relay/log/relay.pid")"; sleep 1; "$CCP" up >/dev/null
 cnt() { cat "$1" 2>/dev/null | grep -c 'cut off by a dropped connection'; }
-printf '# T2\n' >"$HOME/Downloads/t2.md"; "$CCP" queue B t2.md opus task >/dev/null
+printf '# T2\n' >"$HOME/Downloads/t2.md"; "$CCP" queue B t2.md opus sprint >/dev/null
 check "lane B starts" wait_for "tmux capture-pane -p -t parallel:B | grep -q 'API Error'"
+check "a sprint launch passes --effort medium (EFFORT_sprint)" bash -c "grep -A1 -x -- --effort '$HOME/claude-args-B' | grep -qx medium"
 CC_PARALLEL_LANE=B "$CCP" hook idle </dev/null >/dev/null 2>&1
 sleep 6
 check "API_RESUME=off types nothing" test "$(cnt "$HOME/claude-input-B")" -eq 0
