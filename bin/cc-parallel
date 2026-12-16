@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.31"
+VERSION="0.2.32"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -99,6 +99,18 @@ AUTO_UPDATE="restart"              # restart: the relay restarts itself, between
                                    # AUTO_UPDATE_EVERY s and fast-forward to a newer version first. off: neither (docs/UPDATE.md)
 AUTO_UPDATE_EVERY=600              # pull: seconds between two fetches
 AUTO_UPDATE_CI="on"                # pull: only a commit whose GitHub checks have all passed (gh, or the public API with curl)
+API_RESUME="on"                    # a Claude Code lane left idle on a dropped API call (API_RESUME_RE on its screen, unchanged for
+                                   # API_RESUME_AFTER s) gets API_RESUME_TEXT typed, at most API_RESUME_MAX times an hour; off: never
+API_RESUME_RE='API Error: Connection lost|API Error: Connection error|API Error: Request timed out|API Error: 5[0-9][0-9]|API Error: Overloaded|Connection dropped .*attempt 10/10'
+API_RESUME_AFTER=90
+API_RESUME_MAX=3
+API_RESUME_TEXT="Your last reply was cut off by a dropped connection. Check what actually finished (git status, your logs, any lock you hold), never redo a finished step, and continue from there."
+LOCKS=""                           # NAME=DIR ...: lock directories your agents take with mkdir (docs/LOCKS.md). status and the relay show
+                                   # who holds each and for how long; held over LOCK_WARN_MIN it is logged (and ON_CHANGE runs with
+                                   # EVENT=lock-old); DIR.released-* left behind are moved into DIR's parent/locks-archive/ after
+                                   # LOCK_ARCHIVE_HOURS. Nothing is ever deleted.
+LOCK_WARN_MIN=90
+LOCK_ARCHIVE_HOURS=24
 # How the status line names each model: MODEL_LABEL_<model>, read indirectly by label_model (unset = the model name).
 # shellcheck disable=SC2034
 MODEL_LABEL_opus="Opus 5.5"
@@ -988,6 +1000,12 @@ busy = [r["name"] for r in runs if r.get("status") != "completed"]
 bad = [r["name"] for r in runs if r.get("status") == "completed" and r.get("conclusion") not in ("success", "neutral", "skipped")]
 print("failure (%s)" % ", ".join(bad) if bad else "pending (%s)" % ", ".join(busy) if busy else "success")'
 }
+lock_list() { local e; for e in $LOCKS; do [[ $e == *=* ]] && printf '%s\t%s\n' "${e%%=*}" "${e#*=}"; done; }   # NAME<TAB>DIR per configured lock
+lock_line() { # NAME DIR: "free", or "held by <owner> for <N>m" (a lock dir with no owner file says so)
+  local o m
+  [ -d "$2" ] || { echo free; return 0; }
+  m="$(mtime "$2" || date +%s)"; m=$(( ($(date +%s) - m) / 60 ))
+  o="$(head -n 1 "$2/owner" 2>/dev/null)"; printf 'held by %s for %sm\n' "${o:-(no owner file)}" "$m"; }
 relay_running() { # a relay that died but was never reaped (a zombie: kill -0 still answers) is not running
   local p; [ -f "$RELAY/log/relay.pid" ] && p="$(cat "$RELAY/log/relay.pid")" && kill -0 "$p" 2>/dev/null || return 1
   case "$(ps -o stat= -p "$p" 2>/dev/null)" in *Z*) return 1 ;; esac; return 0; }
@@ -2153,6 +2171,7 @@ cmd_status() {
   if [ -z "$HOLD_FILE" ]; then echo "hold:   no HOLD_FILE set (launches are never held for the machine)"
   elif file_hold; then echo "hold:   HOLD, launches wait: $HOLD_WHY"
   else echo "hold:   FREE ($HOLD_FILE)"; fi
+  local lkn lkd; while IFS=$'\t' read -r lkn lkd; do echo "lock:   $lkn $(lock_line "$lkn" "$lkd")"; done < <(lock_list)
   if ! pressure_on; then echo "machine: not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD or HOLD_MAX_TEMP_C set)"
   elif READ_ONLY=1 machine_busy; then echo "machine: BUSY, launches wait: $BUSY_WHY · $(machine_seen)"
   else echo "machine: OK · $(machine_seen) ($(pressure_limits))"; fi
@@ -2456,6 +2475,12 @@ cmd_doctor() {
       [[ $AUTO_UPDATE_EVERY =~ ^[0-9]+$ ]] || d_fail "AUTO_UPDATE_EVERY ($AUTO_UPDATE_EVERY) is not a number of seconds" ;;
     *) d_fail "AUTO_UPDATE is \"$AUTO_UPDATE\": it must be off, restart or pull" ;;
   esac
+  case "$API_RESUME" in on|off) ;; *) d_fail "API_RESUME is \"$API_RESUME\": it must be on or off" ;; esac
+  local lke; for lke in $LOCKS; do
+    if [[ $lke != *=/* ]]; then d_fail "LOCKS entry \"$lke\" is not NAME=/absolute/dir"
+    elif [ ! -d "$(dirname -- "${lke#*=}")" ]; then d_warn "LOCKS ${lke%%=*}: its parent $(dirname -- "${lke#*=}") does not exist"
+    else d_ok "LOCKS ${lke%%=*}: $(lock_line "${lke%%=*}" "${lke#*=}")"; fi
+  done
 
   if dash_on; then
     command -v python3 >/dev/null 2>&1 && d_ok "python3 is there to serve the dash" || d_fail "DASH is on but python3 is not installed"
@@ -2880,6 +2905,53 @@ cmd_relay() {
     done
   }
 
+  # A Claude Code lane whose last API call dropped sits at its prompt until someone types: type API_RESUME_TEXT once
+  # the error has stood still on its screen for API_RESUME_AFTER s, once per error screen, at most API_RESUME_MAX an hour.
+  declare -A AR_SUM=() AR_AT=() AR_DONE=() AR_LOG=()
+  api_resume() {
+    [ "$API_RESUME" = on ] || return 0
+    local l st t scr sum hits
+    for l in $LANES; do
+      [ "$(lane_agent "$l")" = claude ] && [ -f "$STATUS/$l" ] && has_win "$l" && is_cc "$l" || continue
+      read -r st _ <"$STATUS/$l"; case "$st" in idle|waiting) ;; *) unset "AR_SUM[$l]"; continue ;; esac
+      scr="$(lt "$l" capture-pane -p 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 10)" || continue   # the error must be the last thing above the prompt
+      grep -Eq -- "$API_RESUME_RE" <<<"$scr" || { unset "AR_SUM[$l]"; continue; }
+      t="$(date +%s)"; sum="$(cksum <<<"$scr")"
+      if [ "${AR_SUM[$l]:-}" != "$sum" ]; then AR_SUM[$l]="$sum"; AR_AT[$l]="$t"; continue; fi
+      [ "${AR_DONE[$l]:-}" = "$sum" ] && continue
+      [ $((t - ${AR_AT[$l]:-$t})) -ge "$API_RESUME_AFTER" ] || continue
+      hits=0; for x in ${AR_LOG[$l]:-}; do [ $((t - x)) -lt 3600 ] && hits=$((hits + 1)); done
+      if [ "$hits" -ge "$API_RESUME_MAX" ]; then
+        [ "${AR_DONE[$l]:-}" = "cap$sum" ] || { log "API-RESUME $l: not typed, $API_RESUME_MAX already this hour"; AR_DONE[$l]="cap$sum"; }
+        continue
+      fi
+      if type_line "$l" "$API_RESUME_TEXT"; then
+        log "API-RESUME $l: typed the resume line ($(grep -Eo -- "$API_RESUME_RE" <<<"$scr" | tail -n 1))"
+        AR_DONE[$l]="$sum"; AR_LOG[$l]="${AR_LOG[$l]:-} $t"
+      fi
+    done
+  }
+  declare -A LOCK_WARNED=()
+  lock_watch() { # every few polls: warn once on an old lock; archive released copies past LOCK_ARCHIVE_HOURS
+    [ -n "$LOCKS" ] || return 0
+    local name dir line m r arch
+    while IFS=$'\t' read -r name dir; do
+      if [ -d "$dir" ]; then
+        m=$(( ($(date +%s) - $(mtime "$dir" || date +%s)) / 60 ))
+        if [ "$m" -ge "$LOCK_WARN_MIN" ] && [ "${LOCK_WARNED[$name]:-}" != "$(mtime "$dir")" ]; then
+          line="$(lock_line "$name" "$dir")"; log "LOCK $name $line (over LOCK_WARN_MIN $LOCK_WARN_MIN)"; LOCK_WARNED[$name]="$(mtime "$dir")"
+          [ -n "$ON_CHANGE" ] && LANE=- STATE=lock EVENT=lock-old LOCK="$name" bash -c "$ON_CHANGE" >>"$LOG" 2>&1 &
+        fi
+      fi
+      arch="$(dirname -- "$dir")/locks-archive"
+      for r in "$dir".released-*; do
+        [ -d "$r" ] || continue
+        [ $(( ($(date +%s) - $(mtime "$r" || date +%s)) / 3600 )) -ge "$LOCK_ARCHIVE_HOURS" ] || continue
+        mkdir -p -- "$arch" && mv -- "$r" "$arch/" && log "LOCK $name: archived $(basename -- "$r")"
+      done
+    done < <(lock_list)
+  }
+
   declare -A LAST=()
   watch_states() {
     local l st _x
@@ -3090,6 +3162,8 @@ cmd_relay() {
     [ $((n % 6)) -eq 0 ] && snapshot
     watch_panes
     watch_states
+    api_resume
+    [ $((n % 12)) -eq 5 ] && lock_watch
     if [ -n "$HOLD_FILE" ] || pressure_on; then   # logged once per change; not passed to ON_CHANGE (that hook is per lane)
       if machine_hold; then ms="HOLD${HOLD_WHY:+: $HOLD_WHY}"; else ms=FREE; fi
       [ "$ms" = "${MS:-}" ] || { log "MACHINE $ms${PRESSURE_SEEN:+ · $(machine_seen)}"; MS="$ms"; }

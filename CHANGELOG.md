@@ -2,6 +2,20 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.32 (16 Dec 2026)
+
+- **A lane left on a dropped API call resumes.** When a Claude Code lane is idle or waiting and the last lines of its
+  screen show a dropped request ("API Error: Connection lost", a retry that ran out, `API_RESUME_RE`), standing still for
+  `API_RESUME_AFTER` (90) s, the relay types `API_RESUME_TEXT`: check what finished, never redo it, carry on. Once per
+  error screen, at most `API_RESUME_MAX` (3) an hour per lane; every line is an `API-RESUME` entry in `relay.log`.
+  `API_RESUME="off"` turns it off. An old error with output below it never counts.
+- **Locks your agents share are watched.** `LOCKS="NAME=DIR …"` names mkdir-style lock directories: `status` shows who
+  holds each (the owner file's first line) and for how long; a lock held over `LOCK_WARN_MIN` (90) min is logged once
+  and runs `ON_CHANGE` with `EVENT=lock-old`; `DIR.released-*` copies older than `LOCK_ARCHIVE_HOURS` (24) are moved into
+  `locks-archive/` beside them. Parallel never takes, breaks or deletes a lock. `doctor` checks the settings.
+  See [docs/LOCKS.md](docs/LOCKS.md).
+- Tests: `tests/resume-locks-smoke.sh` (21 checks); CI runs it on Linux and macOS.
+
 ## 0.2.31 (15 Dec 2026)
 
 - **The relay updates itself.** `AUTO_UPDATE` (default `restart`): between two polls, when the installed
