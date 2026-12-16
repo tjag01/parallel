@@ -2,6 +2,13 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.35 (16 Dec 2026)
+
+- **Fix: reports written on a remote host were never copied back.** `REMOTE_PULL_GLOBS` (`*.md` by default) was
+  expanded in the relay's own directory before it was sent to the host, so a `*.md` file there replaced the pattern
+  with that one local name and nothing on the host ever matched. The globs are now passed to the host unexpanded.
+  `tests/remote-smoke.sh` puts a `.md` file where the relay runs; without the fix its three copy-back checks fail.
+
 ## 0.2.34 (16 Dec 2026)
 
 - **Fix: remote lanes failed on a deep state directory.** The shared SSH connection's socket lived at

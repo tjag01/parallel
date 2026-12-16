@@ -119,6 +119,7 @@ rm -rf "$RH/lanes/e/target"
 
 # A report written on the host comes back to PROMPT_DIR; a file PROMPT_DIR has of its own is never overwritten.
 printf 'local\n' >"$HOME/Downloads/own.md"; sleep 1
+printf 'decoy\n' >"$HOME/decoy.md"   # a *.md where the relay runs: the pull globs must not expand here
 printf 'remote\n' >"$RH/Downloads/own.md"; printf '# T1 report\n' >"$RH/Downloads/T1_REPORT.md"
 check "a report written on the host is copied back" wait_for "grep -qx '# T1 report' '$HOME/Downloads/T1_REPORT.md' 2>/dev/null" 80
 check "the copy is logged" wait_for "grep -q 'PULL box:$RH/Downloads/T1_REPORT.md' '$RL'"

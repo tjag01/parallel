@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.34"
+VERSION="0.2.35"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -563,7 +563,10 @@ remote_pull_prompts() { # HOST: copy new files (REMOTE_PULL_GLOBS) from its prom
   r="$(rroot "$h")" && rp="$(rprompts "$h")" || return 1
   led="$REMOTE/$(host_key "$h").pulled"; [ -f "$led" ] || : >"$led"
   # shellcheck disable=SC2015
-  read -r -a gs <<<"$(safe_globs $REMOTE_PULL_GLOBS)"; [ ${#gs[@]} -gt 0 ] || return 0
+  # The globs are for the host's prompt dir: never expand them here, in whatever directory the relay runs in (a *.md
+  # in the relay's own directory used to replace the pattern with that one local name, and nothing was ever pulled).
+  local nf=""; case $- in *f*) nf=1 ;; esac; set -f
+  read -r -a gs <<<"$(safe_globs $REMOTE_PULL_GLOBS)"; [ -n "$nf" ] || set +f; [ ${#gs[@]} -gt 0 ] || return 0
   while read -r crc sz name; do
     [[ $name =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] && [[ $crc =~ ^[0-9]+$ ]] || continue
     lp="$PROMPT_DIR/$name"
