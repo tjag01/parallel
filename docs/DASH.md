@@ -6,8 +6,12 @@ It is the same picture as `cc-parallel status`, laid out for a phone, in light o
 Bottom-left it carries the status bar's `PARALLEL v<version>` badge: the running relay's version, red with
 `installed vX: restart relay` when that is not the installed one.
 
-It is **read-only**. The page has no script, no form and no button, and the server answers `GET` and `HEAD` for `/`
-alone. Nothing on it can type into a lane, queue a launch or change a file.
+It is **read-only** unless you turn on its controls. The page has no script, no form and no button, and the server
+answers `GET` and `HEAD` for `/` alone. Nothing on it can type into a lane, queue a launch or change a file.
+
+With `DASH_CONTROLS="on"` the page gains a few buttons: pause or resume a lane, hold or release every launch, lift a
+capped lane's caps. They need the token even on loopback, and each click goes to the relay as a checked request.
+Nothing on the page can still type into a lane or launch anything. See [CONTROLS.md](CONTROLS.md).
 
 ## Turning it on
 
@@ -74,3 +78,4 @@ the bind, the token file's permissions and that the page is fresh.
 | `DASH_TOKEN_FILE` | `~/.config/cc-parallel/dash.token` | The token's file. |
 | `DASH_EVERY` | `30` | Seconds between renders. |
 | `DASH_REFRESH` | `15` | Seconds between the page's own reloads. |
+| `DASH_CONTROLS` | `off` | `on`: pause/resume, hold/release and lift buttons, token needed ([CONTROLS.md](CONTROLS.md)). |

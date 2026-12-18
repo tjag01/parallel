@@ -68,12 +68,19 @@ Lanes run Claude Code by default. A lane can run **OpenAI Codex CLI** or **Googl
   - `ON_CHANGE` runs a command whenever a lane turns idle or waiting, for example a desktop notification.
   - The dash (`DASH=on`): the wall as a read-only web page, for a browser here or, opt-in with a token, your phone
     on your own network. Lanes, hold, inbox, wake, plans and sprint metrics; never a prompt, a pane's screen or a
-    token. See [docs/DASH.md](docs/DASH.md).
+    token. With `DASH_CONTROLS=on` it gains token-gated buttons to pause a lane, hold all launches or lift a cap,
+    which go to the relay as checked requests. See [docs/DASH.md](docs/DASH.md) and [docs/CONTROLS.md](docs/CONTROLS.md).
 - **Conflict radar:** once a minute the relay checks which files each lane has changed (its branch since `main`, plus
   uncommitted and untracked files). When two lanes have changed the same file, `status` lists the pair and the files,
   the wall shows `⇄ B` on each lane's title and counts the overlaps, `relay.log` records it, and the wake gets a
   `CONFLICT` event, so you can re-plan before the merge hurts. `cc-parallel conflicts --now` checks on demand. It only
   reads git, and reads a lane again only after its hooks ran. See [docs/RELAY.md](docs/RELAY.md#the-conflict-radar).
+- **Review and a merge queue (optional):** with `REVIEW=on`, a lane's finished branch is reviewed before anyone
+  else reads it, by a headless Opus round or by another free lane (a Codex lane can review Claude Code's work). A
+  "changes" verdict goes back to the lane that wrote the code, which fixes it and runs `done` again. With
+  `MERGE_QUEUE=on`, approved branches land one at a time, in the order they finished: rebased onto `main` in a
+  worktree of their own, tested with `MERGE_TEST`, then fast-forwarded; a conflict or a failing test goes back to the
+  lane, and the conflict radar names the lanes that should rebase. See [docs/REVIEW.md](docs/REVIEW.md).
 - **The relay:** a watcher that reads one-line files from an inbox and either types a fixed, checked sentence into a
   lane's running session ("Read <file> whole (sha256 starts …) and follow it.") or launches a task in a free lane.
   It never executes what a file says, and every file is checked first (see [docs/RELAY.md](docs/RELAY.md)). This is
@@ -217,6 +224,29 @@ cc-parallel budget          # BUDGET_TOKENS="8M" and BUDGET_DAY_USD="40" in the 
 cc-parallel budget lift C
 ```
 
+Have finished work reviewed and landed in order ([docs/REVIEW.md](docs/REVIEW.md)):
+
+```
+cc-parallel review          # REVIEW="on" and MERGE_QUEUE="on" in the config, MERGE_TEST="make test"
+cc-parallel merge
+```
+
+See what got done and what it cost, over a week or for one plan, as text or Markdown
+([docs/BUDGETS.md](docs/BUDGETS.md#the-report)):
+
+```
+cc-parallel report                  # totals, by lane, by model, by day, each task: landed rate and $ per landed task
+cc-parallel report Q910 --md        # one plan's sprints against its budget
+```
+
+Hold every launch, or pause one lane, without touching a running session; lift it again when you are ready
+([docs/CONTROLS.md](docs/CONTROLS.md)):
+
+```
+cc-parallel hold "migrating the database"     # cc-parallel release
+cc-parallel pause C "reviewing its branch"     # cc-parallel resume C
+```
+
 Let lanes learn from each other: with `LESSONS=on`, a lane's `cc-parallel lesson "..."` waits for your review, then
 goes into every later kickoff it matches ([docs/LESSONS.md](docs/LESSONS.md)):
 
@@ -274,6 +304,8 @@ change:
 | `PLAN_TIMEOUT` | `1800` | Seconds before a planner or closing round is stopped. |
 | `PLAN_REPORT` | `on` | `on`: when every sprint of a plan has landed, the relay starts its closing round, which writes the plan's report. |
 | `METRICS_DAYS` | `30` | `status` counts the sprints that ended in the last N days. |
+| `REVIEW`, `REVIEW_BY`, `REVIEW_MODEL` | `off`, `round`, `opus` | Review a lane's finished branch (it ran `done` with commits ahead of the target) before it lands: by a headless round or by another free lane (`lane`). "Changes" go back to the lane (`REVIEW_SEND_BACK`, at most `REVIEW_MAX_ROUNDS` rounds). See [docs/REVIEW.md](docs/REVIEW.md). |
+| `MERGE_QUEUE`, `MERGE_TARGET`, `MERGE_TEST`, `MERGE_LAND` | `off`, `main`/`master`, empty, `local` | Land approved (or, without `REVIEW`, finished) branches in order: rebased onto the target in a worktree of its own, tested with `MERGE_TEST`, then fast-forwarded locally or pushed (`push`, never forced). `LAND_GATE` (on) holds a lane's `--after-done` launch until its work landed. See [docs/REVIEW.md](docs/REVIEW.md). |
 | `CONFLICT_RADAR` | `on` | The relay notes files two lanes have both changed, every `CONFLICT_EVERY` (6) polls, and shows them in `status`, the wall and `relay.log`; with `WAKE_CMD`, a new pair is a `CONFLICT` event (`CONFLICT_WAKE`, on). `off`: it never looks. See [docs/RELAY.md](docs/RELAY.md#the-conflict-radar). |
 | `CONFLICT_BASE` | empty | The ref lanes are measured against. Empty: `main` or `master`, or `origin/HEAD` when that is newer. |
 | `CONFLICT_IGNORE` | empty | Globs of files an overlap never counts, e.g. `"Cargo.lock *.snap"`. |
@@ -346,6 +378,15 @@ This runs an end-to-end check against a stub `claude` in a throwaway HOME and tm
 launch, send, the rejections, exit-then-launch, the hooks, `ON_CHANGE`, the hold file, the wake on lane events
 (with a stub `WAKE_CMD`), status, the walls and autostart (with stub `systemctl` and `launchctl`). Set `TMPDIR` to keep its files (and, when the path is short enough
 for a socket, its tmux sockets) out of `/tmp`.
+
+```
+bash tests/review-merge-smoke.sh
+```
+
+This checks review and the merge queue with a stub reviewer: approve, land and release the gate; "changes" sent back
+and reviewed again; a rebased landing; a rebase conflict and a failing `MERGE_TEST` that do not land; `MERGE_LAND=push`
+to a bare remote; and `REVIEW_BY=lane` through the relay, with the author's `--after-done` launch held until the
+verdict.
 
 ```
 bash tests/agents-smoke.sh

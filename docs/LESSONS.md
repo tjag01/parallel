@@ -95,4 +95,4 @@ A hand-written line without an id (`- [all] text`) is used too; it just has no r
 | `LESSON_LEN` | `280` | a longer lesson is cut |
 | `LESSONS_DIR` | empty | where the files live |
 
-Kickoff templates written before 0.2.39 have no `{lessons}`; the block then goes after the kickoff's text.
+Kickoff templates written before 0.2.40 have no `{lessons}`; the block then goes after the kickoff's text.

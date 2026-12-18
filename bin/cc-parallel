@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.39"
+VERSION="0.2.40"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -168,6 +168,7 @@ PLAN_MODEL="opus"                  # the model of the planner round (plan new) a
 PLAN_REPORT="on"                   # on: when every sprint of a plan has landed, the relay starts its closing round (plan close)
 PLAN_TIMEOUT=1800                  # a planner or closing round is stopped after this many seconds
 METRICS_DAYS=30                    # status's sprint metrics count the sprints that ended in the last N days
+REPORT_DAYS=7                      # cc-parallel report's window without --days
 # Lessons (docs/LESSONS.md): what lanes learn, fed to later launches. Off unless LESSONS=on.
 LESSONS="off"                      # on: a lane may record a lesson (cc-parallel lesson), and every launch's kickoff gets the
                                    # active lessons that match its lane, tags, mode and agent
@@ -197,6 +198,25 @@ CONFLICT_EVERY=6                   # the relay looks every N polls (60 s at POLL
                                    # its hooks ran, its HEAD or the base moved, or CONFLICT_MAX_AGE seconds have passed
 CONFLICT_MAX_AGE=600
 CONFLICT_WAKE="on"                 # with WAKE_CMD: a new overlap is a CONFLICT event (once per pair, until it clears)
+# Review and the merge queue (docs/REVIEW.md). Both off by default.
+REVIEW="off"                       # on: a lane's finished work (it ran done, with commits ahead of the target) is reviewed first
+REVIEW_BY="round"                  # round: a headless Claude Code round; lane: another free lane, as a read-only (ground) task
+REVIEW_MODEL="opus"                # the reviewer's model (MODEL_FLOOR applies, as to every launch)
+REVIEW_LANES=""                    # lane mode: the lanes that may review (empty: every local lane); never the author
+REVIEW_LANE_WAIT=600               # lane mode: no lane free this many seconds, and a round reviews it instead
+REVIEW_TIMEOUT=1800                # a round is stopped, or a reviewing lane given up on, after this many seconds
+REVIEW_MAX_ROUNDS=3                # reviews of one task in one lane; after that a "changes" verdict waits for you
+REVIEW_SEND_BACK="on"              # on: a "changes" verdict is sent to the author lane (still on that task) to fix, then done again
+REVIEW_MAX_DIFF_KB=400             # the diff handed to the reviewer is cut here (it can read the rest with git)
+MERGE_QUEUE="off"                  # on: approved work (or, with REVIEW off, any finished work) lands in order: rebased, tested, fast-forwarded
+MERGE_TARGET=""                    # the branch it lands on; empty: main or master
+MERGE_TEST=""                      # a command (sh -c) run in the merge worktree before a branch lands, e.g. "make test"
+MERGE_TIMEOUT=1800                 # MERGE_TEST is stopped (and the branch does not land) after this many seconds
+MERGE_LAND="local"                 # local: move the target branch in REPO; push: push it to MERGE_REMOTE (never forced)
+MERGE_REMOTE="origin"
+MERGE_SEND_BACK="on"               # on: a branch that conflicts or fails its tests goes back to its lane (still on that task)
+MERGE_EVERY=3                      # the relay looks at the queue every N polls
+LAND_GATE="on"                     # on: a lane's launch queued --after-done waits while its finished work is in review or the queue
 # Spend caps (docs/BUDGETS.md). Empty or 0: no cap. NAME_<lane> (e.g. BUDGET_TOKENS_C="5M") overrides NAME for a lane.
 # Tokens = fresh input + cache writes + output; numbers take k, M or G. A plan's cap is a line in its plan.md.
 # shellcheck disable=SC2034  # read indirectly, by lane_var and price_of
@@ -227,6 +247,8 @@ DASH_PORT=8765                     # its port (a second session on the same mach
 DASH_TOKEN_FILE=""                 # the token's file; empty: $CONF_DIR/dash.token
 DASH_EVERY=30                      # the relay rewrites the page every N seconds
 DASH_REFRESH=15                    # the page reloads itself every N seconds
+DASH_CONTROLS="off"                # on: the page gets buttons (pause/resume a lane, hold/release launches, lift a lane's
+                                   # caps). They need the token even on loopback, and go to the relay as requests
 # Agents (docs/AGENTS.md). A lane runs Claude Code unless AGENT, or AGENT_<lane> for one lane, names another adapter.
 AGENT="claude"                     # claude | codex | gemini | one you define in this config
 AGENT_IDLE_SECS=45                 # an agent whose state is read from its pane is idle once the pane is still this long
@@ -862,7 +884,7 @@ sprint_name() { # task file -> "T102 FIX-LOGIN" (its first heading up to the col
   [ -n "$t" ] || t="$(basename -- "$1" .md)"; printf '%.48s' "$t"; }
 # The look. Every bar sets its own background, so it reads the same in light and dark terminals. Each state has a
 # colour, a word and a mark, so it never rests on colour alone.
-#   working green · waiting/idle/starting amber · STOP red (a ruling is needed) · done blue · ended grey
+#   working green · waiting/idle/starting/resumed amber · STOP red (a ruling is needed) · done blue · ended grey
 BAR_BG="colour236"; BAR_FG="colour252"; BAR_DIM="colour245"; INK="colour16"
 utf8() { case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) return 0 ;; esac; return 1; }
 lane_stopped() { # lane -> 0 when a STOP file is newer than the lane's last launch or relay
@@ -873,14 +895,34 @@ lane_stopped() { # lane -> 0 when a STOP file is newer than the lane's last laun
   for f in $d/$STOP_GLOB; do [ -e "$f" ] || continue; m="$(mtime "$f" || echo 0)"; [ "$m" -gt "$ref" ] && return 0; done
   return 1
 }
+lane_state() { # LANE -> its state word. A session `up` resumed before 0.2.36 has no SessionStart hook, so its state file
+  # still says "starting ... restore" while it waits at its prompt; after two minutes, and while nobody has given it
+  # work (status/<lane>.restored), that is shown as "resumed", as the hook now writes.
+  local st="" ts="" src=""; [ -f "$STATUS/$1" ] && read -r st ts src _ <"$STATUS/$1"
+  if [ "$st" = starting ] && [ "$src" = restore ] && [ -f "$STATUS/$1.restored" ] && [[ $ts =~ ^[0-9]+$ ]] \
+     && [ $(( $(date +%s) - ts )) -ge 120 ]; then st=resumed; fi
+  printf '%s' "$st"
+}
+ssh_why() { # FILE holding ssh's stderr -> why it failed, in words a person can act on
+  local e; e="$(grep -v '^[[:space:]]*$' "$1" 2>/dev/null | tail -n 3)"
+  case "$e" in
+    *"No route to host"*|*"Network is unreachable"*|*"Host is down"*) echo "the host does not answer on the network (asleep, off, or a new address? check HostName in ~/.ssh/config)" ;;
+    *"timed out"*) echo "the connection timed out (host asleep or off, or a firewall in the way)" ;;
+    *"Connection refused"*) echo "the host answers but nothing listens for ssh (Remote Login off on a Mac?)" ;;
+    *"Could not resolve"*|*"Name or service not known"*|*"nodename nor servname"*) echo "its name does not resolve (check HostName in ~/.ssh/config)" ;;
+    *"Host key verification failed"*|*"REMOTE HOST IDENTIFICATION HAS CHANGED"*) echo "its host key is unknown or changed (ssh to it once by hand to check and accept it)" ;;
+    *"Permission denied"*) echo "it refused the key (BatchMode needs a key the host accepts; ssh-copy-id it)" ;;
+    *) echo "ssh failed (BatchMode: it needs a key and a known host key)${e:+: ${e##*$'\n'}}" ;;
+  esac
+}
 # lane_look: sets look_key (working|waiting|stop|done|ended), look_col, look_word, look_mark, look_lab, look_time.
 lane_look() {
   local l="$1" st="" since el
-  [ -f "$STATUS/$l" ] && read -r st _ <"$STATUS/$l"
+  st="$(lane_state "$l")"
   look_lab="-"; [ -f "$STATUS/$l.label" ] && look_lab="$(<"$STATUS/$l.label")"; look_lab="${look_lab//#/}"
   case "$st" in
     working) look_key=working; look_col=colour71; look_word=working ;;
-    waiting|idle|starting) look_key=waiting; look_col=colour214; look_word="$st" ;;
+    waiting|idle|starting|resumed) look_key=waiting; look_col=colour214; look_word="$st" ;;
     *) look_key=ended; look_col=colour245; look_word="${st:-no task}" ;;
   esac
   if [ -f "$STATUS/$l.done" ]; then look_key="done"; look_col=colour75; look_word="done"
@@ -950,6 +992,7 @@ cmd_bar() {
   printf '#[bg=%s,fg=%s,bold] %s #[bg=%s,fg=%s%s] %s %s#[fg=%s,nobold]%s%s #[fg=%s]%s ' \
     "$look_col" "$INK" "$l" "$BAR_BG" "$look_col" "$bold" "$look_mark" "$look_word" "$BAR_FG" "$sep" "$look_lab" "$BAR_DIM" "$look_time"
   [ -n "$ov" ] && printf '#[fg=colour214,bold]%s %s#[nobold] ' "$arrow" "$ov"
+  lane_paused "$l" && printf '#[fg=colour214,bold]paused#[nobold] '
   printf '#[default]'
 }
 # wall_look SOCKET-ARGS... LANES: style one wall's tmux server (cmd_wall and cmd_statusbar run it).
@@ -1037,7 +1080,8 @@ lock_line() { # NAME DIR: "free", or "held by <owner> for <N>m" (a lock dir with
 relay_running() { # a relay that died but was never reaped (a zombie: kill -0 still answers) is not running
   local p; [ -f "$RELAY/log/relay.pid" ] && p="$(cat "$RELAY/log/relay.pid")" && kill -0 "$p" 2>/dev/null || return 1
   case "$(ps -o stat= -p "$p" 2>/dev/null)" in *Z*) return 1 ;; esac; return 0; }
-machine_hold() { # 0 = held (why in HOLD_WHY): HOLD_FILE holds or the machine is busy; 1 = free. Gates every launch.
+machine_hold() { # 0 = held (why in HOLD_WHY): a hand hold, HOLD_FILE holds or the machine is busy; 1 = free. Gates every launch.
+  hand_hold && return 0
   file_hold && return 0
   machine_busy && { HOLD_WHY="$BUSY_WHY"; return 0; }
   HOLD_WHY=""; return 1
@@ -1052,6 +1096,74 @@ file_hold() { # 0 = held (why in HOLD_WHY); 1 = free. No HOLD_FILE: always free.
     *) HOLD_WHY="machine hold ($HOLD_FILE line 1 is neither HOLD nor FREE)" ;;
   esac
   return 0
+}
+
+# Controls (docs/CONTROLS.md). Two holds a person sets and lifts by hand, from the command line or the dash's buttons:
+#   hold [WHY] / release      every launch of this session waits, as under HOLD_FILE ($STATE_DIR/hold.hand). It is a
+#                             file of its own: release never touches HOLD_FILE, and HOLD_FILE's HOLD still holds.
+#   pause LANE [WHY] / resume LANE   the relay sends that lane no launch and no relay ($STATUS/<lane>.paused)
+# Neither types into a lane: a session that is running finishes its turn; it is only sent nothing new. The dash's
+# buttons write a request into $RELAY/control/, and the relay checks it and applies it on its next poll.
+HAND_HOLD="$STATE_DIR/hold.hand"
+ctl_why() { local w="${1//[^A-Za-z0-9 .,:;()\/+_-]/}"; printf '%s' "${w:0:120}"; }   # a reason, kept to a short plain line
+hand_hold() { # 0 = held by hand (why in HOLD_WHY)
+  [ -f "$HAND_HOLD" ] || return 1
+  local e="" src="" w=""; read -r e src w <"$HAND_HOLD" 2>/dev/null
+  [[ $e =~ ^[0-9]+$ ]] || e="$(date +%s)"
+  HOLD_WHY="held by hand from the ${src:-cli} $(age_str $(( $(date +%s) - e ))) ago${w:+: $w} (cc-parallel release)"; return 0
+}
+lane_paused() { [ -f "$STATUS/$1.paused" ]; }
+paused_why() { # lane -> "from the dash 5m ago: why"
+  local e="" src="" w=""; read -r e src w <"$STATUS/$1.paused" 2>/dev/null; [[ $e =~ ^[0-9]+$ ]] || e="$(date +%s)"
+  printf 'from the %s %s ago%s' "${src:-cli}" "$(age_str $(( $(date +%s) - e )))" "${w:+: $w}"
+}
+ctl_apply() { # ACTION LANE SOURCE [WHY]: do one control and log it; prints what it did. 1 (and why) when it cannot.
+  local a="$1" l="$2" src="$3" w; w="$(ctl_why "${4:-}")"
+  case "$a" in
+    pause|resume|lift) is_lane "$l" || { echo "no lane '$l'"; return 1; } ;;
+    hold|release) [ -z "$l" ] || { echo "$a takes no lane"; return 1; } ;;
+    *) echo "no control '$a'"; return 1 ;;
+  esac
+  mkdir -p "$STATUS" "$RELAY/log" || return 1
+  case "$a" in
+    pause) if lane_paused "$l"; then echo "lane $l: already paused"; return 0; fi
+      printf '%s %s %s\n' "$(date +%s)" "$src" "$w" >"$STATUS/.$l.paused.$$" && mv -f -- "$STATUS/.$l.paused.$$" "$STATUS/$l.paused"
+      blog "CONTROL pause $l (from the $src${w:+: $w}): no launch or relay goes to it until cc-parallel resume $l"
+      echo "lane $l: paused; its running session goes on, but it is sent nothing new until: cc-parallel resume $l" ;;
+    resume) if ! lane_paused "$l"; then echo "lane $l: not paused"; return 0; fi
+      rm -f -- "${STATUS:?}/$l.paused"; blog "CONTROL resume $l (from the $src)"; echo "lane $l: resumed" ;;
+    hold) if [ -f "$HAND_HOLD" ]; then echo "launches: already held by hand"; return 0; fi
+      printf '%s %s %s\n' "$(date +%s)" "$src" "$w" >"$HAND_HOLD.$$" && mv -f -- "$HAND_HOLD.$$" "$HAND_HOLD"
+      blog "CONTROL hold (from the $src${w:+: $w}): every launch waits until cc-parallel release"
+      echo "launches: held by hand; every launch waits until: cc-parallel release" ;;
+    release) if [ ! -f "$HAND_HOLD" ]; then echo "launches: not held by hand"; else rm -f -- "$HAND_HOLD"; blog "CONTROL release (from the $src)"; echo "launches: hand hold released"; fi
+      HOLD_WHY=""; file_hold && echo "  (HOLD_FILE still holds: $HOLD_WHY)"; return 0 ;;
+    lift) ( cmd_budget lift "$l" ) >/dev/null 2>&1 || { echo "lane $l: lift failed"; return 1; }
+      blog "CONTROL lift $l (from the $src)"; echo "lane $l: caps lifted until its next launch" ;;
+  esac
+}
+cmd_ctl() { # pause|resume|hold|release from the command line
+  local a="$1" l="" out; shift
+  case "$a" in
+    pause|resume) l="${1:-}"; [ -n "$l" ] || die "$a: usage: cc-parallel $a LANE$([ "$a" = pause ] && echo " [WHY]")"; shift ;;
+  esac
+  out="$(ctl_apply "$a" "$l" cli "$*")" || die "$a: $out"
+  printf '%s\n' "$out"
+}
+CTL_DIR="$RELAY/control"
+ctl_take() { # the relay, each poll: apply the dash's requests in $RELAY/control/, oldest first; 0 when it applied one
+  local p f line a l extra out n=0 did=1
+  for p in "$CTL_DIR"/*.req; do
+    [ -e "$p" ] || continue; f="$(basename -- "$p")"; n=$((n + 1))
+    if [ "$n" -gt 20 ]; then rm -f -- "$p"; blog "CONTROL dropped $f: more than 20 at once"; continue; fi
+    line=""
+    if [ -f "$p" ] && [ ! -L "$p" ] && [ "$(fsize "$p")" -lt 128 ] && [ "$(grep -c '' -- "$p")" -eq 1 ]; then line="$(head -n1 -- "$p" | tr -d '\r')"; fi
+    rm -f -- "$p"
+    if ! [[ $line =~ ^[a-z]+(\ [A-Za-z0-9]+)?$ ]]; then blog "CONTROL rejected $f: not one line of ACTION [LANE]"; continue; fi
+    read -r a l extra <<<"$line"
+    if out="$(ctl_apply "$a" "$l" dash)"; then did=0; else blog "CONTROL rejected $f: $out"; fi
+  done
+  return "$did"
 }
 
 # Machine pressure. machine_read sets M_FREE_MB (available RAM), M_LOAD (1-minute load per core, two decimals) and
@@ -1195,6 +1307,7 @@ cmd_launch() {
   sprint_close "$lane"                                                                     # the last task's line in sprints.log
   printf 'starting %s launch %s %s\n' "$start" "$code" "$mode" >"$STATUS/$lane"
   [ -e "$STATUS/$lane.done" ] && mv -f -- "$STATUS/$lane.done" "$STATUS/$lane.done.prev"   # a new task starts undone
+  printf '%s\n' "$file" >"$STATUS/$lane.file"                                              # the task file, for its review
   printf '%s\n' "$code" >"$STATUS/$lane.code"                                              # what gc must not touch
   printf '%s\n' "$model" >"$STATUS/$lane.model"                                            # what restore resumes with
   if [ "$agent" = claude ]; then rm -f -- "$STATUS/$lane.agent"; else printf '%s\n' "$agent" >"$STATUS/$lane.agent"; fi  # ... and with which agent
@@ -1249,7 +1362,7 @@ remote_control_warnings() { # what keeps Remote Control off whatever the flag sa
 launch_settings() { # [BIN]: the --settings every lane session gets: the status hooks, after LAUNCH_SETTINGS_EXTRA's members
   local q settings; q="$(printf '%q' "${1:-$SELF}")"
   q="${q//\\/\\\\}"; q="${q//\"/\\\"}"        # as a JSON string: a path with a space is quoted with a backslash
-  settings=$(printf '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"PreToolUse":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"Notification":[{"hooks":[{"type":"command","command":"%s hook waiting"}]}],"Stop":[{"hooks":[{"type":"command","command":"%s hook idle"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"%s hook ended"}]}]}}' "$q" "$q" "$q" "$q" "$q")
+  settings=$(printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s hook started"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"PreToolUse":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"Notification":[{"hooks":[{"type":"command","command":"%s hook waiting"}]}],"Stop":[{"hooks":[{"type":"command","command":"%s hook idle"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"%s hook ended"}]}]}}' "$q" "$q" "$q" "$q" "$q" "$q")
   [ -z "$LAUNCH_SETTINGS_EXTRA" ] || settings="{$LAUNCH_SETTINGS_EXTRA,${settings:1}"   # the config's members first
   printf '%s' "$settings"
 }
@@ -1333,9 +1446,17 @@ cmd_hook() {
   fi
   in="$(cat 2>/dev/null)" || true        # the hook's JSON on stdin: its session id and transcript are kept for restore
   [ -n "$lane" ] || exit 0
-  case "$state" in working|waiting|idle|ended) ;; *) exit 0 ;; esac
+  case "$state" in started|working|waiting|idle|ended) ;; *) exit 0 ;; esac
   mkdir -p "$dir" 2>/dev/null || exit 0
-  printf '%s %s hook\n' "$state" "$(date +%s)" >"$dir/.$lane.$$" && mv -f "$dir/.$lane.$$" "$dir/$lane"
+  if [ "$state" = started ]; then
+    # SessionStart. A session `restore` resumed gets no prompt, so no other hook fires until someone gives it work: say
+    # it is up and waiting ("resumed") instead of leaving "starting" for good. A fresh launch's first prompt says
+    # working a moment later, and a /clear or compaction inside a session keeps its state, so neither is written here.
+    local cur="" src=""; [ -f "$dir/$lane" ] && read -r cur _ src _ <"$dir/$lane"
+    [ "$cur" = starting ] && [ "$src" = restore ] && printf 'resumed %s hook\n' "$(date +%s)" >"$dir/.$lane.$$" && mv -f "$dir/.$lane.$$" "$dir/$lane"
+  else
+    printf '%s %s hook\n' "$state" "$(date +%s)" >"$dir/.$lane.$$" && mv -f "$dir/.$lane.$$" "$dir/$lane"
+  fi
   [ "$state" = working ] && rm -f -- "$dir/$lane.restored"   # a resumed session given work is in use (relay: restored)
   local re_id='"session_id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]{1,100})"' re_t='"transcript_path"[[:space:]]*:[[:space:]]*"([^"\\]+)"'
   # No bound over 255 in these: macOS's regex library refuses one (RE_DUP_MAX), so the whole match would fail.
@@ -1967,6 +2088,148 @@ cmd_budget() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
+# report: what the lanes got done and what it cost, from the same numbers as status's sprints and budget (sprints.log,
+# each lane's current task, PRICE_<model>). Read-only: it counts transcripts afresh where the relay keeps no count,
+# and writes nothing.
+#   report [--days N] [--lane L] [--md]   the last N days (REPORT_DAYS): totals, by lane, by model, by day, each task
+#   report CODE [--md]                    one plan: its budget and spend, and each of its sprints' state and cost
+# --md prints Markdown tables, ready to paste into a PR, a chat or the plan's report.
+# ---------------------------------------------------------------------------------------------------------------
+rep_fmt() { # TSV on stdin, the first line its header -> an aligned table, or a Markdown one when REP_MD is set
+  awk -F'\t' -v md="${REP_MD:-}" '{ for (i = 1; i <= NF; i++) { c[NR, i] = $i; if (length($i) > w[i]) w[i] = length($i) }; if (NF > nf) nf = NF; n = NR }
+    END { for (r = 1; r <= n; r++) { line = ""
+            for (i = 1; i <= nf; i++) { if (md) line = line "| " c[r, i] " "; else if (i < nf) line = line sprintf("%-" w[i] "s  ", c[r, i]); else line = line c[r, i] }
+            if (md) { print line "|"; if (r == 1) { s = ""; for (i = 1; i <= nf; i++) s = s "|---"; print s "|" } } else print "  " line } }'
+}
+rep_h() { if [ -n "${REP_MD:-}" ]; then printf '\n### %s\n\n' "$1"; else printf '\n%s\n' "$1"; fi; }
+ep_day() { date -u -d "@$1" +%F 2>/dev/null || date -u -r "$1" +%F; }                 # epoch -> its UTC date (GNU, then BSD)
+ep_min() { date -u -d "@$1" '+%F %H:%M' 2>/dev/null || date -u -r "$1" '+%F %H:%M'; }
+rep_rows() { # CUT LANE CODES START -> one row per task, closed (sprints.log) and running (each lane's current one):
+  # end lane code model outcome start tokens cache-reads usd tag. CODES: "lane:code ..." ("" any); START: started at or after
+  local now_s l i cw cr o; now_s="$(date +%s)"
+  if [ -f "$STATUS/sprints.log" ]; then
+    # shellcheck disable=SC2046  # one model per word
+    awk -v pt="$(price_table $(awk '{ print $4 }' "$STATUS/sprints.log"))" -v c="$1" -v lane="$2" -v codes="$3" -v start="$4" '
+      BEGIN { n = split(pt, e, ";"); for (i = 1; i <= n; i++) { if (e[i] == "") continue; k = index(e[i], "="); P[substr(e[i], 1, k - 1)] = substr(e[i], k + 1) } }
+      $1 >= c && (lane == "" || $2 == lane) && (codes == "" || index(codes " ", " " $2 ":" $3 " ") > 0) && $7 >= start {
+        split(P[$4], x, " "); printf "%s %s %s %s %s %s %.0f %.0f %.4f %s\n", $1, $2, $3, $4, $6, $7, $8 + $9 + $11, $10,
+          ($8 * x[1] + $9 * x[2] + $10 * x[3] + $11 * x[4]) / 1e6, (NF >= 12 ? $12 : "-") }' "$STATUS/sprints.log"
+  fi
+  for l in $LANES; do
+    [ -z "$2" ] || [ "$2" = "$l" ] || continue
+    sprint_open "$l" && [ "$SP_START" -ge "$4" ] || continue
+    [ -z "$3" ] || case "$3 " in *" $l:$SP_CODE "*) ;; *) continue ;; esac
+    sprint_outcome "$l"   # done or stopped, it reaches sprints.log only at the lane's next launch: counted here till then
+    [ "$SP_OUT" = left ] && SP_OUT=running SP_END="$now_s"
+    [ "$SP_END" -ge "$1" ] 2>/dev/null || continue
+    read -r i cw cr o <<<"$(task_spend "$l")"
+    printf '%s %s %s %s %s %s %s %s %s %s\n' "$SP_END" "$l" "$SP_CODE" "${SP_MODEL:--}" "$SP_OUT" "$SP_START" $(( ${i:-0} + ${cw:-0} + ${o:-0} )) "${cr:-0}" \
+      "$(usd_of "${SP_MODEL:--}" "${i:-0}" "${cw:-0}" "${cr:-0}" "${o:-0}")" "${SP_TAG:--}"
+  done
+}
+rep_group() { # FIELD-NUMBER HEADER: rows on stdin grouped by that field -> TSV with tasks, outcomes, time, tokens, $
+  awk -v f="$1" -v hd="$2" '{ k = $f; n[k]++; o[k, $5]++; t[k] += $1 - $6; tk[k] += $7; u[k] += $9; if ($5 == "done") d[k]++ }
+    END { print hd "\tTASKS\tDONE\tSTOP\tLEFT\tRUNNING\tLANDED\tTIME\tTOKENS\tEST $\t$ PER DONE"
+      for (k in n) { dn = d[k] + 0; ended = n[k] - o[k, "running"]
+        printf "%s\t%d\t%d\t%d\t%d\t%d\t%s\t%dh%02dm\t%s\t$%.2f\t%s\n", k, n[k], dn, o[k, "stop"], o[k, "left"], o[k, "running"],
+          (ended > 0 ? int(100 * dn / ended + 0.5) "%" : "-"), t[k] / 3600, (t[k] % 3600) / 60, tk[k], u[k], (dn > 0 ? sprintf("$%.2f", u[k] / dn) : "-") } }' |
+    { IFS= read -r hdr; printf '%s\n' "$hdr"; sort; } | rep_tok 9
+}
+rep_tok() { # COLUMN: write that TSV column's token counts short (2.4M), as tok_str does; a header is left as it is
+  awk -F'\t' -v c="$1" 'BEGIN { OFS = "\t" } $c ~ /^[0-9]+$/ { n = $c + 0
+    if (n >= 1e9) $c = sprintf("%.2fG", n / 1e9); else if (n >= 1e6) $c = sprintf("%.2fM", n / 1e6)
+    else if (n >= 1e4) $c = sprintf("%.0fk", n / 1e3); else if (n >= 1e3) $c = sprintf("%.1fk", n / 1e3); else $c = sprintf("%d", n) } { print }'
+}
+rep_totals() { # rows on stdin -> one line: tasks, outcomes, landing rate, time, tokens, $
+  awk '{ n++; o[$5]++; t += $1 - $6; tk += $7; u += $9 }
+    END { ended = n - o["running"]
+      printf "%d task(s): %d done, %d stop, %d left, %d running", n, o["done"], o["stop"], o["left"], o["running"]
+      if (ended > 0) printf "; %d%% of those that ended landed", int(100 * o["done"] / ended + 0.5)
+      printf "\n%dh%02dm of lane time, %s tokens (fresh input + cache writes + output), about $%.2f", t / 3600, (t % 3600) / 60,
+        (tk >= 1e6 ? sprintf("%.2fM", tk / 1e6) : (tk >= 1e4 ? sprintf("%.0fk", tk / 1e3) : sprintf("%d", tk))), u
+      if (o["done"] > 0) printf ", $%.2f per task done", u / o["done"]
+      print "" }'
+}
+rep_tasks() { # rows on stdin -> TSV of each task, newest first
+  local e l c m o s tk cr u tg
+  printf 'ENDED\tLANE\tTASK\tMODEL\tOUTCOME\tTIME\tTOKENS\tEST $\n'
+  sort -k1,1nr | while read -r e l c m o s tk cr u tg; do
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$([ "$o" = running ] && echo now || ep_min "$e")" "$l" "$c" "$m" "$o" "$(dur_str $(( e - s )))" "$tk" "$(usd_str "$u")"
+  done | rep_tok 7
+}
+rep_window() { # DAYS LANE: the report over a window
+  local days="$1" lane="$2" now_s cut rows d code
+  now_s="$(date +%s)"; cut=$(( now_s - days * 86400 ))
+  rows="$(rep_rows "$cut" "$lane" "" 0)"
+  if [ -n "${REP_MD:-}" ]; then printf '## Parallel report: %s, last %s day(s)%s\n\n' "$SESSION" "$days" "${lane:+, lane $lane}"
+  else printf 'report: %s, the last %s day(s)%s, to %s UTC\n' "$SESSION" "$days" "${lane:+, lane $lane}" "$(ep_min "$now_s")"; fi
+  if [ -z "$rows" ]; then echo "no task ended in that time and none is running"; return 0; fi
+  rep_totals <<<"$rows"
+  echo "(\$ is an estimate at PRICE_<model>; LANDED: done out of those that ended; a running task counts what it has used so far)"
+  [ -n "$lane" ] || { rep_h "By lane"; rep_group 2 LANE <<<"$rows" | rep_fmt; }
+  rep_h "By model"; rep_group 4 MODEL <<<"$rows" | rep_fmt
+  rep_h "By day (UTC, as tasks ended)"
+  { printf 'DAY\tTASKS\tDONE\tTOKENS\tEST $\n'
+    awk '{ k = int($1 / 86400); n[k]++; if ($5 == "done") d[k]++; tk[k] += $7; u[k] += $9 }
+      END { for (k in n) printf "%d %d %d %.0f %.2f\n", k, n[k], d[k] + 0, tk[k], u[k] }' <<<"$rows" | sort -n |
+      while read -r d n dn tk u; do printf '%s\t%s\t%s\t%s\t%s\n' "$(ep_day $(( d * 86400 )))" "$n" "$dn" "$tk" "$(usd_str "$u")"; done | rep_tok 4
+  } | rep_fmt
+  rep_h "Tasks"; rep_tasks <<<"$rows" | rep_fmt
+  local first=1
+  for d in "$PLANS"/*/go; do
+    [ -e "$d" ] || continue; d="$(dirname -- "$d")"; code="$(basename -- "$d")"
+    local since=""; read -r since _ <"$d/go"
+    { [ "${since:-0}" -ge "$cut" ] 2>/dev/null || [ ! -f "$d/finished" ]; } || continue   # plans that went in the window, or still run
+    [ "$first" = 1 ] && { rep_h "Plans"; first=0; }
+    plan_budget "$code"; plan_spend "$code"
+    printf '%s%s: %s; %s tokens%s, about %s%s (cc-parallel report %s)\n' "$([ -n "${REP_MD:-}" ] && echo '- ' || echo '  ')" "$code" "$(plan_summary "$code")" \
+      "$(tok_str "$PS_TOK")" "${PB_T:+ of $(tok_str "${PB_T%.*}")}" "$(usd_str "$PS_USD")" "${PB_U:+ of $(usd_str "$PB_U")}" "$code"
+  done
+  return 0
+}
+rep_plan() { # CODE: one plan's report
+  local code="$1" d since l f m mo t c st rows codes="" state
+  d="$(plan_dir "$code")"; [ -f "$d/plan.md" ] || die "report: no plan $code ($d/plan.md)"
+  [ -f "$d/go" ] || { echo "plan $code has not gone yet (cc-parallel plan go $code); nothing to report"; return 0; }
+  read -r since _ <"$d/go"
+  while read -r l f m mo t; do codes="$codes $l:$(task_code "$d/$f")"; done < <(plan_lines "$d/plan.md")
+  rows="$(rep_rows 0 "" "$codes" "$since")"
+  plan_budget "$code"; plan_spend "$code"
+  state="running"; [ -f "$d/finished" ] && state="finished"; [ -f "$d/capped" ] && state="CAPPED ($(cut -d' ' -f2- <"$d/capped"))"
+  [ -f "$d/budget-lifted" ] && state="$state, its cap lifted"
+  if [ -n "${REP_MD:-}" ]; then printf '## Plan %s\n\n' "$code"; else printf 'report: plan %s\n' "$code"; fi
+  printf 'went %s UTC; %s; %s\n' "$(ep_min "$since")" "$state" "$(plan_summary "$code")"
+  printf 'spend: %s tokens%s, about %s%s\n' "$(tok_str "$PS_TOK")" "${PB_T:+ of a cap of $(tok_str "${PB_T%.*}") ($(awk -v a="$PS_TOK" -v b="$PB_T" 'BEGIN { printf "%d%%", 100 * a / b + 0.5 }'))}" \
+    "$(usd_str "$PS_USD")" "${PB_U:+ of a cap of $(usd_str "$PB_U") ($(awk -v a="$PS_USD" -v b="$PB_U" 'BEGIN { printf "%d%%", 100 * a / b + 0.5 }'))}"
+  [ -n "$rows" ] && rep_totals <<<"$rows"
+  rep_h "Sprints"
+  { printf 'LANE\tSPRINT\tTASK\tMODEL\tSTATE\tTRIES\tTIME\tTOKENS\tEST $\n'
+    while read -r l f m mo t; do
+      c="$(task_code "$d/$f")"; st="$(plan_sprint_state "$l" "$c" "$since")"
+      awk -v l="$l" -v c="$c" -v f="$f" -v m="$m" -v st="$st" '$2 == l && $3 == c { n++; t += $1 - $6; tk += $7; u += $9; mo = $4 }
+        END { printf "%s\t%s\t%s\t%s\t%s\t%d\t%dh%02dm\t%.0f\t$%.2f\n", l, f, c, (mo != "" ? mo : m), st, n, t / 3600, (t % 3600) / 60, tk, u }' <<<"$rows"
+    done < <(plan_lines "$d/plan.md") | rep_tok 8
+  } | rep_fmt
+  [ -z "$rows" ] || { rep_h "By model"; rep_group 4 MODEL <<<"$rows" | rep_fmt; }
+  [ -f "$d/${code}_REPORT.md" ] && printf '\nclosing report: %s\n' "$d/${code}_REPORT.md"
+  return 0
+}
+cmd_report() {
+  local days="$REPORT_DAYS" lane="" code=""; REP_MD=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --days) [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "report: --days takes a whole number of days"; days="$2"; shift 2 ;;
+      --lane) is_lane "${2:-}" || die "report: no lane '${2:-}'"; lane="$2"; shift 2 ;;
+      --md) REP_MD=1; shift ;;
+      -*) die "report: usage: cc-parallel report [CODE] [--days N] [--lane L] [--md]" ;;
+      *) [ -z "$code" ] || die "report: one plan at a time"; code="$1"; shift ;;
+    esac
+  done
+  [[ $days =~ ^[1-9][0-9]*$ ]] || die "report: REPORT_DAYS must be a whole number of days"
+  if [ -n "$code" ]; then rep_plan "$code"; else rep_window "$days" "$lane"; fi
+}
+
+# ---------------------------------------------------------------------------------------------------------------
 # plan: one goal split across lanes (docs/PLANS.md). A plan is a directory $PLANS/<code>/ holding plan.md and its
 # sprint files. Lines of plan.md that start with "lane" are the plan; everything else is for people:
 #   lane <LANE> <sprint file> <model> <mode> touch=<glob>[,<glob>...]
@@ -2383,10 +2646,11 @@ cmd_status() {
   printf '%-6s %-14s %-6s %-10s %-34s %s\n' LANE STATE FOR PANE TASK DIRECTORY
   for l in $LANES; do
     st="-"; age="-"; note="-"
-    if [ -f "$STATUS/$l" ]; then read -r st ts _ <"$STATUS/$l"; age="$(age_str $(( now_s - ${ts:-0} )))"; fi
+    if [ -f "$STATUS/$l" ]; then read -r st ts _ <"$STATUS/$l"; age="$(age_str $(( now_s - ${ts:-0} )))"; st="$(lane_state "$l")"; fi
     cmd="$(lane_cmd "$l")"
     [ -f "$STATUS/$l.done" ] && st="$st+done"
     lane_stopped "$l" && st="$st+STOP"
+    lane_paused "$l" && st="$st+PAUSED"
     is_remote "$l" && host_is_down "$(lane_host "$l")" && st="$st+OFFLINE"
     [ -f "$STATUS/$l.label" ] && IFS= read -r note <"$STATUS/$l.label"
     note="${note:0:33}"   # padded by characters, not bytes: a label holds "·"
@@ -2400,6 +2664,8 @@ cmd_status() {
   if lessons_on; then lessons_counts; echo "lessons: $LS_ACTIVE active, $LS_PROPOSED proposed$([ "$LS_PROPOSED" -gt 0 ] && echo ", waiting for review") (cc-parallel lessons)"; fi
   local pg; for pg in "$PLANS"/*/go; do [ -e "$pg" ] || continue; pg="$(basename -- "$(dirname -- "$pg")")"; echo "plan $pg: $(plan_summary "$pg")"; done
   conflict_status
+  review_status
+  merge_status
   echo
   local rv hb; rv="$(relay_version)"
   if relay_running; then
@@ -2418,6 +2684,8 @@ cmd_status() {
       *) echo "host:   $rh not reached yet (the relay pulls each poll)" ;;
     esac
   done < <(remote_hosts)
+  hand_hold && echo "hold:   HAND HOLD, launches wait: $HOLD_WHY"
+  for l in $LANES; do lane_paused "$l" && echo "pause:  lane $l paused $(paused_why "$l"); it is sent nothing new (cc-parallel resume $l)"; done
   if [ -z "$HOLD_FILE" ]; then echo "hold:   no HOLD_FILE set (launches are never held for the machine)"
   elif file_hold; then echo "hold:   HOLD, launches wait: $HOLD_WHY"
   else echo "hold:   FREE ($HOLD_FILE)"; fi
@@ -2446,7 +2714,8 @@ cmd_status() {
     printf 'dash:   on, %s' "$(dash_url)"
     if [ -n "$dp" ] && kill -0 "$dp" 2>/dev/null; then printf ' (server pid %s%s)' "$dp" "$(dash_local || echo ', token needed: cc-parallel dash url')"
     else printf ' (no server running; the relay starts it)'; fi
-    [ -n "$pa" ] && printf ', page written %s ago' "$(age_str $(( now_s - pa )))"; echo
+    [ -n "$pa" ] && printf ', page written %s ago' "$(age_str $(( now_s - pa )))"
+    dash_ctl_on && printf '; controls on (token needed to use them)'; echo
   else echo "dash:   off (DASH=on shows the wall as a read-only web page)"; fi
   if [ -z "$WAKE_CMD" ]; then echo "wake:   off (WAKE_CMD is empty)"; return 0; fi
   local pend=0 quiet=0 _t _l nm _p bp
@@ -2596,21 +2865,23 @@ cmd_doctor() {
     if [ ! -x "$hp" ]; then d_fail "lane $l's hooks run $hp, which is gone or not executable: its state will not update (relaunch or restore the lane)"
     elif [ "$(abs_path "$hp")" != "$SELF" ]; then d_warn "lane $l's hooks run $hp, not this cc-parallel ($SELF)"
     fi
-    st="-"; ts=""; [ -f "$STATUS/$l" ] && read -r st ts _ <"$STATUS/$l"
-    if [ "$st" = starting ] && [ -n "$ts" ] && [ $(( now_s - ts )) -gt 600 ]; then
+    st="-"; ts=""; [ -f "$STATUS/$l" ] && { read -r st ts _ <"$STATUS/$l"; st="$(lane_state "$l")"; }
+    if [ "$st" = resumed ] && [ -f "$STATUS/$l.restored" ] && [[ $ts =~ ^[0-9]+$ ]]; then
+      d_ok "lane $l: the session up resumed $(age_str $(( now_s - ts ))) ago waits at its prompt with no work; its next launch starts a fresh session"
+    elif [ "$st" = starting ] && [ -n "$ts" ] && [ $(( now_s - ts )) -gt 600 ]; then
       d_warn "lane $l runs Claude Code but has said 'starting' for $(age_str $(( now_s - ts ))): its hooks may not be firing"
     elif [ "$st" = ended ] || [ "$st" = "-" ]; then d_warn "lane $l runs Claude Code but its state is '$st': its hooks may not be firing"; fi
   done
   [ "$hooked" -gt 0 ] && d_ok "$hooked lane(s) run Claude Code with cc-parallel's hooks"
 
   # Remote lanes (docs/REMOTE.md): each host and each lane's directory there. Read-only: nothing is installed.
-  local rh out rr rsha lsha
+  local rh out rr rsha lsha sshe; sshe="$(mktemp "${TMPDIR:-/tmp}/ccp-doctor-ssh.XXXXXX")"
   while read -r rh; do
     # shellcheck disable=SC2016  # for the host's sh
     out="$(rsh "$rh" 'for t in bash tmux git tar cksum; do command -v "$t" >/dev/null 2>&1 || printf "no-%s " "$t"; done
       printf "bash=%s " "$(bash -c '"'"'echo ${BASH_VERSINFO[0]}'"'"' 2>/dev/null)"; for b in /opt/homebrew/bin/bash /usr/local/bin/bash; do [ -x "$b" ] && printf "brewbash "; done
-      command -v '"$(shq "$REMOTE_CLAUDE_BIN")"' >/dev/null 2>&1 || printf "no-claude "' 2>/dev/null)"
-    if [ $? = 255 ]; then d_fail "host $rh: ssh cannot reach it (BatchMode: it needs a key and a known host key)"; continue; fi
+      command -v '"$(shq "$REMOTE_CLAUDE_BIN")"' >/dev/null 2>&1 || printf "no-claude "' 2>"$sshe")"
+    if [ $? = 255 ]; then d_fail "host $rh: ssh cannot reach it: $(ssh_why "$sshe")"; continue; fi
     d_ok "host $rh: reachable over ssh"
     local miss="" x; for x in bash tmux git tar cksum claude; do case " $out" in *" no-$x "*) miss="$miss $x" ;; esac; done
     [ -z "$miss" ] && d_ok "host $rh: bash, tmux, git, tar, cksum and $REMOTE_CLAUDE_BIN are there" || d_fail "host $rh: missing:$miss"
@@ -2626,6 +2897,7 @@ cmd_doctor() {
     done
     host_is_down "$rh" && d_warn "host $rh: the relay last found it down"
   done < <(remote_hosts)
+  rm -f -- "$sshe"
 
   # The inbox.
   local p f st8 old
@@ -2634,7 +2906,10 @@ cmd_doctor() {
     case "$f" in
       .new-*) old="$(mtime "$p")"; [ -n "$old" ] && [ $(( now_s - old )) -gt 60 ] && d_warn "inbox: $f was left half made by an interrupted send or queue (safe to remove)" ;;
       .armed-*|.exit-sent-*) st8="${f#.armed-}"; st8="${st8#.exit-sent-}"
-                               [ -e "$RELAY/inbox/$st8" ] || d_warn "inbox: marker $f has no launch file left (a stale .armed-* holds that lane's follow-ons)" ;;
+                               if [ ! -e "$RELAY/inbox/$st8" ]; then
+                                 case "$f" in .armed-*) d_warn "inbox: marker $f has no launch file left: it holds lane ${st8%%-*}'s follow-ons until the relay sweeps it (every 12 polls)" ;;
+                                   *) d_warn "inbox: marker $f has no launch file left (harmless; the relay sweeps it every 12 polls)" ;; esac
+                               fi ;;
       *.txt) [[ $f =~ ^[A-Za-z0-9]+-[0-9]{8}T[0-9]{6}(-[0-9]{2})?-(relay|launch)\.txt$ ]] || { d_warn "inbox: $f is not a name the relay takes (it will be rejected)"; continue; }
              old="$(mtime "$p")"
              if [ -n "$old" ] && [ $(( now_s - old )) -gt 3600 ]; then
@@ -2708,6 +2983,8 @@ cmd_doctor() {
     else d_warn "no main, master or origin/HEAD in $REPO: overlaps count only uncommitted changes (set CONFLICT_BASE)"; fi
     [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] || d_warn "CONFLICT_EVERY ($CONFLICT_EVERY) is not a whole number of polls: the relay never looks"
   fi
+  # Review and the merge queue.
+  review_doctor
   if [ -n "$ON_CHANGE" ]; then
     local oc; oc="$(cmd_name "$ON_CHANGE")"
     if command -v "$oc" >/dev/null 2>&1 || [ -x "$oc" ] || [ "$(type -t "$oc" 2>/dev/null)" = builtin ] || [ "$(type -t "$oc" 2>/dev/null)" = keyword ]; then d_ok "ON_CHANGE runs $(basename -- "$oc")"
@@ -2748,13 +3025,14 @@ cmd_doctor() {
   if dash_on; then
     command -v python3 >/dev/null 2>&1 && d_ok "python3 is there to serve the dash" || d_fail "DASH is on but python3 is not installed"
     [[ $DASH_PORT =~ ^[0-9]+$ ]] || d_fail "DASH_PORT is not a port number"
-    if dash_local; then d_ok "the dash listens on loopback only ($(dash_url))"
+    if dash_local && ! dash_ctl_on; then d_ok "the dash listens on loopback only ($(dash_url))"
     else
       local tf; tf="$(dash_token_file)"
       if [ ! -s "$tf" ]; then d_warn "the dash listens on $DASH_BIND with no token yet in $tf (the relay makes one)"
       elif [ -n "$(find "$tf" -perm -004 -o -perm -040 2>/dev/null)" ]; then d_warn "the dash token file $tf can be read by others (chmod 600 it)"
-      else d_ok "the dash listens on $DASH_BIND, with a token only you can read"; fi
+      else d_ok "the dash listens on $DASH_BIND, with a token only you can read$(dash_ctl_on && echo "; its controls need it too")"; fi
     fi
+    case "${DASH_CONTROLS,,}" in on|1|true|yes|off|0|false|no|"") ;; *) d_warn "DASH_CONTROLS is \"$DASH_CONTROLS\": on or off (off is used)" ;; esac
     local pa; pa="$(mtime "$DASH_DIR/index.html")"
     if [ -z "$pa" ]; then d_warn "the dash page is not written yet (the relay writes it)"
     elif [ $(( now_s - pa )) -gt $(( DASH_EVERY * 4 + 60 )) ]; then d_warn "the dash page is $(age_str $(( now_s - pa ))) old"
@@ -2802,15 +3080,29 @@ dash_host() { # an address of this machine for the url: DASH_BIND itself, or for
 dash_url() { # the address without the token
   printf 'http://%s:%s/' "$(dash_host)" "$DASH_PORT"; }
 
+dash_ctl_on() { dash_on && case "${DASH_CONTROLS,,}" in on|1|true|yes) true ;; *) false ;; esac; }
+dash_btn() { # ACTION LANE LABEL [class]: one button of the controls. The server fills in __CSRF__ for a signed-in
+  # browser, and takes every <!--CTL-->...<!--/CTL--> out of the page for anyone else
+  printf '<!--CTL--><form method="post" action="/control"><input type="hidden" name="csrf" value="__CSRF__">'
+  printf '<input type="hidden" name="lane" value="%s"><button name="action" value="%s" class="%s">%s</button></form><!--/CTL-->' \
+    "$(h "$2")" "$(h "$1")" "${4:-}" "$(h "$3")"
+}
 dash_card() { # lane now -> one lane's card in $card (and lane_look's look_* for the counts)
-  local l="$1" st="" ts="" age="" now_s="$2"
+  local l="$1" st="" ts="" age="" now_s="$2" tags="" ctl=""
   lane_look "$l"
   [ -f "$STATUS/$l" ] && read -r st ts _ <"$STATUS/$l"
   [ -n "$ts" ] && age="$(age_str $(( now_s - ts )))"
   local mark; case "$look_key" in done) mark="✓" ;; stop) mark="■" ;; ended) mark="○" ;; *) mark="●" ;; esac
-  printf -v card '<li class="lane %s"><span class="chip">%s</span><div><p class="st"><b>%s %s</b>%s</p><p class="task">%s</p><p class="dim">%s</p></div></li>\n' \
+  lane_paused "$l" && tags+="<p class=\"flag\">paused $(h "$(paused_why "$l")"): sent nothing new</p>"
+  budget_capped "$l" && tags+="<p class=\"flag\">capped: $(h "$(capped_why "$l")")</p>"
+  if dash_ctl_on; then
+    if lane_paused "$l"; then ctl+="$(dash_btn resume "$l" Resume)"; else ctl+="$(dash_btn pause "$l" Pause)"; fi
+    budget_capped "$l" && case "$(capped_scope "$l")" in plan:*) ;; *) ctl+="$(dash_btn lift "$l" "Lift caps" warn)" ;; esac
+    ctl="<div class=\"ctl\">$ctl</div>"
+  fi
+  printf -v card '<li class="lane %s"><span class="chip">%s</span><div><p class="st"><b>%s %s</b>%s</p><p class="task">%s</p><p class="dim">%s</p>%s%s</div></li>\n' \
     "$look_key" "$(h "$l")" "$mark" "$(h "$look_word")" "${age:+ <span class=\"dim\">for $(h "$age")</span>}" \
-    "$([ "$look_lab" = - ] || h "$look_lab")" "$([ "$look_time" = - ] && echo "no task yet" || echo "on this task $(h "$look_time")")"
+    "$([ "$look_lab" = - ] || h "$look_lab")" "$([ "$look_time" = - ] && echo "no task yet" || echo "on this task $(h "$look_time")")" "$tags" "$ctl"
 }
 dash_page() { # the page, on stdout
   local now_s l n=0 working=0 waiting=0 stop=0 dn=0 cards="" card=""; now_s="$(date +%s)"
@@ -2856,10 +3148,13 @@ footer { margin-top: 22px; margin-bottom: 40px; font-size: 12px; }
 .badge { position: fixed; left: 0; bottom: 0; margin: 0; padding: 4px 10px; font-size: 13px; background: #2a2a28; color: #e6e6e1; border-top-right-radius: 8px; }
 .badge b { background: var(--done); color: #fff; padding: 1px 6px; border-radius: 4px; margin-right: 4px; }
 .badge.old { color: #ffb3b0; } .badge.old b { background: var(--stop); }
+.flag { color: var(--waiting); font-weight: 600; } .ctl { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; } form { margin: 0; display: inline; }
+button { font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); cursor: pointer; }
+button.warn { border-color: var(--waiting); color: var(--waiting); } .note { border-left: 4px solid var(--done); padding-left: 8px; margin-top: 10px; }
 </style></head><body>
 <header><h1>PARALLEL <span>$(h "$SESSION")</span></h1>
 <p class="sum">$sum</p></header>
-<!--STALE-->
+<!--STALE--><!--CTLNOTE-->
 <h2>Lanes</h2>
 <ul class="lanes">
 ${cards}</ul>
@@ -2872,9 +3167,13 @@ EOF
     [ -n "$hb" ] && [ "$hb" -gt $(( POLL * 3 + 60 )) ] && printf ' <span class="bad">(stalled?)</span>'
     echo '</li>'
   else echo '<li>relay <span class="bad">not running</span></li>'; fi
-  if [ -z "$HOLD_FILE" ]; then echo '<li>hold: none set</li>'
-  elif machine_hold; then printf '<li>hold: <span class="bad">HOLD</span>, launches wait (%s)</li>\n' "$(h "$HOLD_WHY")"
-  else echo '<li>hold: <span class="good">FREE</span></li>'; fi
+  if hand_hold; then printf '<li>hold: <span class="bad">HELD BY HAND</span>, launches wait (%s) %s</li>\n' "$(h "$HOLD_WHY")" "$(dash_ctl_on && dash_btn release "" "Release launches")"
+  else
+    if [ -z "$HOLD_FILE" ] && ! pressure_on; then echo '<li>hold: none set</li>'
+    elif machine_hold; then printf '<li>hold: <span class="bad">HOLD</span>, launches wait (%s)</li>\n' "$(h "$HOLD_WHY")"
+    else echo '<li>hold: <span class="good">FREE</span></li>'; fi
+    dash_ctl_on && printf '<li>%s <span class="dim">every launch waits until you release; running sessions go on</span></li>\n' "$(dash_btn hold "" "Hold all launches" warn)"
+  fi
   echo '</ul>'
   local p f cnt=0 why t r
   for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] && cnt=$((cnt + 1)); done
@@ -2915,13 +3214,15 @@ EOF
     pg="$(basename -- "$(dirname -- "$pg")")"; printf '<li><b>%s</b> %s</li>\n' "$(h "$pg")" "$(h "$(plan_summary "$pg")")"
   done
   [ "$first" = 0 ] && echo '</ul>'
+  local sp; sp="$(rep_rows $(( now_s - 86400 )) "" "" 0 2>/dev/null)"   # what cc-parallel report --days 1 counts
+  if [ -n "$sp" ]; then printf '<h2>Spend · last 24 h</h2><div class="box"><p>%s</p><p class="dim">cc-parallel report for the detail</p></div>\n' "$(h "$(rep_totals <<<"$sp" | awk 'NR > 1 { printf "; " } { printf "%s", $0 }')")"; fi
   printf '<h2>Sprints</h2><div class="box"><pre>%s</pre></div>\n' "$(h "$(status_metrics "$now_s" 2>/dev/null)")"
   local bv=""; relay_running && bv="$rv"   # the badge, as ver_badge: the running relay's version; red when not the installed one
   if [ -n "$bv" ] && [ "$bv" != "$VERSION" ]; then
     printf '<p class="badge old"><b>PARALLEL v%s</b> installed v%s: restart relay</p>\n' "$(h "$bv")" "$(h "$VERSION")"
   else printf '<p class="badge"><b>PARALLEL v%s</b></p>\n' "$(h "${bv:-$VERSION}")"; fi
-  printf '<footer class="dim">updated %s · cc-parallel %s · read-only · refreshes every %ss</footer>\n</body></html>\n' \
-    "$(date '+%H:%M:%S %Z, %d %b')" "$(h "$VERSION")" "$DASH_REFRESH"
+  printf '<footer class="dim">updated %s · cc-parallel %s · %s · refreshes every %ss</footer>\n</body></html>\n' \
+    "$(date '+%H:%M:%S %Z, %d %b')" "$(h "$VERSION")" "$(dash_ctl_on && echo "controls on" || echo read-only)" "$DASH_REFRESH"
 }
 dash_render() { # write the page whole, then move it into place; one render at a time
   mkdir -p "$DASH_DIR" || return 1
@@ -2939,18 +3240,26 @@ dash_render() { # write the page whole, then move it into place; one render at a
 # too (a page elsewhere cannot read it through DNS rebinding). Logs nothing per request (a url may hold the token).
 # Exits when the process that started it (the relay) is gone.
 DASH_PY='
-import hmac, http.server, os, socket, sys, threading, time, urllib.parse
+import hmac, hashlib, http.server, os, re, socket, sys, threading, time, urllib.parse
 d, bind, port, tokf, stale = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
+ctl_on = len(sys.argv) > 7 and sys.argv[6] == "on"
+lanes = set(sys.argv[7].split()) if ctl_on else set()
+cdir = sys.argv[8] if ctl_on else ""
 local = bind.startswith("127.") or bind in ("localhost", "::1")
+CK = "ccp_dash_%d" % port   # a cookie is not kept per port: two sessions on one machine would share one name
+ACTIONS = {"pause": True, "resume": True, "lift": True, "hold": False, "release": False}   # does it take a lane?
 def token():
     try:
         with open(tokf) as f: t = f.readline().strip()
     except OSError: return ""
     return t if len(t) >= 16 else ""
-if not local and not token():
-    sys.exit("cc-parallel dash: a bind off loopback needs a token of 16+ characters in " + tokf + " (cc-parallel dash token)")
-SEC = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
-       "X-Frame-Options": "DENY", "Content-Security-Policy": "default-src \x27none\x27; style-src \x27unsafe-inline\x27; base-uri \x27none\x27; form-action \x27none\x27; frame-ancestors \x27none\x27"}
+if (ctl_on or not local) and not token():
+    sys.exit("cc-parallel dash: " + ("controls" if ctl_on else "a bind off loopback") + " need a token of 16+ characters in " + tokf + " (cc-parallel dash token)")
+def csrf(t): return hmac.new(t.encode(), b"cc-parallel dash controls", hashlib.sha256).hexdigest()[:32]
+FA = "\x27self\x27" if ctl_on else "\x27none\x27"
+SEC = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin" if ctl_on else "no-referrer",
+       "X-Frame-Options": "DENY", "Content-Security-Policy": "default-src \x27none\x27; style-src \x27unsafe-inline\x27; base-uri \x27none\x27; form-action " + FA + "; frame-ancestors \x27none\x27"}
+CTL_RE = re.compile(rb"<!--CTL-->.*?<!--/CTL-->", re.S)
 class H(http.server.BaseHTTPRequestHandler):
     server_version = "cc-parallel-dash"; sys_version = ""
     def log_message(self, *a): pass
@@ -2959,23 +3268,28 @@ class H(http.server.BaseHTTPRequestHandler):
         for k, v in list(SEC.items()) + list(extra): self.send_header(k, v)
         self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body))); self.end_headers()
         if self.command != "HEAD": self.wfile.write(body)
+    def host_ok(self):
+        if not local: return True
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
+        return host.startswith("127.") or host in ("localhost", "::1")
+    def signed_in(self, t):   # the cookie, or "Authorization: Bearer"; "cookie" or "bearer", or ""
+        ok = lambda s: bool(t) and bool(s) and hmac.compare_digest(s.encode(), t.encode())
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k in (CK, "ccp_dash") and ok(v): return "cookie"
+        auth = self.headers.get("Authorization") or ""
+        return "bearer" if auth.startswith("Bearer ") and ok(auth[7:]) else ""
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
-        if local:
-            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
-            if not (host.startswith("127.") or host in ("localhost", "::1")): return self.send(403, b"forbidden\n")
+        if not self.host_ok(): return self.send(403, b"forbidden\n")
         if u.path not in ("/", "/index.html"): return self.send(404, b"not found\n")
-        if not local:
-            t = token(); q = urllib.parse.parse_qs(u.query).get("t", [""])[0]
-            ck = ""
-            for part in (self.headers.get("Cookie") or "").split(";"):
-                k, _, v = part.strip().partition("=")
-                if k == "ccp_dash": ck = v
-            auth = self.headers.get("Authorization") or ""
-            bearer = auth[7:] if auth.startswith("Bearer ") else ""
-            ok = lambda s: bool(t) and bool(s) and hmac.compare_digest(s.encode(), t.encode())
-            if ok(q): return self.send(303, extra=[("Location", "/"), ("Set-Cookie", "ccp_dash=" + t + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000")])
-            if not (ok(ck) or ok(bearer)): return self.send(401, b"cc-parallel dash: open the url from `cc-parallel dash url` once\n")
+        t = token(); signed = ""
+        if t and (ctl_on or not local):
+            q = urllib.parse.parse_qs(u.query).get("t", [""])[0]
+            if q and hmac.compare_digest(q.encode(), t.encode()):
+                return self.send(303, extra=[("Location", "/"), ("Set-Cookie", CK + "=" + t + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000")])
+            signed = self.signed_in(t)
+        if not local and not signed: return self.send(401, b"cc-parallel dash: open the url from `cc-parallel dash url` once\n")
         p = os.path.join(d, "index.html")
         try:
             with open(p, "rb") as f: body = f.read(); age = time.time() - os.fstat(f.fileno()).st_mtime
@@ -2983,10 +3297,46 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(503, b"cc-parallel dash: no page yet (the relay writes it)\n")
         if age > stale:
             body = body.replace(b"<!--STALE-->", ("<p class=\"stale\">This page is %d min old: the relay may have stopped.</p>" % (age // 60)).encode(), 1)
+        if ctl_on and signed:
+            body = body.replace(b"value=\"__CSRF__\"", b"value=\"" + csrf(t).encode() + b"\"")
+            n = pending()
+            if n: body = body.replace(b"<!--CTLNOTE-->", ("<p class=\"note\">%d request(s) sent to the relay; it acts on its next poll.</p>" % n).encode(), 1)
+        else:
+            body = CTL_RE.sub(b"", body)
+            if ctl_on: body = body.replace(b"<!--CTLNOTE-->", b"<p class=\"note dim\">Controls are on: open the address that <code>cc-parallel dash url</code> prints, once, to use them here.</p>", 1)
         self.send(200, body, "text/html; charset=utf-8")
     do_HEAD = do_GET
-    def do_POST(self): self.send(405, b"read-only\n", extra=[("Allow", "GET, HEAD")])
-    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_POST
+    def do_POST(self):
+        u = urllib.parse.urlsplit(self.path)
+        if not ctl_on or u.path != "/control": return self.send(405, b"read-only\n", extra=[("Allow", "GET, HEAD")])
+        if not self.host_ok(): return self.send(403, b"forbidden\n")
+        origin = self.headers.get("Origin")
+        if origin is not None and origin != "http://" + (self.headers.get("Host") or ""): return self.send(403, b"cc-parallel dash: wrong origin\n")
+        t = token(); how = self.signed_in(t)
+        if not how: return self.send(401, b"cc-parallel dash: open the url from `cc-parallel dash url` once\n")
+        try: n = int(self.headers.get("Content-Length") or "0")
+        except ValueError: n = -1
+        if n < 0 or n > 512: return self.send(413, b"too large\n")
+        f = urllib.parse.parse_qs(self.rfile.read(n).decode("ascii", "replace"))
+        one = lambda k: (f.get(k) or [""])[0]
+        if how == "cookie" and not hmac.compare_digest(one("csrf").encode(), csrf(t).encode()): return self.send(403, b"cc-parallel dash: stale page, reload it\n")
+        a, lane = one("action"), one("lane")
+        if a not in ACTIONS: return self.send(400, b"no such control\n")
+        if ACTIONS[a] != bool(lane) or (lane and lane not in lanes): return self.send(400, b"bad lane\n")
+        if pending() >= 20: return self.send(429, b"too many requests waiting for the relay\n")
+        try:
+            os.makedirs(cdir, exist_ok=True)
+            name = "%d-%d-%s" % (time.time_ns(), os.getpid(), os.urandom(4).hex())
+            tmp = os.path.join(cdir, "." + name)
+            with open(tmp, "w") as w: w.write((a + " " + lane).strip() + "\n")
+            os.rename(tmp, os.path.join(cdir, name + ".req"))
+        except OSError: return self.send(500, b"cc-parallel dash: could not write the request\n")
+        if how == "bearer": return self.send(202, b"sent to the relay\n")
+        self.send(303, extra=[("Location", "/")])
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = lambda self: self.send(405, b"no\n", extra=[("Allow", "GET, HEAD" + (", POST" if ctl_on else ""))])
+def pending():
+    try: return sum(1 for x in os.listdir(cdir) if x.endswith(".req"))
+    except OSError: return 0
 class S(http.server.ThreadingHTTPServer):
     address_family = socket.AF_INET6 if ":" in bind else socket.AF_INET
     daemon_threads = True
@@ -3001,16 +3351,17 @@ def watch():
         time.sleep(2)
         if os.getppid() != ppid: os._exit(0)
 threading.Thread(target=watch, daemon=True).start()
-print("cc-parallel dash: serving %s on %s:%d (%s)" % (d, bind, port, "loopback" if local else "token needed"), flush=True)
+print("cc-parallel dash: serving %s on %s:%d (%s%s)" % (d, bind, port, "loopback" if local else "token needed", ", controls on" if ctl_on else ""), flush=True)
 srv.serve_forever()
 '
 dash_serve() {
   command -v python3 >/dev/null 2>&1 || die "dash: python3 is needed to serve the page"
   [[ $DASH_PORT =~ ^[0-9]+$ ]] && [ "$DASH_PORT" -ge 1 ] && [ "$DASH_PORT" -le 65535 ] || die "dash: DASH_PORT must be a port number"
-  dash_local || dash_token_make || die "dash: could not write $(dash_token_file)"
+  { dash_local && ! dash_ctl_on; } || dash_token_make || die "dash: could not write $(dash_token_file)"
   mkdir -p "$DASH_DIR"; [ -f "$DASH_DIR/index.html" ] || dash_render
   local stale=$(( DASH_EVERY * 4 )); [ "$stale" -ge 180 ] || stale=180
-  exec python3 -I -c "$DASH_PY" "$DASH_DIR" "$DASH_BIND" "$DASH_PORT" "$(dash_token_file)" "$stale"
+  exec python3 -I -c "$DASH_PY" "$DASH_DIR" "$DASH_BIND" "$DASH_PORT" "$(dash_token_file)" "$stale" \
+    "$(dash_ctl_on && echo on || echo off)" "$LANES" "$CTL_DIR"
 }
 cmd_dash() {
   local sub="${1:-}"; shift || true
@@ -3018,7 +3369,7 @@ cmd_dash() {
     render) dash_render || die "dash: could not write $DASH_DIR/index.html"; echo "wrote $DASH_DIR/index.html" ;;
     serve) dash_serve ;;
     url)
-      if dash_local; then dash_url; echo
+      if dash_local && ! dash_ctl_on; then dash_url; echo
       else
         [ -s "$(dash_token_file)" ] || die "dash: no token yet (cc-parallel dash token, or let the relay start the server)"
         printf '%s?t=%s\n' "$(dash_url)" "$(first_line "$(dash_token_file)")"
@@ -3078,12 +3429,497 @@ cmd_queue() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
+# Review and the merge queue (docs/REVIEW.md). When a lane runs `cc-parallel done` with commits ahead of the target,
+# the relay has them reviewed (REVIEW=on) before anyone else reads them: by a headless round (REVIEW_BY=round) or by
+# another free lane (lane). A "changes" verdict goes back to the author lane to fix; an approved branch, or with REVIEW
+# off any finished one, joins the merge queue (MERGE_QUEUE=on). The queue lands branches one at a time, in the order
+# they finished: rebased onto MERGE_TARGET in a worktree of its own, tested with MERGE_TEST, then fast-forwarded. It
+# never touches a lane's worktree or branch. While a lane's work waits for its review or its landing, a launch queued
+# for it --after-done waits too (LAND_GATE), so a fix request reaches the session that wrote the code.
+#   $REVIEWS/<lane>-<sha12>/  info, state, diff.patch, log.txt, prompt.txt, verdict.md, round.log
+#   $REVIEWS/log              <epoch> <lane> <sha12> <code> <approve|changes|error> <round> <by>
+#   $MERGE/queue              <epoch> <lane> <sha> <code> <review id or ->, oldest first
+#   $MERGE/log                <epoch> <lane> <sha12> <code> <landed|conflict|failed|already> <new sha12 or -> <detail>
+#   $STATUS/<lane>.gate       "review <id>" or "merge <sha>": what the lane's --after-done launch waits for
+# ---------------------------------------------------------------------------------------------------------------
+REVIEWS="$STATE_DIR/reviews"
+MERGE="$STATE_DIR/merge"
+on_val() { case "${1,,}" in on|1|true|yes) true ;; *) false ;; esac; }
+review_on() { on_val "$REVIEW"; }
+merge_on() { on_val "$MERGE_QUEUE"; }
+merge_target() { # -> the branch the queue lands on: MERGE_TARGET, else main or master (1 when none)
+  if [ -n "$MERGE_TARGET" ]; then printf '%s' "$MERGE_TARGET"; return 0; fi
+  local b; for b in main master; do cgit -C "$REPO" rev-parse -q --verify "refs/heads/$b" >/dev/null 2>&1 && { printf '%s' "$b"; return 0; }; done
+  return 1
+}
+land_base() { # -> what a lane's work is measured against: the target branch (its remote one with MERGE_LAND=push)
+  local t; t="$(merge_target)" || { conflict_base; return 0; }
+  if [ "$MERGE_LAND" = push ] && cgit -C "$REPO" rev-parse -q --verify "refs/remotes/$MERGE_REMOTE/$t" >/dev/null 2>&1; then printf '%s' "$MERGE_REMOTE/$t"
+  else printf '%s' "$t"; fi
+}
+kv() { local k v; while IFS='=' read -r k v; do [ "$k" = "$2" ] && { printf '%s' "$v"; return 0; }; done <"$1" 2>/dev/null; return 0; }   # FILE KEY
+done_latest() { # lane -> DN_EPOCH DN_CODE of its newest `done` (.done, or the copy launch or the relay moved aside); 0 when none
+  local f c e; DN_EPOCH=0; DN_CODE=""
+  for f in "$STATUS/$1.done" "$STATUS/$1.done.used" "$STATUS/$1.done.prev"; do
+    [ -f "$f" ] || continue; c=""; e=""; read -r c e _ <"$f"
+    [[ $e =~ ^[0-9]+$ ]] && [ "$e" -gt "$DN_EPOCH" ] && { DN_EPOCH="$e"; DN_CODE="$c"; }
+  done
+  return 0
+}
+mk_lock() { # DIR: a mkdir lock holding our pid; one whose pid is gone is taken over. 1: someone else holds it
+  local p=""; if mkdir "$1" 2>/dev/null; then echo $$ >"$1/pid"; return 0; fi
+  [ -f "$1/pid" ] && read -r p <"$1/pid"
+  if [[ $p =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null; then return 1; fi
+  [ -z "$p" ] && [ $(( $(date +%s) - $(mtime "$1" || date +%s) )) -lt 10 ] && return 1   # just made, its pid not written yet
+  rm -rf -- "${1:?}"; mkdir "$1" 2>/dev/null && { echo $$ >"$1/pid"; return 0; }; return 1
+}
+lock_held() { local p=""; [ -f "$1/pid" ] && read -r p <"$1/pid"; [[ $p =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null; }
+q_lock() { local i; for i in $(seq 1 50); do mk_lock "$MERGE/queue.lock" && return 0; sleep 0.1; done; return 1; }
+q_unlock() { rm -rf -- "${MERGE:?}/queue.lock"; }
+detach() { if command -v setsid >/dev/null 2>&1; then setsid -f "$@" </dev/null >/dev/null 2>&1; else nohup "$@" </dev/null >/dev/null 2>&1 & fi; }
+land_event() { # NAME PATH LANE ON_CHANGE-EVENT: a wake event and ON_CHANGE for a review or merge outcome
+  if [ -n "$WAKE_CMD" ] && wake_lock; then printf '%s %s %s %s\n' "$(now)" "$3" "$1" "$2" >>"$WAKE/pending"; wlog "EVENT $3 $1 $2"; wake_unlock; wake_scan ""; fi
+  [ -z "$ON_CHANGE" ] || LANE="$3" STATE="${4%%-*}" EVENT="$4" bash -c "$ON_CHANGE" >>"$RELAY/log/relay.log" 2>&1 &
+  return 0
+}
+gate_set() { on_val "$LAND_GATE" && mkdir -p "$STATUS" && printf '%s\n' "$2" >"$STATUS/$1.gate"; return 0; }
+gate_clear() { [ -f "$STATUS/$1.gate" ] || return 0; rm -f -- "${STATUS:?}/${1:?}.gate"; [ -z "${2:-}" ] || blog "GATE $1: released ($2)"; }
+gate_holds() { # lane -> 0, with GATE_WHY, while its finished work waits for a review or the merge queue
+  on_val "$LAND_GATE" && [ -f "$STATUS/$1.gate" ] || return 1
+  local k v st=""; read -r k v <"$STATUS/$1.gate"
+  case "$k" in
+    review) [ -d "$REVIEWS/$v" ] || { gate_clear "$1"; return 1; }
+            read -r st _ <"$REVIEWS/$v/state" 2>/dev/null
+            if [ "$st" = changes ]; then GATE_WHY="lane $1's review asked for changes; waits for the fix and its next done (or: cc-parallel review release $1)"
+            else GATE_WHY="lane $1's finished work ($(kv "$REVIEWS/$v/info" code) ${v##*-}) is in review (${st:-queued})"; fi ;;
+    merge)  GATE_WHY="lane $1's finished work (${v:0:8}) waits to land in the merge queue (or: cc-parallel review release $1)" ;;
+    *) gate_clear "$1"; return 1 ;;
+  esac
+  return 0
+}
+lane_still_on() { sprint_open "$1" && [ "$SP_CODE" = "$2" ]; }   # LANE CODE: the lane's current task is still CODE
+send_back() { inbox_put "$1" relay "$2 $(sha8 "$PROMPT_DIR/$2")" >/dev/null && blog "SEND-BACK $1: $2"; }   # LANE FILE: "read FILE", typed by the relay
+
+landed_watch() { # the relay, every poll before the inbox: a lane's new `done` is reviewed, or queued to land
+  review_on || merge_on || return 0
+  mkdir -p "$REVIEWS" "$MERGE" || return 0
+  [ -f "$REVIEWS/.since" ] || date +%s >"$REVIEWS/.since"   # dones from before the feature was turned on are left alone
+  local l seen since; read -r since <"$REVIEWS/.since"
+  for l in $LANES; do
+    done_latest "$l"; [ "$DN_EPOCH" -gt 0 ] || continue
+    seen="$since"; [ -f "$REVIEWS/.seen-$l" ] && read -r seen <"$REVIEWS/.seen-$l"
+    [ "$DN_EPOCH" -gt "${seen:-0}" ] || continue
+    printf '%s\n' "$DN_EPOCH" >"$REVIEWS/.seen-$l"
+    landed_new "$l" "$DN_CODE"
+  done
+  return 0
+}
+landed_new() { # LANE CODE: the lane's task said done: review its commits, or queue them to land
+  local l="$1" code="$2" d head base n br t
+  case "$code" in REVIEW-*) return 0 ;; esac   # a review task's own done: it wrote a verdict, not commits
+  gate_clear "$l" "lane $l ran done again"
+  if is_remote "$l"; then blog "REVIEW $l: $code ran on $(lane_host "$l"); review and the merge queue cover local lanes only"; return 0; fi
+  d="$(lane_dir "$l")"; head="$(cgit -C "$d" rev-parse -q --verify HEAD 2>/dev/null)" || return 0
+  base="$(land_base)"; [ -n "$base" ] || { blog "REVIEW $l: no target branch to measure $code against (set MERGE_TARGET)"; return 0; }
+  br="$(cgit -C "$d" symbolic-ref -q --short HEAD 2>/dev/null)"; t="$(merge_target 2>/dev/null)"
+  if [ -n "$br" ] && [ "$br" = "$t" ]; then blog "REVIEW $l: $code was committed on $t itself: nothing to review or land"; return 0; fi
+  n="$(cgit -C "$d" rev-list --count "$base..$head" 2>/dev/null || echo 0)"
+  if [ "$n" = 0 ]; then blog "REVIEW $l: $code is done with no commits ahead of $base: nothing to review or land"; return 0; fi
+  [ -z "$(cgit -C "$d" status --porcelain --untracked-files=no 2>/dev/null)" ] || blog "REVIEW $l: $code left uncommitted changes; only its commits count"
+  if review_on; then review_add "$l" "$head" "$code"
+  elif merge_on; then merge_add "$l" "$head" "$code" -; fi
+}
+
+# --- review ---------------------------------------------------------------------------------------------------
+write_review_prompt() { # the review's prompt template, once; edit it in $CONF_DIR/review-prompt.txt
+  local f="$CONF_DIR/review-prompt.txt"; [ -f "$f" ] && return 0
+  mkdir -p "$CONF_DIR"; cat >"$f" <<'PROMPT'
+You are reviewing work another agent finished in lane {lane} for task {code}, before it lands on {target}. This is
+review round {round} of at most {max}.
+The task it was given: {task}
+The lane's worktree: {dir} (branch {branch}, commit {sha}). Its commits since {base} are listed in {log};
+the whole diff is {diff}.
+
+Review it as a careful senior engineer would, reading the code around every change in the worktree:
+1. Scope: does it do what the task asked, and nothing it was told not to? Name files it should not have touched.
+2. Correctness: bugs, missed edge cases, error handling, races, and security (injection, secrets, unsafe paths).
+3. Tests: is each new behaviour tested, and would the existing tests still pass? Read them; do not run builds.
+4. Landing: anything that breaks other work on {target}: renamed interfaces, migrations, version or changelog clashes.
+Do not edit the repository, build, commit or push. Write {verdict} and nothing else. Its first line is exactly
+"VERDICT: approve" or "VERDICT: changes". Approve when nothing must change before it lands, and list minor points under
+"Notes". Ask for changes only for what must be fixed first: numbered items, each with file:line and what to do.
+PROMPT
+}
+review_prompt() { # REVIEW-DIR VERDICT-PATH -> the filled-in prompt on stdout
+  local r="$1" p task f
+  write_review_prompt; p="$(<"$CONF_DIR/review-prompt.txt")"
+  task="$(kv "$r/info" task)"; f="$PROMPT_DIR/$task"
+  if [ -n "$task" ] && [ -f "$f" ]; then task="$f (read it whole first)"; else task="not on record; judge the commits by their messages"; fi
+  p="${p//\{lane\}/$(kv "$r/info" lane)}"; p="${p//\{code\}/$(kv "$r/info" code)}"; p="${p//\{target\}/$(kv "$r/info" target)}"
+  p="${p//\{round\}/$(kv "$r/info" round)}"; p="${p//\{max\}/$REVIEW_MAX_ROUNDS}"; p="${p//\{task\}/$task}"
+  p="${p//\{dir\}/$(kv "$r/info" dir)}"; p="${p//\{branch\}/$(kv "$r/info" branch)}"; p="${p//\{sha\}/$(kv "$r/info" sha)}"
+  p="${p//\{base\}/$(kv "$r/info" base)}"; p="${p//\{log\}/$r/log.txt}"; p="${p//\{diff\}/$r/diff.patch}"; p="${p//\{verdict\}/$2}"
+  printf '%s\n' "$p"
+}
+review_add() { # LANE SHA CODE [STATE]: a review directory with the commits and the diff; review_tick hands it out
+  local l="$1" sha="$2" code="$3" id r d base mb round task="" kb
+  id="$l-${sha:0:12}"; r="$REVIEWS/$id"; [ -e "$r" ] && return 0
+  mkdir -p "$r" || return 0
+  d="$(lane_dir "$l")"; base="$(land_base)"; mb="$(cgit -C "$d" merge-base "$base" "$sha" 2>/dev/null)" || mb="$base"
+  cgit -C "$d" log --stat --format='commit %H%nAuthor: %an <%ae>%nDate:   %ad%n%n    %s%n' "$mb..$sha" >"$r/log.txt" 2>/dev/null
+  cgit -C "$d" diff --no-color "$mb" "$sha" >"$r/diff.patch" 2>/dev/null
+  kb="$(( $(fsize "$r/diff.patch" || echo 0) / 1024 ))"
+  if [ "$kb" -gt "$REVIEW_MAX_DIFF_KB" ]; then
+    head -c $(( REVIEW_MAX_DIFF_KB * 1024 )) -- "$r/diff.patch" >"$r/diff.cut" && mv -f -- "$r/diff.cut" "$r/diff.patch"
+    printf '\n\n[cut at %s KB of %s KB: read the rest with git diff %s %s in %s]\n' "$REVIEW_MAX_DIFF_KB" "$kb" "${mb:0:12}" "${sha:0:12}" "$d" >>"$r/diff.patch"
+  fi
+  round=$(( $(awk -v l="$l" -v c="$code" '$2 == l && $4 == c' "$REVIEWS/log" 2>/dev/null | grep -c '') + 1 ))
+  [ -f "$STATUS/$l.file" ] && lane_still_on "$l" "$code" && IFS= read -r task <"$STATUS/$l.file"
+  { printf 'lane=%s\nsha=%s\ncode=%s\nbase=%s\ntarget=%s\nround=%s\ntask=%s\ndir=%s\n' "$l" "$sha" "$code" "$mb" "$(merge_target 2>/dev/null || echo "$base")" "$round" "$task" "$d"
+    printf 'branch=%s\nqueued=%s\n' "$(cgit -C "$d" symbolic-ref -q --short HEAD 2>/dev/null || echo detached)" "$(date +%s)"; } >"$r/info"
+  echo "${4:-queued}" >"$r/state"
+  [ -n "${4:-}" ] || gate_set "$l" "review $id"
+  blog "REVIEW $l: $code ${sha:0:8} queued (round $round, $(grep -c '^commit ' "$r/log.txt") commit(s), by ${4:+hand, }$REVIEW_BY)"
+}
+verdict_of() { # file -> approve | changes | nothing (no verdict line)
+  [ -f "$1" ] || return 0
+  sed -n 's/^[[:space:]#*>]*[Vv][Ee][Rr][Dd][Ii][Cc][Tt]:[[:space:]*]*\([A-Za-z]*\).*/\1/p' "$1" | head -n 1 | tr '[:upper:]' '[:lower:]' | grep -xE 'approve|changes'
+  return 0
+}
+review_pick_lane() { # AUTHOR -> a lane free to review now (local, not the author, idle or done, nothing queued)
+  local l; for l in ${REVIEW_LANES:-$LANES}; do
+    [ "$l" = "$1" ] && continue; is_lane "$l" && ! is_remote "$l" || continue
+    [ -f "$STATUS/$l.gate" ] || [ -f "$STATUS/$l.reviewing" ] && continue
+    budget_capped "$l" && continue
+    lane_has "$l" && lane_free "$l" >/dev/null || continue
+    printf '%s' "$l"; return 0
+  done; return 1
+}
+review_to_lane() { # REVIEW-DIR LANE: a ground-mode review task in PROMPT_DIR, queued for LANE; its verdict comes back as a file
+  local r="$1" rl="$2" id f model ex="" a
+  id="$(basename -- "$r")"; f="REVIEW-$id.md"; a="$(lane_agent "$rl")"
+  { printf '# REVIEW-%s · review lane %s'"'"'s %s\n\n**Kind:** a read-only review.\n\n' "$id" "$(kv "$r/info" lane)" "$(kv "$r/info" code)"
+    review_prompt "$r" "$PROMPT_DIR/REVIEW-${id}_VERDICT.md"; } >"$PROMPT_DIR/$f" || return 1
+  model="$REVIEW_MODEL"; [ "$a" = claude ] || model="$(lane_default_model "$rl")"
+  agent_pick "$a" "$PROMPT_DIR/$f" "$model" || { blog "REVIEW $(kv "$r/info" lane): lane $rl cannot run it: $PICK_WHY"; return 1; }
+  lane_runs_agent "$rl" && ex=" next"
+  inbox_put "$rl" launch "$f $model ground $(sha8 "$PROMPT_DIR/$f")$ex" >/dev/null || return 1
+  printf '%s\n' "$id" >"$STATUS/$rl.reviewing"
+  printf 'lane %s %s\n' "$rl" "$(date +%s)" >"$r/state"
+  blog "REVIEW $(kv "$r/info" lane): $(kv "$r/info" code) goes to lane $rl ($f)"
+}
+review_tick() { # the relay, every poll: hand queued reviews out, collect lane verdicts, keep the round runner going
+  review_on && [ -d "$REVIEWS" ] || return 0
+  local r st a b rl id want_round=""
+  for r in "$REVIEWS"/*/; do
+    r="${r%/}"; [ -f "$r/state" ] || continue; st=""; a=""; b=""; read -r st a b <"$r/state"
+    case "$st" in
+      queued)
+        if [ "$REVIEW_BY" = lane ]; then
+          if rl="$(review_pick_lane "$(kv "$r/info" lane)")" && review_to_lane "$r" "$rl"; then continue; fi
+          [ $(( $(date +%s) - $(kv "$r/info" queued) )) -lt "$REVIEW_LANE_WAIT" ] && continue
+          blog "REVIEW $(kv "$r/info" lane): no lane free to review for ${REVIEW_LANE_WAIT}s; a round reviews it"; echo round >"$r/state"
+        fi
+        want_round=1 ;;
+      round) want_round=1 ;;
+      lane)
+        id="$(basename -- "$r")"
+        if [ -n "$(verdict_of "$PROMPT_DIR/REVIEW-${id}_VERDICT.md")" ]; then
+          cp -f -- "$PROMPT_DIR/REVIEW-${id}_VERDICT.md" "$r/verdict.md"; rm -f -- "${STATUS:?}/${a:?}.reviewing"; review_finish "$r" "lane $a"
+        elif [ $(( $(date +%s) - ${b:-0} )) -ge "$REVIEW_TIMEOUT" ]; then
+          rm -f -- "${STATUS:?}/${a:?}.reviewing"; review_finish "$r" "lane $a" "no verdict from lane $a in ${REVIEW_TIMEOUT}s"
+        fi ;;
+    esac
+  done
+  [ -n "$want_round" ] && ! lock_held "$REVIEWS/run.d" && detach "$SELF" review run
+  return 0
+}
+review_round() { # REVIEW-DIR: a headless Claude Code round writes verdict.md (it may read, and write that one file)
+  local r="$1" m rc d
+  m="$(floored "$REVIEW_MODEL")" || { review_finish "$r" round "REVIEW_MODEL $REVIEW_MODEL is below MODEL_FLOOR $MODEL_FLOOR (refuse)"; return 0; }
+  d="$(kv "$r/info" dir)"; review_prompt "$r" "$r/verdict.md" >"$r/prompt.txt"
+  printf 'running %s %s\n' "$(date +%s)" "$m" >"$r/state"
+  blog "REVIEW $(kv "$r/info" lane): $(kv "$r/info" code) round started ($m)"
+  # As plan close: headless, allowed nothing that would ask. The prompt goes on stdin, named inside the command.
+  ( cd "$d" && run_timeout "$REVIEW_TIMEOUT" bash -c '"$@" <"$0"' "$r/prompt.txt" "$CLAUDE_BIN" -p --model "$m" \
+      --permission-mode dontAsk --add-dir "$r" --add-dir "$PROMPT_DIR" \
+      --allowedTools "Read,Grep,Glob,Bash(git log *),Bash(git show *),Bash(git diff *),Write(/$r/verdict.md)" >"$r/round.log" 2>&1 )
+  rc=$?
+  if [ "$rc" = 0 ]; then review_finish "$r" "round $m"; else review_finish "$r" "round $m" "the round failed (rc=$rc; see $r/round.log)"; fi
+}
+review_finish() { # REVIEW-DIR BY [ERROR]: record the verdict and act on it
+  local r="$1" rby="$2" err="${3:-}" v l code sha round f note
+  l="$(kv "$r/info" lane)"; code="$(kv "$r/info" code)"; sha="$(kv "$r/info" sha)"; round="$(kv "$r/info" round)"
+  v=""; [ -n "$err" ] || v="$(verdict_of "$r/verdict.md")"
+  [ -n "$v" ] || { v=error; err="${err:-no VERDICT line in $r/verdict.md}"; }
+  printf '%s %s %s\n' "$v" "$(date +%s)" "$rby" >"$r/state"
+  printf '%s %s %s %s %s %s %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$v" "$round" "${rby// /:}" >>"$REVIEWS/log"
+  blog "REVIEW $l: $code ${sha:0:8} $v (round $round, by $rby)${err:+: $err}"
+  if [ "$v" = error ]; then land_event REVIEW "$r" "$l" review-error; else land_event REVIEW "$r/verdict.md" "$l" "review-$v"; fi
+  case "$v" in
+    approve) if merge_on; then merge_add "$l" "$sha" "$code" "$(basename -- "$r")"; else gate_clear "$l" "review approved"; fi ;;
+    changes)
+      if on_val "$REVIEW_SEND_BACK" && [ "$round" -lt "$REVIEW_MAX_ROUNDS" ] && lane_still_on "$l" "$code"; then
+        f="${code}_REVIEW_${round}.md"
+        { printf '# %s review, round %s of %s: changes asked for\n\n' "$code" "$round" "$REVIEW_MAX_ROUNDS"
+          printf 'Another reviewer (%s) read your commits up to %s and asks for the changes below before they land.\n' "$rby" "${sha:0:12}"
+          printf 'Fix each numbered item (or, where you are sure it is wrong, say why in your report), run the tests, commit\n'
+          printf 'and push as your task file says, then run `%s done %s` again. That starts the next review.\n\n---\n\n' "$SELF" "$code"
+          cat -- "$r/verdict.md"; } >"$PROMPT_DIR/$f" && send_back "$l" "$f"
+      else
+        note="REVIEW_SEND_BACK is off"; [ "$round" -ge "$REVIEW_MAX_ROUNDS" ] && note="round $round of REVIEW_MAX_ROUNDS $REVIEW_MAX_ROUNDS"
+        lane_still_on "$l" "$code" || note="lane $l has moved on to another task"
+        blog "REVIEW $l: $code needs changes and waits for you ($note): $r/verdict.md"; gate_clear "$l" "$note"
+      fi ;;
+    *) gate_clear "$l" "the review could not run" ;;
+  esac
+}
+cmd_review_run() { # the round runner: one round at a time, oldest first, while the machine is free
+  mkdir -p "$REVIEWS"; mk_lock "$REVIEWS/run.d" || return 0
+  trap 'rm -rf -- "${REVIEWS:?}/run.d"' EXIT
+  local r st pick q best
+  while :; do
+    pick=""; best=""
+    for r in "$REVIEWS"/*/; do
+      r="${r%/}"; st=""; read -r st _ <"$r/state" 2>/dev/null
+      case "$st" in queued) [ "$REVIEW_BY" = lane ] && continue ;; round) ;; *) continue ;; esac
+      q="$(kv "$r/info" queued)"; { [ -z "$best" ] || [ "${q:-0}" -lt "$best" ]; } && { best="${q:-0}"; pick="$r"; }
+    done
+    [ -n "$pick" ] || break
+    machine_hold && { blog "REVIEW waits: $HOLD_WHY"; break; }
+    review_round "$pick"
+  done
+}
+
+# --- merge queue ----------------------------------------------------------------------------------------------
+merge_add() { # LANE SHA CODE REVIEW-ID|-: join the queue (once per commit)
+  mkdir -p "$MERGE"; q_lock || { blog "MERGE $1: the queue stayed locked; ${2:0:8} not queued"; return 1; }
+  if [ -f "$MERGE/queue" ] && awk -v s="$2" '$3 == s { f = 1 } END { exit !f }' "$MERGE/queue"; then q_unlock; return 0; fi
+  printf '%s %s %s %s %s\n' "$(date +%s)" "$1" "$2" "$3" "${4:--}" >>"$MERGE/queue"
+  local n; n="$(grep -c '' "$MERGE/queue")"; q_unlock
+  gate_set "$1" "merge $2"
+  blog "MERGE $1: $3 ${2:0:8} queued to land on $(merge_target 2>/dev/null || echo '?') (position $n)"
+}
+merge_drop() { # SHA: take its entry out of the queue
+  q_lock || return 1
+  [ -f "$MERGE/queue" ] && awk -v s="$1" '$3 != s' "$MERGE/queue" >"$MERGE/queue.$$" && mv -f -- "$MERGE/queue.$$" "$MERGE/queue"
+  q_unlock
+}
+merge_tick() { # the relay, every MERGE_EVERY polls: keep the runner going while the queue has entries; re-read overlaps after a landing
+  [ -f "$MERGE/rescan" ] && { rm -f -- "${MERGE:?}/rescan"; conflict_scan; }
+  merge_on && [ -s "$MERGE/queue" ] && ! lock_held "$MERGE/run.d" && detach "$SELF" merge run
+  return 0
+}
+merge_holder() { # BRANCH -> the worktree that has it checked out, if any
+  cgit -C "$REPO" worktree list --porcelain 2>/dev/null | awk -v b="refs/heads/$1" '/^worktree / { w = substr($0, 10) } $0 == "branch " b { print w; exit }'
+}
+MERGE_SAID=""
+merge_say() { [ "$1" = "$MERGE_SAID" ] || { blog "MERGE $1"; MERGE_SAID="$1"; }; }
+merge_one() { # "epoch lane sha code review" -> 0: finished with it (landed or failed); 2: leave it for a later run
+  local _e l sha code rid t tsha w new rc files holder hl st lg tries
+  read -r _e l sha code rid <<<"$1"
+  mkdir -p "$MERGE/runs"; lg="$MERGE/runs/$(date -u +%Y%m%dT%H%M%S)-$l-${sha:0:8}.log"
+  t="$(merge_target)" || { merge_result "$1" failed - "no target branch (set MERGE_TARGET)" "$lg"; return 0; }
+  if [ "$MERGE_LAND" = push ]; then
+    run_timeout 120 git -C "$REPO" fetch -q "$MERGE_REMOTE" "$t" >>"$lg" 2>&1 || { merge_say "fetch of $t from $MERGE_REMOTE failed; tried again later"; return 2; }
+    tsha="$(cgit -C "$REPO" rev-parse -q --verify "FETCH_HEAD^{commit}" 2>/dev/null)"
+  else tsha="$(cgit -C "$REPO" rev-parse -q --verify "refs/heads/$t^{commit}" 2>/dev/null)"; fi
+  [ -n "$tsha" ] || { merge_result "$1" failed - "target $t does not resolve" "$lg"; return 0; }
+  cgit -C "$REPO" cat-file -e "$sha^{commit}" 2>/dev/null || { merge_result "$1" failed - "commit ${sha:0:12} is gone" "$lg"; return 0; }
+  if cgit -C "$REPO" merge-base --is-ancestor "$sha" "$tsha"; then merge_result "$1" already "${tsha:0:12}" "already on $t" "$lg"; return 0; fi
+  w="$MERGE/work"
+  if ! git -C "$w" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+    rm -rf -- "${MERGE:?}/work"; git -C "$REPO" worktree prune 2>/dev/null
+    git -C "$REPO" worktree add -q --detach "$w" "$tsha" >>"$lg" 2>&1 || { merge_say "cannot make the merge worktree $w (see $lg)"; return 2; }
+  fi
+  git -C "$w" rebase --abort >/dev/null 2>&1; git -C "$w" reset -q --hard >>"$lg" 2>&1; git -C "$w" clean -fdq >>"$lg" 2>&1
+  git -C "$w" checkout -q --detach "$sha" >>"$lg" 2>&1 || { merge_result "$1" failed - "cannot check out ${sha:0:12}" "$lg"; return 0; }
+  if ! cgit -C "$w" merge-base --is-ancestor "$tsha" "$sha"; then
+    echo "== rebase ${sha:0:12} onto $t ${tsha:0:12}" >>"$lg"
+    [ -n "$(git -C "$w" config user.email)" ] || export GIT_COMMITTER_NAME="cc-parallel" GIT_COMMITTER_EMAIL="cc-parallel@localhost"
+    if ! git -C "$w" rebase -q "$tsha" >>"$lg" 2>&1; then
+      files="$(git -C "$w" diff --name-only --diff-filter=U 2>/dev/null)"; git -C "$w" rebase --abort >/dev/null 2>&1
+      merge_result "$1" conflict - "rebase onto $t conflicts in $(conflict_list "$files")" "$lg"; return 0
+    fi
+  fi
+  new="$(git -C "$w" rev-parse HEAD)"
+  if [ -n "$MERGE_TEST" ]; then
+    echo "== MERGE_TEST: $MERGE_TEST" >>"$lg"
+    ( cd "$w" && run_timeout "$MERGE_TIMEOUT" sh -c "$MERGE_TEST" ) >>"$lg" 2>&1; rc=$?
+    [ "$rc" = 0 ] || { merge_result "$1" failed - "MERGE_TEST failed (rc=$rc)" "$lg"; return 0; }
+  fi
+  echo "== land ${new:0:12} on $t ($MERGE_LAND)" >>"$lg"
+  if [ "$MERGE_LAND" = push ]; then
+    tries="$(grep -c " ${sha:0:12} [^ ]* push-fail " "$MERGE/log" 2>/dev/null)"
+    if ! run_timeout 300 git -C "$w" push -q "$MERGE_REMOTE" "$new:refs/heads/$t" >>"$lg" 2>&1; then
+      [ "${tries:-0}" -ge 4 ] && { merge_result "$1" failed - "push to $MERGE_REMOTE $t failed 5 times" "$lg"; return 0; }
+      printf '%s %s %s %s push-fail - see %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$lg" >>"$MERGE/log"
+      merge_say "push of $l ${sha:0:8} to $MERGE_REMOTE $t failed; tried again later"; return 2
+    fi
+    holder="$(merge_holder "$t")"   # keep the local branch in step when nothing has it checked out
+    [ -z "$holder" ] && cgit -C "$REPO" merge-base --is-ancestor "refs/heads/$t" "$new" 2>/dev/null && git -C "$REPO" update-ref "refs/heads/$t" "$new" 2>/dev/null
+  else
+    holder="$(merge_holder "$t")"
+    if [ -z "$holder" ]; then
+      git -C "$REPO" update-ref "refs/heads/$t" "$new" "$tsha" >>"$lg" 2>&1 || { merge_say "$t moved while ${sha:0:8} was tested; tried again"; return 2; }
+    else   # the target is checked out (often in the main checkout, the first lane's): move it only while clean and that lane not working
+      hl=""; for st in $LANES; do [ "$(lane_dir "$st")" = "$holder" ] && hl="$st"; done; st=""
+      [ -n "$hl" ] && [ -f "$STATUS/$hl" ] && read -r st _ <"$STATUS/$hl"
+      if [ -n "$(cgit -C "$holder" status --porcelain --untracked-files=no 2>/dev/null)" ] || [ "$st" = working ] || [ "$st" = starting ]; then
+        merge_say "$t is checked out in $holder${hl:+ (lane $hl, ${st:-?})} with work going on; ${sha:0:8} lands once it is clean and not working"; return 2
+      fi
+      git -C "$holder" merge -q --ff-only "$new" >>"$lg" 2>&1 || { merge_say "$t in $holder did not fast-forward to ${new:0:8}; tried again"; return 2; }
+    fi
+  fi
+  local how="on $t"; [ "$new" = "$sha" ] || how="$how, rebased"
+  if [ -n "$MERGE_TEST" ]; then how="$how, tests passed"; else how="$how, untested (no MERGE_TEST)"; fi
+  merge_result "$1" landed "${new:0:12}" "$how" "$lg" "$tsha" "$new"
+}
+merge_result() { # ENTRY OUTCOME NEW12 DETAIL LOG [OLD NEW]: record it, tell the wake and the lanes, take it off the queue
+  local _e l sha code rid out="$2" detail="$4" lg="$5" f files o ov="" n
+  read -r _e l sha code rid <<<"$1"
+  merge_drop "$sha"
+  printf '%s %s %s %s %s %s %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$out" "$3" "$detail" >>"$MERGE/log"
+  echo "== $out: $detail" >>"$lg"
+  blog "MERGE $l: $code ${sha:0:8} $out: $detail"
+  case "$out" in
+    landed|already)
+      gate_clear "$l" "its work landed"
+      if [ -n "${6:-}" ]; then   # the radar: who else is changing what just landed
+        files="$(cgit -C "$REPO" diff --name-only "$6" "$7" 2>/dev/null)"
+        for o in $LANES; do
+          [ "$o" = "$l" ] && continue; [ -f "$STATUS/$o.files" ] || continue
+          n="$(grep -Fx -f <(printf '%s\n' "$files") "$STATUS/$o.files" 2>/dev/null)"; [ -n "$n" ] && ov="$ov; lane $o: $(conflict_list "$n")"
+        done
+        [ -z "$ov" ] || { blog "MERGE note: other lanes are changing files that just landed, and should rebase onto $(merge_target): ${ov#; }"; printf 'overlaps: %s\n' "${ov#; }" >>"$lg"; }
+        : >"$MERGE/rescan"
+      fi
+      land_event MERGED "$lg" "$l" merged ;;
+    *)
+      land_event MERGE_FAILED "$lg" "$l" "merge-$out"
+      if on_val "$MERGE_SEND_BACK" && lane_still_on "$l" "$code"; then
+        f="${code}_MERGE_$(date -u +%H%M%S).md"
+        { printf '# %s could not land: %s\n\n' "$code" "$out"
+          printf 'Your commit %s did not land on %s: %s.\n' "${sha:0:12}" "$(merge_target)" "$detail"
+          printf 'The merge queue'"'"'s log is %s; its last lines are below.\n\n' "$lg"
+          printf 'Bring your branch up to date (git rebase %s), resolve what conflicts, run the tests, commit and push as your\n' "$(merge_target)"
+          printf 'task file says, then run `%s done %s` again; the queue takes it from there.\n\n```\n' "$SELF" "$code"
+          tail -n 40 -- "$lg"; printf '```\n'; } >"$PROMPT_DIR/$f" && send_back "$l" "$f"
+      else gate_clear "$l" "it did not land ($out) and waits for you"; fi ;;
+  esac
+}
+cmd_merge_run() { # the runner: the queue's entries in order, one at a time, while the machine is free
+  need_repo; mkdir -p "$MERGE"
+  mk_lock "$MERGE/run.d" || { echo "merge: a run is going already (pid $(cat "$MERGE/run.d/pid" 2>/dev/null))"; return 0; }
+  trap 'rm -rf -- "${MERGE:?}/run.d"' EXIT
+  local e rc
+  while :; do
+    e=""; [ -s "$MERGE/queue" ] && IFS= read -r e <"$MERGE/queue"; [ -n "$e" ] || break
+    machine_hold && { merge_say "waits: $HOLD_WHY"; break; }
+    merge_one "$e"; rc=$?; [ "$rc" = 0 ] || break
+  done
+}
+
+# --- commands and status --------------------------------------------------------------------------------------
+ago_of() { age_str $(( $(date +%s) - ${1:-0} )); }
+review_status() { # status's review line (read-only)
+  review_on || return 0
+  local r st n_q=0 n_r=0 run="" last e l s c v
+  for r in "$REVIEWS"/*/; do r="${r%/}"; [ -f "$r/state" ] || continue; read -r st _ <"$r/state"
+    case "$st" in queued|round) n_q=$((n_q + 1)) ;; running|lane) n_r=$((n_r + 1)); run="$run, $(kv "$r/info" lane) $(kv "$r/info" code)" ;; esac; done
+  last="$([ -f "$REVIEWS/log" ] && tail -n 1 "$REVIEWS/log")"
+  printf 'review: on (by %s, %s): %s running%s, %s queued' "$REVIEW_BY" "$REVIEW_MODEL" "$n_r" "${run:+ (${run#, })}" "$n_q"
+  [ -n "$last" ] && { read -r e l s c v _ <<<"$last"; printf '; last: %s %s %s, %s ago' "$l" "$c" "$v" "$(ago_of "$e")"; }
+  echo
+}
+merge_status() { # status's merge queue line (read-only)
+  merge_on || return 0
+  local n=0 w="" e l s c o last
+  [ -f "$MERGE/queue" ] && while read -r e l s c _; do [ -n "$s" ] || continue; n=$((n + 1)); w="$w, $l $c"; done <"$MERGE/queue"
+  last="$([ -f "$MERGE/log" ] && grep -v ' push-fail ' "$MERGE/log" | tail -n 1)"
+  printf 'merge queue: on, to %s (%s, %s): %s waiting%s' "$(merge_target 2>/dev/null || echo '?')" "$MERGE_LAND" "$([ -n "$MERGE_TEST" ] && echo tested || echo untested)" "$n" "${w:+ (${w#, })}"
+  lock_held "$MERGE/run.d" && printf ', landing now'
+  [ -n "$last" ] && { read -r e l s c o _ <<<"$last"; printf '; last: %s %s %s, %s ago' "$l" "$c" "$o" "$(ago_of "$e")"; }
+  echo
+}
+lane_ahead() { # LANE -> sets AH_HEAD; 0 when the lane has commits ahead of the target (dies with why otherwise)
+  is_remote "$1" && die "lane $1 is on $(lane_host "$1"); review and the merge queue cover local lanes only"
+  local d; d="$(lane_dir "$1")"; AH_HEAD="$(cgit -C "$d" rev-parse -q --verify HEAD 2>/dev/null)" || die "lane $1 has no commit"
+  [ "$(cgit -C "$d" rev-list --count "$(land_base)..$AH_HEAD" 2>/dev/null || echo 0)" -gt 0 ] || die "lane $1 has no commits ahead of $(land_base)"
+}
+cmd_review() {
+  need_repo; mkdir -p "$REVIEWS"
+  local l e s c v rd by code="" id
+  case "${1:-}" in
+    "") if review_on; then review_status; else echo "review is off (REVIEW=$REVIEW)"; fi
+        [ -f "$REVIEWS/log" ] && { echo "recent:"; tail -n 15 "$REVIEWS/log" | while read -r e l s c v rd by; do printf '  %s ago  lane %s %s %s: %s (round %s, by %s)\n' "$(ago_of "$e")" "$l" "$c" "${s:0:8}" "$v" "$rd" "${by//:/ }"; done; }
+        for l in $LANES; do gate_holds "$l" && echo "gate: $GATE_WHY"; done; return 0 ;;
+    run) cmd_review_run ;;
+    release) is_lane "${2:-}" || die "review: usage: cc-parallel review release LANE"
+             [ -f "$STATUS/$2.gate" ] || { echo "lane $2 has no gate"; return 0; }
+             gate_clear "$2" "by hand"; echo "lane $2: released; a launch queued --after-done can start" ;;
+    *) is_lane "$1" || die "review: usage: cc-parallel review [LANE | release LANE]"
+       lane_ahead "$1"; sprint_open "$1" && code="$SP_CODE"; id="$1-${AH_HEAD:0:12}"
+       [ -e "$REVIEWS/$id" ] && die "review: $id has a review already ($(cut -d' ' -f1 "$REVIEWS/$id/state")): $REVIEWS/$id"
+       machine_hold && die "review: held: $HOLD_WHY"
+       review_add "$1" "$AH_HEAD" "${code:-$1}" manual
+       echo "review $id: a round ($REVIEW_MODEL) in $(lane_dir "$1")"
+       review_round "$REVIEWS/$id"; echo "review $id: $(cut -d' ' -f1 "$REVIEWS/$id/state") · $REVIEWS/$id/verdict.md" ;;
+  esac
+}
+cmd_merge() {
+  need_repo; mkdir -p "$MERGE"
+  local e l s c rid o n d i=0 x code=""
+  case "${1:-}" in
+    "") if merge_on; then merge_status; else echo "the merge queue is off (MERGE_QUEUE=$MERGE_QUEUE)"; fi
+        [ -s "$MERGE/queue" ] && { echo "waiting, in order:"; while read -r e l s c rid; do i=$((i + 1)); printf '  %s. lane %s %s %s, queued %s ago%s\n' "$i" "$l" "$c" "${s:0:8}" "$(ago_of "$e")" "$([ "$rid" = - ] || echo ", reviewed ($rid)")"; done <"$MERGE/queue"; }
+        [ -f "$MERGE/log" ] && { echo "recent:"; grep -v ' push-fail ' "$MERGE/log" | tail -n 10 | while read -r e l s c o n d; do printf '  %s ago  lane %s %s %s: %s%s, %s\n' "$(ago_of "$e")" "$l" "$c" "${s:0:8}" "$o" "$([ "$n" = - ] || echo " as ${n:0:8}")" "$d"; done; }
+        return 0 ;;
+    add) is_lane "${2:-}" || die "merge: usage: cc-parallel merge add LANE"
+         lane_ahead "$2"; sprint_open "$2" && code="$SP_CODE"
+         merge_add "$2" "$AH_HEAD" "${code:-$2}" - && echo "queued lane $2 ${AH_HEAD:0:8} to land on $(merge_target)" ;;
+    remove) is_lane "${2:-}" || die "merge: usage: cc-parallel merge remove LANE"
+            s="$(awk -v l="$2" '$2 == l { print $3 }' "$MERGE/queue" 2>/dev/null)"; [ -n "$s" ] || { echo "lane $2 has nothing in the queue"; return 0; }
+            for x in $s; do merge_drop "$x"; done; gate_clear "$2" "taken off the merge queue"; blog "MERGE $2: taken off the queue by hand"; echo "lane $2: taken off the queue" ;;
+    run) cmd_merge_run ;;
+    *) die "merge: usage: cc-parallel merge [add LANE | remove LANE | run]" ;;
+  esac
+}
+review_doctor() { # doctor's lines on review and the merge queue
+  if ! review_on && ! merge_on; then d_ok "review and the merge queue are off (REVIEW, MERGE_QUEUE)"; return 0; fi
+  local l t h
+  if review_on; then
+    case "$REVIEW_BY" in round|lane) ;; *) d_fail "REVIEW_BY $REVIEW_BY is not round or lane" ;; esac
+    if below_floor "$REVIEW_MODEL"; then
+      if floor_refuses; then d_fail "REVIEW_MODEL $REVIEW_MODEL is below MODEL_FLOOR $MODEL_FLOOR: review rounds are refused"
+      else d_warn "REVIEW_MODEL $REVIEW_MODEL is below MODEL_FLOOR $MODEL_FLOOR: rounds run $MODEL_FLOOR"; fi
+    else d_ok "review: by $REVIEW_BY, $REVIEW_MODEL, at most $REVIEW_MAX_ROUNDS round(s) per task, send-back $REVIEW_SEND_BACK, gate $LAND_GATE"; fi
+    if [ "$REVIEW_BY" = lane ] && [ "$(for l in ${REVIEW_LANES:-$LANES}; do is_lane "$l" && ! is_remote "$l" && echo "$l"; done | grep -c '')" -lt 2 ]; then
+      d_warn "REVIEW_BY lane needs two local lanes to choose from: reviews fall back to a round after ${REVIEW_LANE_WAIT}s"
+    fi
+  fi
+  merge_on || return 0
+  if ! t="$(merge_target)"; then d_fail "the merge queue has no target: no main or master in $REPO (set MERGE_TARGET)"; return 0; fi
+  cgit -C "$REPO" rev-parse -q --verify "refs/heads/$t" >/dev/null 2>&1 || d_fail "MERGE_TARGET $t is not a branch in $REPO"
+  case "$MERGE_LAND" in
+    local) h="$(merge_holder "$t")"
+           if [ -n "$h" ]; then d_ok "the merge queue lands on $t, checked out in $h (moved only while clean and its lane is not working)"
+           else d_ok "the merge queue lands on $t"; fi ;;
+    push) if git -C "$REPO" remote get-url "$MERGE_REMOTE" >/dev/null 2>&1; then d_ok "the merge queue pushes to $MERGE_REMOTE $t"
+          else d_fail "MERGE_REMOTE $MERGE_REMOTE is not a remote of $REPO"; fi ;;
+    *) d_fail "MERGE_LAND $MERGE_LAND is not local or push" ;;
+  esac
+  [ -n "$MERGE_TEST" ] || d_warn "MERGE_TEST is empty: branches land after a clean rebase, untested"
+  review_on || d_warn "REVIEW is off: every finished branch joins the merge queue unreviewed"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
 # relay: the watcher. It never runs what a file says. It types one composed, checked line into a lane, or
 # starts `cc-parallel launch` there. Files are moved to sent/ or rejected/, never deleted.
 # ---------------------------------------------------------------------------------------------------------------
 cmd_relay() {
   need_repo
-  mkdir -p "$RELAY"/{inbox,sent,rejected,panes,log} "$STATUS"
+  mkdir -p "$RELAY"/{inbox,sent,rejected,panes,log,control} "$STATUS"
   local LOG="$RELAY/log/relay.log"
   log() { printf '%s %s\n' "$(now)" "$*" >>"$LOG"; }
   local -a RELAY_ARGS=("$@")
@@ -3094,16 +3930,33 @@ cmd_relay() {
   # Out of the inbox for good: a name already taken in sent/ or rejected/ gets a suffix rather than leaving the file
   # in the inbox, where it would be handled (and typed) again on every poll.
   file_away() { local to="$RELAY/$2/$1"; [ -e "$to" ] && to="$to.$(date +%s).$$.$RANDOM"; mv -n -- "$RELAY/inbox/$1" "$to"; }
-  reject() { log "REJECT $1: $2"; unset "HELD[$1]" "HELD_WARNED[$1]"; file_away "$1" rejected
-    # A launch rejected after it was armed or sent /exit leaves its markers behind. Move them too, or a stale
-    # .armed-* would hold every later follow-on for the lane ("another follow-on is starting") for good. The
-    # done marker it consumed goes back, so a re-queued --after-done can start without a second `done`.
-    local m l="${1%%-*}"
-    for m in exit-sent armed; do [ -e "$RELAY/inbox/.$m-$1" ] && mv -f -- "$RELAY/inbox/.$m-$1" "$RELAY/rejected/.$m-$1"; done
-    if [ -e "$RELAY/rejected/.armed-$1" ] && [ -e "$STATUS/$l.done.used" ] && [ ! -e "$STATUS/$l.done" ]; then
-      mv -f -- "$STATUS/$l.done.used" "$STATUS/$l.done"; log "DONE $l: restored, $1 was rejected after it was armed"
+  reject() { log "REJECT $1: $2"; unset "HELD[$1]" "HELD_WARNED[$1]"; file_away "$1" rejected; markers_away "$1" "was rejected"; }
+  # A launch rejected after it was armed or sent /exit leaves its markers behind. Move them too, or a stale
+  # .armed-* would hold every later follow-on for the lane ("another follow-on is starting") for good. The
+  # done marker it consumed goes back, so a re-queued --after-done can start without a second `done`.
+  markers_away() { # INBOX-NAME WHY
+    local m l="${1%%-*}" armed=""
+    [ -e "$RELAY/inbox/.armed-$1" ] && armed=1
+    for m in exit-sent armed; do
+      if [ -e "$RELAY/inbox/.$m-$1" ]; then
+        if [ -e "$RELAY/rejected/.$m-$1" ]; then mv -f -- "$RELAY/inbox/.$m-$1" "$RELAY/rejected/.$m-$1.$(date +%s).$$"
+        else mv -f -- "$RELAY/inbox/.$m-$1" "$RELAY/rejected/.$m-$1"; fi
+      fi
+    done
+    if [ -n "$armed" ] && [ -e "$STATUS/$l.done.used" ] && [ ! -e "$STATUS/$l.done" ]; then
+      mv -f -- "$STATUS/$l.done.used" "$STATUS/$l.done"; log "DONE $l: restored, $1 $2 after it was armed"
     fi
     return 0; }
+  # Markers whose launch file left the inbox some other way (removed by hand, or by a relay before 0.2.11 that did not
+  # move them on a reject) are swept out now and then, so none lingers to hold or confuse a later launch.
+  marker_sweep() {
+    local p f
+    for p in "$RELAY"/inbox/.armed-* "$RELAY"/inbox/.exit-sent-*; do
+      [ -e "$p" ] || continue; f="${p##*/}"; f="${f#.armed-}"; f="${f#.exit-sent-}"
+      [ -e "$RELAY/inbox/$f" ] && continue
+      log "STALE ${p##*/}: its launch file $f is gone; moved to rejected/"; markers_away "$f" "left the inbox"
+    done
+  }
   # The file was checked at queue time; the relay checks it again before every attempt, so a file rewritten or
   # removed while its launch is held is refused, never run as a text nobody queued. Say which, and how to re-queue.
   stale() { # inbox-file prompt-file queued-sha8 re-queue-command
@@ -3245,6 +4098,7 @@ cmd_relay() {
     line="$(head -n1 -- "$path" | tr -d '\r')"
     [[ "$line" =~ ^[A-Za-z0-9\ ._-]+$ ]] || { reject "$f" "disallowed characters"; return; }
     if is_remote "$lane" && host_is_down "$(lane_host "$lane")"; then hold "$f" "lane $lane's host $(lane_host "$lane") cannot be reached"; return; fi
+    lane_paused "$lane" && { hold "$f" "lane $lane is paused (cc-parallel resume $lane)"; return; }   # by hand: nothing new goes to it
     has_win "$lane" || { hold "$f" "no window $lane"; return; }
     budget_held "$lane" "$line" && { hold "$f" "$BUDGET_WHY"; return; }   # a capped lane gets no launch and no relay
 
@@ -3301,6 +4155,7 @@ cmd_relay() {
     if pressure_on && [ -n "$LAST_LAUNCH" ] && [ $(( $(date +%s) - LAST_LAUNCH )) -lt "$HOLD_LAUNCH_GAP" ]; then
       hold "$f" "waits ${HOLD_LAUNCH_GAP}s after the last launch (HOLD_LAUNCH_GAP), so the machine reading sees it"; return
     fi
+    if [ "$ex" = next ] && [ ! -e "$RELAY/inbox/.armed-$f" ] && gate_holds "$lane"; then hold "$f" "$GATE_WHY"; return; fi
     if [ "$ex" = next ] && [ ! -e "$RELAY/inbox/.armed-$f" ]; then
       # One armed follow-on per lane at a time, and only once the current task has said it is done.
       compgen -G "$RELAY/inbox/.armed-$lane-*" >/dev/null && { hold "$f" "another follow-on for $lane is starting"; return; }
@@ -3427,6 +4282,7 @@ cmd_relay() {
     watch_states
     api_resume
     [ $((n % 12)) -eq 5 ] && lock_watch
+    [ $((n % 12)) -eq 7 ] && marker_sweep
     if [ -n "$HOLD_FILE" ] || pressure_on; then   # logged once per change; not passed to ON_CHANGE (that hook is per lane)
       if machine_hold; then ms="HOLD${HOLD_WHY:+: $HOLD_WHY}"; else ms=FREE; fi
       [ "$ms" = "${MS:-}" ] || { log "MACHINE $ms${PRESSURE_SEEN:+ · $(machine_seen)}"; MS="$ms"; }
@@ -3435,7 +4291,10 @@ cmd_relay() {
       log "GC start (free $(free_gb) GB)"; cmd_gc 2>&1 | while IFS= read -r line; do log "$line"; done; log "GC end (free $(free_gb) GB)"; GC_DUE=0
     fi
     case "$AUTO_UPDATE" in pull) update_pull; update_restart ;; restart) update_restart ;; esac   # before the inbox: a launch goes out on the new version
+    ctl_take && DASH_AT=0   # the dash's buttons, before the inbox, so a pause holds this poll's launches; the page then shows it
+    landed_watch; review_tick   # before the inbox: a new done's review gate is set before its --after-done launch is armed
     for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] || continue; handle "$(basename -- "$p")"; done
+    [[ $MERGE_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % MERGE_EVERY)) -eq 2 ] && merge_tick
     [ $((n % 6)) -eq 3 ] && plan_watch
     [ $((n % 3)) -eq 2 ] && lessons_harvest
     [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % CONFLICT_EVERY)) -eq 1 ] && conflict_scan
@@ -3586,7 +4445,7 @@ wake_idle() { # sets IDLE_N (live lanes idle or waiting with no launch or relay 
   IDLE_N=0; LIVE_N=0
   for l in $LANES; do
     st=""; [ -f "$STATUS/$l" ] && read -r st _ <"$STATUS/$l"
-    case "$st" in working|starting) LIVE_N=$((LIVE_N + 1)) ;;
+    case "$st" in working|starting|resumed) LIVE_N=$((LIVE_N + 1)) ;;
       idle|waiting) LIVE_N=$((LIVE_N + 1)); compgen -G "$RELAY/inbox/$l-*.txt" >/dev/null || IDLE_N=$((IDLE_N + 1)) ;;
     esac   # ended or never started: a lane nobody uses does not make the wake hurry
   done
@@ -3981,13 +4840,22 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          without touching the lanes (read-only; exit 1 when a check fails)
   cc-parallel conflicts [--now]          files two lanes have both changed, as the relay last saw them (--now:
                                          read git afresh); status, the wall and relay.log show them too
+  cc-parallel review [LANE | release LANE]   reviews of finished lane work (REVIEW=on: the relay starts them when a lane
+                                         runs done); LANE: review its commits now; release: let its next launch start
+  cc-parallel merge [add LANE | remove LANE | run]   the merge queue (MERGE_QUEUE=on): finished work lands on MERGE_TARGET
+                                         in order, rebased and tested (MERGE_TEST) in a worktree of its own (docs/REVIEW.md)
   cc-parallel plan [new GOAL|show|check|go CODE]   one goal split across lanes: plan it, list, show, check
                                          or queue a plan in
                                          $PLANS/CODE (docs/PLANS.md)
   cc-parallel budget [lift LANE | lift --plan CODE]   each lane's and plan's spend against its caps (read-only);
                                          lift a capped lane's caps until its next launch, or a plan's (docs/BUDGETS.md)
-  cc-parallel dash render|serve|url|token   the wall as a read-only web page (DASH=on: the relay keeps it up);
-                                         loopback by default, a LAN bind needs the token that "dash url" includes
+  cc-parallel report [CODE] [--days N] [--lane L] [--md]   what got done and what it cost: totals, by lane, model
+                                         and day, each task; or one plan's sprints against its budget (read-only)
+  cc-parallel hold [WHY] | release        hold every launch by hand, or lift that hold (HOLD_FILE is left alone)
+  cc-parallel pause LANE [WHY] | resume LANE   the relay sends that lane nothing new; its running session goes on
+  cc-parallel dash render|serve|url|token   the wall as a web page (DASH=on: the relay keeps it up); loopback by
+                                         default, a LAN bind needs the token that "dash url" includes;
+                                         DASH_CONTROLS=on adds pause/hold/lift buttons, token needed (docs/CONTROLS.md)
   cc-parallel send LANE FILE             relay: type "read FILE and follow it" into a lane's running session
   cc-parallel queue LANE FILE [MODEL] [MODE] [--exit|--after-done]   relay: launch FILE in a lane once it is free
                                          (--after-done: once the lane's current task runs "cc-parallel done")
@@ -4028,7 +4896,12 @@ case "$sub" in
   plan) cmd_plan "$@" ;;
   conflicts) cmd_conflicts "$@" ;;
   conflict-scan) conflict_scan ;;   # internal: what the relay runs every CONFLICT_EVERY polls
+  review) cmd_review "$@" ;;
+  merge) cmd_merge "$@" ;;
+  land-tick) landed_watch; review_tick; merge_tick ;;   # internal: what the relay runs for review and the merge queue (tests)
   budget) cmd_budget "$@" ;;
+  report) cmd_report "$@" ;;
+  pause|resume|hold|release) cmd_ctl "$sub" "$@" ;;
   doctor) cmd_doctor "$@" ;;
   dash) cmd_dash "$@" ;;
   done) cmd_done "$@" ;;
