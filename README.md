@@ -25,6 +25,19 @@ Lanes run Claude Code by default. A lane can run **OpenAI Codex CLI** or **Googl
 > Parallel is an independent project. It is not made, endorsed or supported by Anthropic. "Claude" and "Claude
 > Code" are Anthropic's trademarks.
 
+## Start in a minute
+
+```
+curl -fsSL https://raw.githubusercontent.com/tjag01/parallel/main/install.sh | sh
+```
+
+That installs `cc-parallel` into `~/.local/bin` (no sudo), from a pinned release whose SHA-256 it checks, and then
+runs `cc-parallel init`: it checks tmux, git and Claude Code and says how to install what is missing, asks for your
+repo, how many lanes and the weakest model any lane may run, writes the config, and offers a read-only demo task that
+looks around your repo and writes a short report. Then `cc-parallel wall` shows the lanes. Linux, macOS and Windows
+(inside WSL2). Want to read the script first? [install.sh](install.sh); the steps without it are under
+[Install](#install).
+
 ## What it does
 
 - **Lanes:** `cc-parallel init --lanes 8` creates one git worktree per lane. Use as many lanes as your machine and
@@ -119,6 +132,13 @@ Lanes run Claude Code by default. A lane can run **OpenAI Codex CLI** or **Googl
 You need bash 4+, tmux 3+, git, and Claude Code installed and signed in (`claude` on your PATH). Parallel runs on
 Linux, on macOS and on Windows inside WSL2, and CI runs its tests on all three on every push.
 
+The quickest way is the one-line installer above. It downloads `bin/cc-parallel` from the release tag it pins,
+refuses it unless its SHA-256 matches, and links it into `~/.local/bin`. It changes no shell start-up file and never
+replaces a `cc-parallel` it did not install. Its options, after `| sh -s --`: `--no-init`, `--prefix DIR`,
+`--version X --sha256 HEX` (another release), `--force` and `--uninstall`.
+
+To follow `main` instead, or to hack on Parallel, use a git checkout as below.
+
 ### Linux
 
 Install tmux and git with your package manager (on Debian and Ubuntu, `sudo apt install tmux git`), then:
@@ -170,10 +190,14 @@ details, including reading task files from your Windows Downloads folder and a W
 
 ### Updating
 
-To update later: `git -C ~/parallel pull`. To pin a release instead of following `main`:
+Installed with the one-line installer: run it again (add `-s -- --no-init`), and it replaces the old version. A git
+checkout: `git -C ~/parallel pull`. To pin a release instead of following `main`:
 `git -C ~/parallel checkout v0.2.8`.
 
 ## Quick start
+
+`cc-parallel init` on its own walks you through the setup. To do it in one line instead (`--yes` takes every
+default without asking, `--model-floor opus` keeps every lane on Opus, `--demo` starts the demo task):
 
 ```
 cc-parallel init --repo ~/projects/myapp --lanes 6
@@ -386,6 +410,15 @@ This runs an end-to-end check against a stub `claude` in a throwaway HOME and tm
 launch, send, the rejections, exit-then-launch, the hooks, `ON_CHANGE`, the hold file, the wake on lane events
 (with a stub `WAKE_CMD`), status, the walls and autostart (with stub `systemctl` and `launchctl`). Set `TMPDIR` to keep its files (and, when the path is short enough
 for a socket, its tmux sockets) out of `/tmp`.
+
+```
+bash tests/install-smoke.sh
+```
+
+This runs the one-line installer the way `curl | sh` does (the system's `sh`, from stdin) against a local stand-in
+for GitHub: the pinned release, the checksum refusal, another release, a `cc-parallel` it did not install, and
+uninstall. It also drives `cc-parallel init` with typed answers and runs its demo against a stub `claude`. It checks
+that `install.sh`'s pin matches `bin/cc-parallel` while their versions agree.
 
 ```
 bash tests/review-merge-smoke.sh
