@@ -85,7 +85,8 @@ rm -f "$S"/relay/inbox/C-*-relay.txt
 echo approve >"$HOME/verdict"; commit "$CL" c.txt "from c, fixed"; done_ C T2; tick
 check "the fix is reviewed again, as round 2" wait_for 'grep -q "REVIEW C: T2 .* approve (round 2" "$LOG"'
 tick; check "C lands, rebased onto B's landing" wait_for 'on_main c.txt "from c, fixed" && on_main b.txt "from b"'
-check "... and says it was rebased" grep -q "MERGE C: T2 .* landed: on main, rebased, tests passed" "$LOG"
+# The branch moves before the relay logs the landing, so on a slow machine the line can come a moment later.
+check "... and says it was rebased" wait_for 'grep -q "MERGE C: T2 .* landed: on main, rebased, tests passed" "$LOG"'
 
 # 4. A conflict: lane B changes shared.txt line 2 on its old base while C's landing changed it too. The queue does not
 # land it and sends it back to B.
