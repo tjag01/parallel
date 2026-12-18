@@ -145,6 +145,11 @@ check "the done marker it consumed is restored" wait_for "[ -e '$XDG_STATE_HOME/
 rm -f "$HOME/stuck-A"
 "$CCP" queue A t7.md opus task --after-done >/dev/null
 check "the re-queued follow-on starts without a second done" wait_for "grep -q 'T7 · lane A' '$HOME/claude-args-A' 2>/dev/null" 80
+# Markers whose launch file left the inbox some other way are swept out by the relay (every 12 polls).
+IB="$XDG_STATE_HOME/cc-parallel/relay/inbox"
+: >"$IB/.exit-sent-A-20261115T180921-launch.txt"; : >"$IB/.armed-B-20261115T180922-launch.txt"
+check "the relay sweeps markers whose launch file is gone" wait_for "[ ! -e '$IB/.exit-sent-A-20261115T180921-launch.txt' ] && [ ! -e '$IB/.armed-B-20261115T180922-launch.txt' ] && [ -e '$XDG_STATE_HOME/cc-parallel/relay/rejected/.armed-B-20261115T180922-launch.txt' ]" 40
+check "the sweep is logged" grep -q 'STALE .exit-sent-A-20261115T180921-launch.txt: its launch file A-20261115T180921-launch.txt is gone' "$RL"
 
 # A relay line whose file is gone says so, and names the send command.
 printf 'gone\n' >"$HOME/Downloads/r2.md"; s2="$(sha256 "$HOME/Downloads/r2.md" | cut -c1-8)"; rm -f "$HOME/Downloads/r2.md"

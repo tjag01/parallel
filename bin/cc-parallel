@@ -868,6 +868,18 @@ lane_state() { # LANE -> its state word. A session `up` resumed before 0.2.36 ha
      && [ $(( $(date +%s) - ts )) -ge 120 ]; then st=resumed; fi
   printf '%s' "$st"
 }
+ssh_why() { # FILE holding ssh's stderr -> why it failed, in words a person can act on
+  local e; e="$(grep -v '^[[:space:]]*$' "$1" 2>/dev/null | tail -n 3)"
+  case "$e" in
+    *"No route to host"*|*"Network is unreachable"*|*"Host is down"*) echo "the host does not answer on the network (asleep, off, or a new address? check HostName in ~/.ssh/config)" ;;
+    *"timed out"*) echo "the connection timed out (host asleep or off, or a firewall in the way)" ;;
+    *"Connection refused"*) echo "the host answers but nothing listens for ssh (Remote Login off on a Mac?)" ;;
+    *"Could not resolve"*|*"Name or service not known"*|*"nodename nor servname"*) echo "its name does not resolve (check HostName in ~/.ssh/config)" ;;
+    *"Host key verification failed"*|*"REMOTE HOST IDENTIFICATION HAS CHANGED"*) echo "its host key is unknown or changed (ssh to it once by hand to check and accept it)" ;;
+    *"Permission denied"*) echo "it refused the key (BatchMode needs a key the host accepts; ssh-copy-id it)" ;;
+    *) echo "ssh failed (BatchMode: it needs a key and a known host key)${e:+: ${e##*$'\n'}}" ;;
+  esac
+}
 # lane_look: sets look_key (working|waiting|stop|done|ended), look_col, look_word, look_mark, look_lab, look_time.
 lane_look() {
   local l="$1" st="" since el
@@ -2389,13 +2401,13 @@ cmd_doctor() {
   [ "$hooked" -gt 0 ] && d_ok "$hooked lane(s) run Claude Code with cc-parallel's hooks"
 
   # Remote lanes (docs/REMOTE.md): each host and each lane's directory there. Read-only: nothing is installed.
-  local rh out rr rsha lsha
+  local rh out rr rsha lsha sshe; sshe="$(mktemp "${TMPDIR:-/tmp}/ccp-doctor-ssh.XXXXXX")"
   while read -r rh; do
     # shellcheck disable=SC2016  # for the host's sh
     out="$(rsh "$rh" 'for t in bash tmux git tar cksum; do command -v "$t" >/dev/null 2>&1 || printf "no-%s " "$t"; done
       printf "bash=%s " "$(bash -c '"'"'echo ${BASH_VERSINFO[0]}'"'"' 2>/dev/null)"; for b in /opt/homebrew/bin/bash /usr/local/bin/bash; do [ -x "$b" ] && printf "brewbash "; done
-      command -v '"$(shq "$REMOTE_CLAUDE_BIN")"' >/dev/null 2>&1 || printf "no-claude "' 2>/dev/null)"
-    if [ $? = 255 ]; then d_fail "host $rh: ssh cannot reach it (BatchMode: it needs a key and a known host key)"; continue; fi
+      command -v '"$(shq "$REMOTE_CLAUDE_BIN")"' >/dev/null 2>&1 || printf "no-claude "' 2>"$sshe")"
+    if [ $? = 255 ]; then d_fail "host $rh: ssh cannot reach it: $(ssh_why "$sshe")"; continue; fi
     d_ok "host $rh: reachable over ssh"
     local miss="" x; for x in bash tmux git tar cksum claude; do case " $out" in *" no-$x "*) miss="$miss $x" ;; esac; done
     [ -z "$miss" ] && d_ok "host $rh: bash, tmux, git, tar, cksum and $REMOTE_CLAUDE_BIN are there" || d_fail "host $rh: missing:$miss"
@@ -2411,6 +2423,7 @@ cmd_doctor() {
     done
     host_is_down "$rh" && d_warn "host $rh: the relay last found it down"
   done < <(remote_hosts)
+  rm -f -- "$sshe"
 
   # The inbox.
   local p f st8 old
@@ -2419,7 +2432,10 @@ cmd_doctor() {
     case "$f" in
       .new-*) old="$(mtime "$p")"; [ -n "$old" ] && [ $(( now_s - old )) -gt 60 ] && d_warn "inbox: $f was left half made by an interrupted send or queue (safe to remove)" ;;
       .armed-*|.exit-sent-*) st8="${f#.armed-}"; st8="${st8#.exit-sent-}"
-                               [ -e "$RELAY/inbox/$st8" ] || d_warn "inbox: marker $f has no launch file left (a stale .armed-* holds that lane's follow-ons)" ;;
+                               if [ ! -e "$RELAY/inbox/$st8" ]; then
+                                 case "$f" in .armed-*) d_warn "inbox: marker $f has no launch file left: it holds lane ${st8%%-*}'s follow-ons until the relay sweeps it (every 12 polls)" ;;
+                                   *) d_warn "inbox: marker $f has no launch file left (harmless; the relay sweeps it every 12 polls)" ;; esac
+                               fi ;;
       *.txt) [[ $f =~ ^[A-Za-z0-9]+-[0-9]{8}T[0-9]{6}(-[0-9]{2})?-(relay|launch)\.txt$ ]] || { d_warn "inbox: $f is not a name the relay takes (it will be rejected)"; continue; }
              old="$(mtime "$p")"
              if [ -n "$old" ] && [ $(( now_s - old )) -gt 3600 ]; then
@@ -2867,16 +2883,33 @@ cmd_relay() {
   # Out of the inbox for good: a name already taken in sent/ or rejected/ gets a suffix rather than leaving the file
   # in the inbox, where it would be handled (and typed) again on every poll.
   file_away() { local to="$RELAY/$2/$1"; [ -e "$to" ] && to="$to.$(date +%s).$$.$RANDOM"; mv -n -- "$RELAY/inbox/$1" "$to"; }
-  reject() { log "REJECT $1: $2"; unset "HELD[$1]" "HELD_WARNED[$1]"; file_away "$1" rejected
-    # A launch rejected after it was armed or sent /exit leaves its markers behind. Move them too, or a stale
-    # .armed-* would hold every later follow-on for the lane ("another follow-on is starting") for good. The
-    # done marker it consumed goes back, so a re-queued --after-done can start without a second `done`.
-    local m l="${1%%-*}"
-    for m in exit-sent armed; do [ -e "$RELAY/inbox/.$m-$1" ] && mv -f -- "$RELAY/inbox/.$m-$1" "$RELAY/rejected/.$m-$1"; done
-    if [ -e "$RELAY/rejected/.armed-$1" ] && [ -e "$STATUS/$l.done.used" ] && [ ! -e "$STATUS/$l.done" ]; then
-      mv -f -- "$STATUS/$l.done.used" "$STATUS/$l.done"; log "DONE $l: restored, $1 was rejected after it was armed"
+  reject() { log "REJECT $1: $2"; unset "HELD[$1]" "HELD_WARNED[$1]"; file_away "$1" rejected; markers_away "$1" "was rejected"; }
+  # A launch rejected after it was armed or sent /exit leaves its markers behind. Move them too, or a stale
+  # .armed-* would hold every later follow-on for the lane ("another follow-on is starting") for good. The
+  # done marker it consumed goes back, so a re-queued --after-done can start without a second `done`.
+  markers_away() { # INBOX-NAME WHY
+    local m l="${1%%-*}" armed=""
+    [ -e "$RELAY/inbox/.armed-$1" ] && armed=1
+    for m in exit-sent armed; do
+      if [ -e "$RELAY/inbox/.$m-$1" ]; then
+        if [ -e "$RELAY/rejected/.$m-$1" ]; then mv -f -- "$RELAY/inbox/.$m-$1" "$RELAY/rejected/.$m-$1.$(date +%s).$$"
+        else mv -f -- "$RELAY/inbox/.$m-$1" "$RELAY/rejected/.$m-$1"; fi
+      fi
+    done
+    if [ -n "$armed" ] && [ -e "$STATUS/$l.done.used" ] && [ ! -e "$STATUS/$l.done" ]; then
+      mv -f -- "$STATUS/$l.done.used" "$STATUS/$l.done"; log "DONE $l: restored, $1 $2 after it was armed"
     fi
     return 0; }
+  # Markers whose launch file left the inbox some other way (removed by hand, or by a relay before 0.2.11 that did not
+  # move them on a reject) are swept out now and then, so none lingers to hold or confuse a later launch.
+  marker_sweep() {
+    local p f
+    for p in "$RELAY"/inbox/.armed-* "$RELAY"/inbox/.exit-sent-*; do
+      [ -e "$p" ] || continue; f="${p##*/}"; f="${f#.armed-}"; f="${f#.exit-sent-}"
+      [ -e "$RELAY/inbox/$f" ] && continue
+      log "STALE ${p##*/}: its launch file $f is gone; moved to rejected/"; markers_away "$f" "left the inbox"
+    done
+  }
   # The file was checked at queue time; the relay checks it again before every attempt, so a file rewritten or
   # removed while its launch is held is refused, never run as a text nobody queued. Say which, and how to re-queue.
   stale() { # inbox-file prompt-file queued-sha8 re-queue-command
@@ -3200,6 +3233,7 @@ cmd_relay() {
     watch_states
     api_resume
     [ $((n % 12)) -eq 5 ] && lock_watch
+    [ $((n % 12)) -eq 7 ] && marker_sweep
     if [ -n "$HOLD_FILE" ] || pressure_on; then   # logged once per change; not passed to ON_CHANGE (that hook is per lane)
       if machine_hold; then ms="HOLD${HOLD_WHY:+: $HOLD_WHY}"; else ms=FREE; fi
       [ "$ms" = "${MS:-}" ] || { log "MACHINE $ms${PRESSURE_SEEN:+ · $(machine_seen)}"; MS="$ms"; }
