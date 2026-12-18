@@ -2,6 +2,28 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.43 (18 Dec 2026)
+
+Parallel from your phone. See [docs/PHONE.md](docs/PHONE.md).
+
+- **The dash on a phone.** A **Needs you** box at the top: lanes stopped, waiting for you, capped, paused or held at
+  their gate, and holds on launches, each with its button when `DASH_CONTROLS=on`. A sticky header, one column of
+  lanes, 44 px buttons on touch screens, room for the notch and the badge, a theme colour, add-to-home-screen.
+- **ntfy notifications.** `NTFY_URL` (and `NTFY_TOKEN_FILE`): the relay sends what needs you (`NTFY_EVENTS`: stop,
+  waiting for two minutes, capped, a launch held `NTFY_HELD_MIN`, a hand hold, review changes or errors, merge
+  conflicts or failures; also merged, approved, machine, paused, gate). Once each, kept across relay restarts, at most
+  four a poll. The token goes in a private header file, never on a command line or in the log; the log names the host,
+  never the topic. Needs `curl`.
+- **Buttons on a notification.** With `DASH_CONTROLS=on` and a dash the phone reaches (`DASH_BIND`, or
+  `NTFY_DASH_URL` for a tunnel): Pause, Lift caps, Release launches, Let next task start. Each is a one-use link,
+  `<dash>/act/<144 random bits>`, good for `NTFY_ACTION_TTL` (an hour); the dash's server claims it, checks it like a
+  dash button and writes the same request for the relay. The dash token never goes to ntfy. A second tap, a late one
+  or a made-up one gets `410`. `cc-parallel ntfy [test | revoke]`; `status` and `doctor` lines.
+- **A sixth control, `ungate`.** "Let next task start" on the dash and in notifications: what
+  `cc-parallel review release LANE` does.
+- A notification ntfy could not take is sent again once the server answers (after a minute), not dropped.
+- Tests: `tests/phone-smoke.sh` (40 checks); CI runs it on Linux and macOS.
+
 ## 0.2.42 (18 Dec 2026)
 
 GitHub issues as tasks. Off by default. See [docs/ISSUES.md](docs/ISSUES.md).

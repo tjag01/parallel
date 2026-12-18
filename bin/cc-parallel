@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.42"
+VERSION="0.2.43"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -279,6 +279,16 @@ DASH_EVERY=30                      # the relay rewrites the page every N seconds
 DASH_REFRESH=15                    # the page reloads itself every N seconds
 DASH_CONTROLS="off"                # on: the page gets buttons (pause/resume a lane, hold/release launches, lift a lane's
                                    # caps). They need the token even on loopback, and go to the relay as requests
+# Your phone (docs/PHONE.md): ntfy notifications when something needs you, with buttons that go through the relay.
+NTFY_URL=""                        # the ntfy topic's url, e.g. https://ntfy.sh/<a long random topic>; empty: no notifications
+NTFY_TOKEN_FILE=""                 # a file holding an ntfy access token (sent as a header, never on a command line); empty: none
+NTFY_EVENTS="stop waiting capped held hold review merge"   # what notifies you; also: merged approved machine
+NTFY_HELD_MIN=10                   # held: a launch has waited this many minutes in the inbox
+NTFY_ACTIONS="on"                  # on, with DASH_CONTROLS=on: buttons on the notification (pause, release, lift, let the
+                                   # next task start); each is a one-use link to the dash, good for NTFY_ACTION_TTL
+NTFY_ACTION_TTL=3600               # seconds a notification's button works (once)
+NTFY_DASH_URL=""                   # the dash as your phone reaches it (e.g. http://laptop.tailnet:8765/); empty: dash url's
+NTFY_DETAIL="label"                # label: the task's status-line label goes in the text; short: lane and state only
 # Agents (docs/AGENTS.md). A lane runs Claude Code unless AGENT, or AGENT_<lane> for one lane, names another adapter.
 AGENT="claude"                     # claude | codex | gemini | one you define in this config
 AGENT_IDLE_SECS=45                 # an agent whose state is read from its pane is idle once the pane is still this long
@@ -1150,7 +1160,7 @@ paused_why() { # lane -> "from the dash 5m ago: why"
 ctl_apply() { # ACTION LANE SOURCE [WHY]: do one control and log it; prints what it did. 1 (and why) when it cannot.
   local a="$1" l="$2" src="$3" w; w="$(ctl_why "${4:-}")"
   case "$a" in
-    pause|resume|lift) is_lane "$l" || { echo "no lane '$l'"; return 1; } ;;
+    pause|resume|lift|ungate) is_lane "$l" || { echo "no lane '$l'"; return 1; } ;;
     hold|release) [ -z "$l" ] || { echo "$a takes no lane"; return 1; } ;;
     *) echo "no control '$a'"; return 1 ;;
   esac
@@ -1170,6 +1180,8 @@ ctl_apply() { # ACTION LANE SOURCE [WHY]: do one control and log it; prints what
       HOLD_WHY=""; file_hold && echo "  (HOLD_FILE still holds: $HOLD_WHY)"; return 0 ;;
     lift) ( cmd_budget lift "$l" ) >/dev/null 2>&1 || { echo "lane $l: lift failed"; return 1; }
       blog "CONTROL lift $l (from the $src)"; echo "lane $l: caps lifted until its next launch" ;;
+    ungate) if [ ! -f "$STATUS/$l.gate" ]; then echo "lane $l: no gate"; return 0; fi   # as cc-parallel review release
+      gate_clear "$l" "from the $src"; blog "CONTROL ungate $l (from the $src)"; echo "lane $l: gate released; a launch queued --after-done can start" ;;
   esac
 }
 cmd_ctl() { # pause|resume|hold|release from the command line
@@ -2960,6 +2972,7 @@ cmd_status() {
     [ -n "$pa" ] && printf ', page written %s ago' "$(age_str $(( now_s - pa )))"
     dash_ctl_on && printf '; controls on (token needed to use them)'; echo
   else echo "dash:   off (DASH=on shows the wall as a read-only web page)"; fi
+  ntfy_status
   if [ -z "$WAKE_CMD" ]; then echo "wake:   off (WAKE_CMD is empty)"; return 0; fi
   local pend=0 quiet=0 _t _l nm _p bp
   if [ -s "$WAKE/pending" ]; then
@@ -3283,6 +3296,7 @@ cmd_doctor() {
     elif [ $(( now_s - pa )) -gt $(( DASH_EVERY * 4 + 60 )) ]; then d_warn "the dash page is $(age_str $(( now_s - pa ))) old"
     else d_ok "the dash page was written $(age_str $(( now_s - pa ))) ago"; fi
   fi
+  ntfy_doctor
 
   echo; echo "doctor: $nok ok, $nwarn warning(s), $nfail failure(s)"
   [ "$nfail" -eq 0 ]
@@ -3349,6 +3363,48 @@ dash_card() { # lane now -> one lane's card in $card (and lane_look's look_* for
     "$look_key" "$(h "$l")" "$mark" "$(h "$look_word")" "${age:+ <span class=\"dim\">for $(h "$age")</span>}" \
     "$([ "$look_lab" = - ] || h "$look_lab")" "$([ "$look_time" = - ] && echo "no task yet" || echo "on this task $(h "$look_time")")" "$tags" "$ctl"
 }
+# needs_list: what waits on a person now, one line each: KIND<TAB>LANE<TAB>KEY<TAB>TEXT (LANE is "-" for none). KEY
+# changes when the thing happens again (a newer STOP file, a new wait, a new cap), so ntfy sends each one once. Kinds:
+#   stop waiting capped paused gate hold machine held. The dash's "Needs you" box and ntfy_tick both read it.
+needs_list() {
+  local l st ts lab m e cnt=0 old="" oldf="" f p why
+  for l in $LANES; do
+    lab=""; if [ -z "${NEEDS_SHORT:-}" ] && [ -f "$STATUS/$l.label" ]; then lab="$(<"$STATUS/$l.label")"; lab="${lab//#/}"; [ "$lab" = - ] && lab=""; fi
+    st="" ts=""; [ -f "$STATUS/$l" ] && read -r st ts _ <"$STATUS/$l"
+    if [ "$st" != working ] && [ ! -f "$STATUS/$l.done" ] && lane_stopped "$l"; then
+      m="$(stop_after "$l" 0)"; printf 'stop\t%s\tstop:%s:%s\tlane %s stopped: it needs a ruling%s\n' "$l" "$l" "$m" "$l" "${lab:+ ($lab)}"
+    elif [ "$st" = waiting ]; then
+      printf 'waiting\t%s\twaiting:%s:%s\tlane %s is waiting for you%s\n' "$l" "$l" "$ts" "$l" "${lab:+ ($lab)}"
+    fi
+    if budget_capped "$l"; then e=""; read -r e _ <"$STATUS/$l.capped"
+      printf 'capped\t%s\tcapped:%s:%s\tlane %s is capped: %s\n' "$l" "$l" "$e" "$l" "$(capped_why "$l")"; fi
+    if lane_paused "$l"; then e=""; read -r e _ <"$STATUS/$l.paused"
+      printf 'paused\t%s\tpaused:%s:%s\tlane %s is paused %s\n' "$l" "$l" "$e" "$l" "$(paused_why "$l")"; fi
+    if gate_holds "$l"; then printf 'gate\t%s\tgate:%s:%s\t%s\n' "$l" "$l" "$(cksum <"$STATUS/$l.gate" | cut -d' ' -f1)" "$GATE_WHY"; fi
+  done
+  if hand_hold; then e=""; read -r e _ <"$HAND_HOLD"; printf 'hold\t-\thold:%s\tlaunches are %s\n' "$e" "$HOLD_WHY"
+  elif { [ -n "$HOLD_FILE" ] || pressure_on; } && machine_hold; then printf 'machine\t-\tmachine:held\tlaunches wait: %s\n' "$HOLD_WHY"; fi
+  for p in "$RELAY"/inbox/*-launch.txt; do   # the oldest launch the relay has held, once it has waited NTFY_HELD_MIN
+    [ -e "$p" ] || continue; cnt=$((cnt + 1)); m="$(mtime "$p")" || continue
+    { [ -z "$old" ] || [ "$m" -lt "$old" ]; } && { old="$m"; oldf="$(basename -- "$p")"; }
+  done
+  if [ -n "$oldf" ] && [[ ${NTFY_HELD_MIN:-10} =~ ^[0-9]+$ ]] && [ $(( $(date +%s) - old )) -ge $(( ${NTFY_HELD_MIN:-10} * 60 )) ]; then
+    why="$(held_why "$oldf")"
+    [ -n "$why" ] && printf 'held\t%s\theld:%s\t%s launch(es) waiting, the oldest for %s: %s\n' "${oldf%%-*}" "$oldf" "$cnt" "$(age_str $(( $(date +%s) - old )))" "${why#* }"
+  fi
+  return 0
+}
+need_btns() { # KIND LANE -> the dash's buttons for one "Needs you" line (the same controls ntfy's buttons send)
+  case "$1" in
+    stop|waiting) lane_paused "$2" || dash_btn pause "$2" "Pause $2" ;;
+    capped) case "$(capped_scope "$2")" in plan:*) ;; *) dash_btn lift "$2" "Lift caps" warn ;; esac ;;
+    paused) dash_btn resume "$2" "Resume $2" ;;
+    gate) dash_btn ungate "$2" "Let next task start" warn ;;
+    hold) dash_btn release "" "Release launches" warn ;;
+    held) hand_hold && dash_btn release "" "Release launches" warn ;;
+  esac
+  return 0
+}
 dash_page() { # the page, on stdout
   local now_s l n=0 working=0 waiting=0 stop=0 dn=0 cards="" card=""; now_s="$(date +%s)"
   for l in $LANES; do
@@ -3363,9 +3419,14 @@ dash_page() { # the page, on stdout
   cat <<EOF
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta http-equiv="refresh" content="${DASH_REFRESH}">
 <meta name="robots" content="noindex">
+<meta name="format-detection" content="telephone=no">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Parallel">
+<meta name="theme-color" content="#f6f6f4" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1b1b1a" media="(prefers-color-scheme: dark)">
 <title>Parallel · $(h "$SESSION")$([ "$stop" -gt 0 ] && echo " · $stop STOP")</title>
 <style>
 :root { color-scheme: light dark; --bg: #f6f6f4; --fg: #1d1d1b; --dim: #6b6b66; --card: #ffffff; --line: #deded8;
@@ -3396,10 +3457,33 @@ footer { margin-top: 22px; margin-bottom: 40px; font-size: 12px; }
 .flag { color: var(--waiting); font-weight: 600; } .ctl { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; } form { margin: 0; display: inline; }
 button { font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); cursor: pointer; }
 button.warn { border-color: var(--waiting); color: var(--waiting); } .note { border-left: 4px solid var(--done); padding-left: 8px; margin-top: 10px; }
+.needs li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; border-left: 4px solid var(--k, var(--waiting)); padding-left: 8px; }
+.needs li p { flex: 1 1 220px; overflow-wrap: anywhere; } .needs .k-stop { --k: var(--stop); } .needs .k-hold, .needs .k-machine, .needs .k-held { --k: var(--done); }
+.needs .ok { border: 0; padding: 0; }
+/* a phone: room for a thumb, the notch and the badge; the header stays in view while you scroll */
+body { padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) calc(48px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
+.badge { padding-bottom: calc(4px + env(safe-area-inset-bottom)); }
+@media (pointer: coarse) { button { min-height: 44px; padding: 8px 16px; font-size: 15px; } .ctl { gap: 8px; } }
+@media (max-width: 600px) {
+  body { padding-left: max(10px, env(safe-area-inset-left)); padding-right: max(10px, env(safe-area-inset-right)); font-size: 16px; }
+  header { position: sticky; top: 0; z-index: 1; background: var(--bg); margin: -10px -10px 0; padding: 10px; border-bottom: 1px solid var(--line); }
+  .lanes { grid-template-columns: 1fr; gap: 6px; } .lane { padding: 8px; } h2 { margin-top: 18px; }
+  .ctl form, .needs form { flex: 1 1 auto; } .ctl button, .needs button { width: 100%; }
+  pre { font-size: 11px; }
+}
 </style></head><body>
 <header><h1>PARALLEL <span>$(h "$SESSION")</span></h1>
 <p class="sum">$sum</p></header>
 <!--STALE--><!--CTLNOTE-->
+EOF
+  local nk nl ntxt nn=0 needs=""
+  while IFS=$'\t' read -r nk nl _ ntxt; do
+    [ -n "$nk" ] || continue; nn=$((nn + 1))
+    needs+="<li class=\"k-$nk\"><p>$(h "$ntxt")</p>$(dash_ctl_on && need_btns "$nk" "$nl")</li>"$'\n'
+  done < <(needs_list 2>/dev/null)
+  if [ "$nn" -gt 0 ]; then printf '<h2>Needs you · %s</h2><ul class="box needs">\n%s</ul>\n' "$nn" "$needs"
+  else echo '<h2>Needs you</h2><ul class="box needs"><li class="ok good">nothing: no lane is stopped, waiting, capped or held</li></ul>'; fi
+  cat <<EOF
 <h2>Lanes</h2>
 <ul class="lanes">
 ${cards}</ul>
@@ -3490,9 +3574,10 @@ d, bind, port, tokf, stale = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.arg
 ctl_on = len(sys.argv) > 7 and sys.argv[6] == "on"
 lanes = set(sys.argv[7].split()) if ctl_on else set()
 cdir = sys.argv[8] if ctl_on else ""
+adir = sys.argv[9] if ctl_on and len(sys.argv) > 9 else ""   # ntfy buttons: one-use names, each one control (docs/PHONE.md)
 local = bind.startswith("127.") or bind in ("localhost", "::1")
 CK = "ccp_dash_%d" % port   # a cookie is not kept per port: two sessions on one machine would share one name
-ACTIONS = {"pause": True, "resume": True, "lift": True, "hold": False, "release": False}   # does it take a lane?
+ACTIONS = {"pause": True, "resume": True, "lift": True, "ungate": True, "hold": False, "release": False}   # does it take a lane?
 def token():
     try:
         with open(tokf) as f: t = f.readline().strip()
@@ -3551,8 +3636,36 @@ class H(http.server.BaseHTTPRequestHandler):
             if ctl_on: body = body.replace(b"<!--CTLNOTE-->", b"<p class=\"note dim\">Controls are on: open the address that <code>cc-parallel dash url</code> prints, once, to use them here.</p>", 1)
         self.send(200, body, "text/html; charset=utf-8")
     do_HEAD = do_GET
+    def put(self, a, lane):   # one request for the relay, written whole then moved in; False when it could not be
+        try:
+            os.makedirs(cdir, exist_ok=True)
+            name = "%d-%d-%s" % (time.time_ns(), os.getpid(), os.urandom(4).hex())
+            tmp = os.path.join(cdir, "." + name)
+            with open(tmp, "w") as w: w.write((a + " " + lane).strip() + "\n")
+            os.rename(tmp, os.path.join(cdir, name + ".req"))
+            return True
+        except OSError: return False
+    def act(self, k):   # an ntfy button: its name is the only key, good once and until it expires; no cookie, no origin
+        if not self.host_ok(): return self.send(403, b"forbidden\n")
+        if not adir or not re.fullmatch(r"[0-9a-f]{36}", k): return self.send(404, b"not found\n")
+        p = os.path.join(adir, k); q = os.path.join(adir, ".taken-" + k + "-" + os.urandom(4).hex())
+        try: os.rename(p, q)   # claimed: a second tap, even at the same moment, finds nothing
+        except OSError: return self.send(410, b"cc-parallel: this button was used already, or has expired\n")
+        try:
+            with open(q) as f: parts = f.readline().split()
+        except OSError: parts = []
+        try: os.unlink(q)
+        except OSError: pass
+        if len(parts) != 3 or not parts[2].isdigit() or int(parts[2]) < time.time():
+            return self.send(410, b"cc-parallel: this button has expired\n")
+        a, lane = parts[0], ("" if parts[1] == "-" else parts[1])
+        if a not in ACTIONS or ACTIONS[a] != bool(lane) or (lane and lane not in lanes): return self.send(400, b"no such control\n")
+        if pending() >= 20: return self.send(429, b"too many requests waiting for the relay\n")
+        if not self.put(a, lane): return self.send(500, b"cc-parallel dash: could not write the request\n")
+        self.send(202, ("sent to the relay: %s%s\n" % (a, " " + lane if lane else "")).encode())
     def do_POST(self):
         u = urllib.parse.urlsplit(self.path)
+        if ctl_on and u.path.startswith("/act/"): return self.act(u.path[5:])
         if not ctl_on or u.path != "/control": return self.send(405, b"read-only\n", extra=[("Allow", "GET, HEAD")])
         if not self.host_ok(): return self.send(403, b"forbidden\n")
         origin = self.headers.get("Origin")
@@ -3569,13 +3682,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if a not in ACTIONS: return self.send(400, b"no such control\n")
         if ACTIONS[a] != bool(lane) or (lane and lane not in lanes): return self.send(400, b"bad lane\n")
         if pending() >= 20: return self.send(429, b"too many requests waiting for the relay\n")
-        try:
-            os.makedirs(cdir, exist_ok=True)
-            name = "%d-%d-%s" % (time.time_ns(), os.getpid(), os.urandom(4).hex())
-            tmp = os.path.join(cdir, "." + name)
-            with open(tmp, "w") as w: w.write((a + " " + lane).strip() + "\n")
-            os.rename(tmp, os.path.join(cdir, name + ".req"))
-        except OSError: return self.send(500, b"cc-parallel dash: could not write the request\n")
+        if not self.put(a, lane): return self.send(500, b"cc-parallel dash: could not write the request\n")
         if how == "bearer": return self.send(202, b"sent to the relay\n")
         self.send(303, extra=[("Location", "/")])
     do_PUT = do_DELETE = do_PATCH = do_OPTIONS = lambda self: self.send(405, b"no\n", extra=[("Allow", "GET, HEAD" + (", POST" if ctl_on else ""))])
@@ -3606,7 +3713,7 @@ dash_serve() {
   mkdir -p "$DASH_DIR"; [ -f "$DASH_DIR/index.html" ] || dash_render
   local stale=$(( DASH_EVERY * 4 )); [ "$stale" -ge 180 ] || stale=180
   exec python3 -I -c "$DASH_PY" "$DASH_DIR" "$DASH_BIND" "$DASH_PORT" "$(dash_token_file)" "$stale" \
-    "$(dash_ctl_on && echo on || echo off)" "$LANES" "$CTL_DIR"
+    "$(dash_ctl_on && echo on || echo off)" "$LANES" "$CTL_DIR" "$NTFY_DIR/act"
 }
 cmd_dash() {
   local sub="${1:-}"; shift || true
@@ -3623,6 +3730,166 @@ cmd_dash() {
     token) dash_token_make "$@" || die "dash: could not write $(dash_token_file)"
       echo "token in $(dash_token_file)$([ "${1:-}" = --new ] && echo " (new: a running server reads it on the next request; open cc-parallel dash url again)")" ;;
     *) die "dash: usage: cc-parallel dash render | serve | url | token [--new]" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# ntfy: your phone hears when something needs you (docs/PHONE.md). With NTFY_URL set, the relay reads needs_list each
+# poll and sends each new line whose kind is in NTFY_EVENTS once (by its KEY), and review and merge outcomes as they
+# happen. With DASH_CONTROLS=on and NTFY_ACTIONS=on a notification carries buttons. Each is a one-use link: a random
+# name in $NTFY_DIR/act naming one control and when it expires (NTFY_ACTION_TTL). The dash's server turns it into the
+# same checked request a dash button writes, and the relay applies it on its next poll. The dash token never goes to
+# ntfy, and no button types into a lane, launches anything or edits a file.
+#   ntfy            what is set up and what was last sent
+#   ntfy test       send one test notification now (no button that changes anything)
+#   ntfy revoke     every button already sent stops working
+# ---------------------------------------------------------------------------------------------------------------
+NTFY_DIR="$STATE_DIR/ntfy"
+ntfy_on() { [ -n "$NTFY_URL" ]; }
+ntfy_wants() { [[ " $NTFY_EVENTS " == *" $1 "* ]]; }
+ntfy_host() { local u="${NTFY_URL#*://}"; u="${u%%/*}"; printf '%s' "${u##*@}"; }   # for status and the log: the host, never the topic
+ntfy_base() { # the dash as the phone reaches it, without the last /; nothing when a phone cannot reach it
+  if [ -n "$NTFY_DASH_URL" ]; then printf '%s' "${NTFY_DASH_URL%/}"; return 0; fi
+  if dash_on && ! dash_local; then local u; u="$(dash_url)"; printf '%s' "${u%/}"; fi
+  return 0
+}
+ntfy_btns_on() { on_val "$NTFY_ACTIONS" && dash_ctl_on && [ -n "$(ntfy_base)" ]; }
+ntfy_dir() { (umask 077; mkdir -p "$NTFY_DIR/act" "$NTFY_DIR/out") && chmod 700 "$NTFY_DIR" "$NTFY_DIR/act" "$NTFY_DIR/out" 2>/dev/null; }
+ntfy_mint() { # ACTION LANE -> a one-use button's name; its file in $NTFY_DIR/act holds "ACTION LANE|- EXPIRES"
+  local k; k="$(od -An -N18 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"; [ "${#k}" -eq 36 ] || return 1
+  ntfy_dir || return 1
+  (umask 077; printf '%s %s %s\n' "$1" "${2:--}" "$(( $(date +%s) + NTFY_ACTION_TTL ))" >"$NTFY_DIR/act/.$k") \
+    && mv -f -- "$NTFY_DIR/act/.$k" "$NTFY_DIR/act/$k" || return 1
+  printf '%s' "$k"
+}
+ntfy_post() { # KIND TITLE TEXT PRIORITY TAGS ACTIONS: the request itself. The token goes in a header file only this
+  # user can read (never on a command line), the text on stdin. Logs the kind and the http code, never the url or topic.
+  local hf code base; base="$(ntfy_base)"; ntfy_dir || return 1
+  hf="$NTFY_DIR/out/h.$BASHPID.$RANDOM"
+  (umask 077
+   { printf 'Title: %s\nPriority: %s\n' "$2" "$4"; [ -z "$5" ] || printf 'Tags: %s\n' "$5"; [ -z "$6" ] || printf 'Actions: %s\n' "$6"
+     [ -z "$base" ] || printf 'Click: %s/\n' "$base"
+     if [ -n "$NTFY_TOKEN_FILE" ] && [ -s "$NTFY_TOKEN_FILE" ]; then printf 'Authorization: Bearer %s\n' "$(first_line "$NTFY_TOKEN_FILE" | tr -d ' \r\n')"; fi
+   } >"$hf") || return 1
+  code="$(printf '%s' "$3" | curl -s -m 15 -o /dev/null -w '%{http_code}' -H @"$hf" --data-binary @- -- "$NTFY_URL" 2>/dev/null)"
+  rm -f -- "$hf"
+  if [[ $code =~ ^2[0-9][0-9]$ ]]; then blog "NTFY $1: sent to $(ntfy_host)"; date +%s >"$NTFY_DIR/last"; return 0; fi
+  blog "NTFY $1: not sent to $(ntfy_host) (http ${code:-none}; cc-parallel ntfy test)"
+  # ntfy_tick sends it again once the server has had a minute: its key comes off the sent list
+  [ -z "${NTFY_KEY:-}" ] || printf '%s\n' "$NTFY_KEY" >>"$NTFY_DIR/failed"; date +%s >"$NTFY_DIR/fail_at"; return 1
+}
+ntfy_send() { # KIND TITLE TEXT PRIORITY TAGS [BUTTON...]: one notification, sent in the background. BUTTON is
+  # "view:Label" (opens the dash) or "ctl:ACTION:LANE:Label" (a one-use control); at most three, as ntfy allows.
+  local kind="$1" title="$2" text="$3" prio="$4" tags="$5" b a lane lab k acts="" base n=0; shift 5
+  base="$(ntfy_base)"
+  for b in "$@"; do
+    [ "$n" -lt 3 ] || break
+    case "$b" in
+      view:*) [ -n "$base" ] || continue; acts+="${acts:+; }view, ${b#view:}, $base/"; n=$((n + 1)) ;;
+      ctl:*) ntfy_btns_on || continue; IFS=: read -r _ a lane lab <<<"$b"; k="$(ntfy_mint "$a" "$lane")" || continue
+             acts+="${acts:+; }http, $lab, $base/act/$k, method=POST, clear=true"; n=$((n + 1)) ;;
+    esac
+  done
+  title="${title//[^A-Za-z0-9 .,:()\/+_#-]/}"   # a header: plain ASCII, one line
+  if [ -n "${NTFY_FG:-}" ]; then ntfy_post "$kind" "$title" "$text" "$prio" "$tags" "$acts"
+  else ( ntfy_post "$kind" "$title" "$text" "$prio" "$tags" "$acts" ) >/dev/null 2>&1 & fi
+}
+ntfy_need() { # KIND LANE TEXT: a needs_list line as a notification, with the buttons that fit it
+  local k="$1" l="$2" t="$3"
+  case "$k" in
+    stop) ntfy_send stop "Parallel: lane $l stopped" "$t" high rotating_light "view:Open dash" "ctl:pause:$l:Pause $l" ;;
+    waiting) ntfy_send waiting "Parallel: lane $l is waiting" "$t" default hourglass "view:Open dash" "ctl:pause:$l:Pause $l" ;;
+    capped) case "$(capped_scope "$l")" in plan:*) ntfy_send capped "Parallel: lane $l capped" "$t (cc-parallel budget lift --plan ${l})" high money_with_wings "view:Open dash" ;;
+              *) ntfy_send capped "Parallel: lane $l capped" "$t" high money_with_wings "ctl:lift:$l:Lift caps" "view:Open dash" ;; esac ;;
+    paused) ntfy_send paused "Parallel: lane $l paused" "$t" low pause_button "ctl:resume:$l:Resume $l" "view:Open dash" ;;
+    gate) ntfy_send gate "Parallel: lane $l waits on its review" "$t" default memo "ctl:ungate:$l:Let next task start" "view:Open dash" ;;
+    hold) ntfy_send hold "Parallel: launches held by hand" "$t" default pause_button "ctl:release::Release launches" "view:Open dash" ;;
+    machine) ntfy_send machine "Parallel: launches held" "$t" low pause_button "view:Open dash" ;;
+    held) if hand_hold; then ntfy_send held "Parallel: launches waiting" "$t" default hourglass "ctl:release::Release launches" "view:Open dash"
+          else ntfy_send held "Parallel: launches waiting" "$t" default hourglass "view:Open dash"; fi ;;
+  esac
+}
+ntfy_land() { # ON_CHANGE-EVENT LANE: a review or merge outcome, as it happens (land_event)
+  local k; case "$1" in review-changes|review-error) k=review ;; merge-conflict|merge-failed) k=merge ;; merged) k=merged ;; review-approve) k=approved ;; *) return 0 ;; esac
+  ntfy_on && ntfy_wants "$k" && command -v curl >/dev/null 2>&1 || return 0
+  case "$1" in
+    review-changes) ntfy_send review "Parallel: lane $2 review asks for changes" "Lane $2's review asked for changes. It goes back to the lane$(gate_holds "$2" && echo ", and its next task waits"): let the next task start if you'll take it as it is." default memo "ctl:ungate:$2:Let next task start" "view:Open dash" ;;
+    review-error) ntfy_send review "Parallel: lane $2 review failed" "The review of lane $2's work could not finish (cc-parallel review)." high warning "ctl:ungate:$2:Let next task start" "view:Open dash" ;;
+    merge-conflict) ntfy_send merge "Parallel: lane $2 conflicts" "Lane $2's work conflicts with the target; it did not land (cc-parallel merge)." high warning "view:Open dash" ;;
+    merge-failed) ntfy_send merge "Parallel: lane $2 tests failed" "Lane $2's work failed MERGE_TEST; it did not land (cc-parallel merge)." high warning "view:Open dash" ;;
+    merged) ntfy_send merged "Parallel: lane $2 landed" "Lane $2's work landed." low white_check_mark "view:Open dash" ;;
+    review-approve) ntfy_send approved "Parallel: lane $2 approved" "Lane $2's review approved its work." low white_check_mark "view:Open dash" ;;
+  esac
+}
+ntfy_tick() { # the relay, each poll: each new needs_list line in NTFY_EVENTS once (by KEY), at most 4 a poll; old buttons go
+  ntfy_on || return 0
+  if ! command -v curl >/dev/null 2>&1; then [ -n "${NTFY_NOCURL:-}" ] || blog "NTFY not sent: curl is not installed"; NTFY_NOCURL=1; return 0; fi
+  ntfy_dir || return 0
+  local k l key txt seen="" cur="" sent=0 more=0 now_s f e short=""; now_s="$(date +%s)"
+  [ "$NTFY_DETAIL" = short ] && short=1
+  e="$(cat "$NTFY_DIR/fail_at" 2>/dev/null)"   # the server failed lately: try again after a minute, not every poll
+  [[ $e =~ ^[0-9]+$ ]] && [ $(( now_s - e )) -lt 60 ] && return 0
+  [ -f "$NTFY_DIR/seen" ] && seen="$(<"$NTFY_DIR/seen")"
+  if [ -s "$NTFY_DIR/failed" ]; then   # not sent: off the sent list, so this poll sends them again
+    seen="$(grep -vxF -f "$NTFY_DIR/failed" <<<"$seen")"; rm -f -- "$NTFY_DIR/failed"
+  fi
+  while IFS=$'\t' read -r k l key txt; do
+    [ -n "$k" ] || continue
+    # a lane waiting less than two minutes may be between turns: it is looked at again next poll
+    if [ "$k" = waiting ]; then e="${key##*:}"; [[ $e =~ ^[0-9]+$ ]] && [ $(( now_s - e )) -lt 120 ] && continue; fi
+    cur+="$key"$'\n'
+    ntfy_wants "$k" || continue
+    grep -qxF -- "$key" <<<"$seen" && continue
+    if [ "$sent" -ge 4 ]; then more=$((more + 1)); continue; fi
+    NTFY_KEY="$key" ntfy_need "$k" "$l" "$txt"; sent=$((sent + 1))
+  done < <(NEEDS_SHORT="$short" needs_list 2>/dev/null)
+  [ "$more" -eq 0 ] || ntfy_send more "Parallel: $more more need you" "$more more things need you; the dash shows them all." default "" "view:Open dash"
+  printf '%s' "$cur" >"$NTFY_DIR/.seen.$$" && mv -f -- "$NTFY_DIR/.seen.$$" "$NTFY_DIR/seen"
+  for f in "$NTFY_DIR"/act/*; do   # a button past its time, or one the server claimed and left
+    [ -f "$f" ] || continue; e=""; read -r _ _ e <"$f" 2>/dev/null
+    { [[ $e =~ ^[0-9]+$ ]] && [ "$e" -gt "$now_s" ] && [[ $(basename -- "$f") =~ ^[0-9a-f]{36}$ ]]; } || rm -f -- "$f"
+  done
+  return 0
+}
+ntfy_status() { # status's ntfy line
+  if ! ntfy_on; then echo "ntfy:   off (NTFY_URL sends your phone what needs you: docs/PHONE.md)"; return 0; fi
+  local la n=0 f; la="$(cat "$NTFY_DIR/last" 2>/dev/null)"
+  for f in "$NTFY_DIR"/act/*; do [ -f "$f" ] && n=$((n + 1)); done
+  printf 'ntfy:   on, to %s (%s)%s; buttons %s\n' "$(ntfy_host)" "$NTFY_EVENTS" "${la:+, last sent $(age_str $(( $(date +%s) - la ))) ago}" \
+    "$(if ntfy_btns_on; then echo "on, via $(ntfy_base)/, $n live"; elif on_val "$NTFY_ACTIONS"; then echo "off (they need DASH_CONTROLS=on and a dash your phone reaches)"; else echo off; fi)"
+}
+ntfy_doctor() { # doctor's lines on ntfy
+  ntfy_on || return 0
+  command -v curl >/dev/null 2>&1 && d_ok "curl is there to send ntfy notifications" || d_fail "NTFY_URL is set but curl is not installed"
+  case "$NTFY_URL" in
+    https://*|http://*) ;;
+    *) d_fail "NTFY_URL is not an http(s) url" ;;
+  esac
+  case "$NTFY_URL" in *://*@*) d_warn "NTFY_URL holds a user and password: put a token in NTFY_TOKEN_FILE instead" ;; esac
+  local topic="${NTFY_URL##*/}"
+  [ "${#topic}" -ge 16 ] || d_warn "the ntfy topic is short: on a public server anyone who guesses it reads your notifications (use 16+ random characters, or a token)"
+  if [ -n "$NTFY_TOKEN_FILE" ]; then
+    if [ ! -s "$NTFY_TOKEN_FILE" ]; then d_warn "NTFY_TOKEN_FILE $NTFY_TOKEN_FILE is missing or empty"
+    elif [ -n "$(find "$NTFY_TOKEN_FILE" -perm -004 -o -perm -040 2>/dev/null)" ]; then d_warn "the ntfy token file can be read by others (chmod 600 it)"
+    else d_ok "the ntfy token file can be read only by you"; fi
+  fi
+  if on_val "$NTFY_ACTIONS"; then
+    if ! dash_ctl_on; then d_warn "NTFY_ACTIONS is on but DASH_CONTROLS is off: notifications go without buttons"
+    elif [ -z "$(ntfy_base)" ]; then d_warn "the dash listens on loopback only: a phone cannot reach its buttons (DASH_BIND, or NTFY_DASH_URL for a tunnel)"
+    else d_ok "ntfy buttons go to $(ntfy_base)/ (one use each, for ${NTFY_ACTION_TTL}s)"; fi
+  fi
+  [[ $NTFY_ACTION_TTL =~ ^[1-9][0-9]*$ ]] || d_fail "NTFY_ACTION_TTL is not a number of seconds"
+}
+cmd_ntfy() {
+  case "${1:-}" in
+    "") ntfy_status ;;
+    test) ntfy_on || die "ntfy: NTFY_URL is not set (docs/PHONE.md)"
+          command -v curl >/dev/null 2>&1 || die "ntfy: curl is needed"
+          if NTFY_FG=1 ntfy_send test "Parallel: test from $SESSION" "cc-parallel $VERSION can reach your phone. Buttons: $(ntfy_btns_on && echo "on, via $(ntfy_base)/" || echo off)." low test_tube "view:Open dash"
+          then echo "ntfy: sent to $(ntfy_host)"; else die "ntfy: not sent ($(tail -n 1 "$RELAY/log/relay.log" 2>/dev/null | sed 's/.*(http \([^;]*\);.*/http \1/'))"; fi ;;
+    revoke) local n=0 f; for f in "$NTFY_DIR"/act/*; do [ -e "$f" ] || continue; rm -f -- "$f"; n=$((n + 1)); done
+            blog "NTFY revoke: $n button(s)"; echo "ntfy: $n button(s) revoked" ;;
+    *) die "ntfy: usage: cc-parallel ntfy [test | revoke]" ;;
   esac
 }
 
@@ -3725,6 +3992,7 @@ detach() { if command -v setsid >/dev/null 2>&1; then setsid -f "$@" </dev/null 
 land_event() { # NAME PATH LANE ON_CHANGE-EVENT: a wake event and ON_CHANGE for a review or merge outcome
   if [ -n "$WAKE_CMD" ] && wake_lock; then printf '%s %s %s %s\n' "$(now)" "$3" "$1" "$2" >>"$WAKE/pending"; wlog "EVENT $3 $1 $2"; wake_unlock; wake_scan ""; fi
   [ -z "$ON_CHANGE" ] || LANE="$3" STATE="${4%%-*}" EVENT="$4" bash -c "$ON_CHANGE" >>"$RELAY/log/relay.log" 2>&1 &
+  ntfy_land "$4" "$3"
   return 0
 }
 gate_set() { on_val "$LAND_GATE" && mkdir -p "$STATUS" && printf '%s\n' "$2" >"$STATUS/$1.gate"; return 0; }
@@ -4975,6 +5243,7 @@ cmd_relay() {
     [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % CONFLICT_EVERY)) -eq 1 ] && conflict_scan
     [ $((t - BT)) -ge "$BUDGET_CHECK" ] && { budget_watch; BT="$t"; }
     if issues_on && [[ $ISSUES_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((t - IT)) -ge "$ISSUES_EVERY" ]; then IT="$t"; detach "$SELF" issues sync; fi   # gh calls run detached: a slow GitHub never stalls a poll
+    ntfy_on && ntfy_tick
     if dash_on; then mkdir -p "$DASH_DIR"; dash_tick; fi
     now >"$RELAY/log/heartbeat"
     n=$((n + 1)); sleep "$POLL"
@@ -5536,6 +5805,8 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
   cc-parallel dash render|serve|url|token   the wall as a web page (DASH=on: the relay keeps it up); loopback by
                                          default, a LAN bind needs the token that "dash url" includes;
                                          DASH_CONTROLS=on adds pause/hold/lift buttons, token needed (docs/CONTROLS.md)
+  cc-parallel ntfy [test | revoke]       your phone: NTFY_URL sends what needs you (stop, waiting, caps, holds,
+                                         reviews), with one-use buttons through the dash (docs/PHONE.md)
   cc-parallel send LANE FILE             relay: type "read FILE and follow it" into a lane's running session
   cc-parallel queue LANE FILE [MODEL] [MODE] [--exit|--after-done]   relay: launch FILE in a lane once it is free
                                          (--after-done: once the lane's current task runs "cc-parallel done")
@@ -5586,6 +5857,7 @@ case "$sub" in
   pause|resume|hold|release) cmd_ctl "$sub" "$@" ;;
   doctor) cmd_doctor "$@" ;;
   dash) cmd_dash "$@" ;;
+  ntfy) cmd_ntfy "$@" ;;
   done) cmd_done "$@" ;;
   lesson) cmd_lesson "$@" ;;
   lessons) cmd_lessons "$@" ;;

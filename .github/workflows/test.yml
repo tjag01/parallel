@@ -29,6 +29,8 @@ jobs:
         run: bash tests/claims-smoke.sh
       - name: GitHub issues as tasks (stub gh)
         run: bash tests/issues-smoke.sh
+      - name: from a phone (dash layout, ntfy and its buttons)
+        run: bash tests/phone-smoke.sh
       - name: smoke test with BSD-style tools (a GNU-only flag fails here before it reaches a Mac)
         run: bash tests/bsd-smoke.sh
 
@@ -58,6 +60,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/claims-smoke.sh
       - name: GitHub issues as tasks (stub gh)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/issues-smoke.sh
+      - name: from a phone (dash layout, ntfy and its buttons)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/phone-smoke.sh
 
   windows-wsl:
     runs-on: windows-latest
