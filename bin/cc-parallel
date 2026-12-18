@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.35"
+VERSION="0.2.36"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -849,7 +849,7 @@ sprint_name() { # task file -> "T102 FIX-LOGIN" (its first heading up to the col
   [ -n "$t" ] || t="$(basename -- "$1" .md)"; printf '%.48s' "$t"; }
 # The look. Every bar sets its own background, so it reads the same in light and dark terminals. Each state has a
 # colour, a word and a mark, so it never rests on colour alone.
-#   working green · waiting/idle/starting amber · STOP red (a ruling is needed) · done blue · ended grey
+#   working green · waiting/idle/starting/resumed amber · STOP red (a ruling is needed) · done blue · ended grey
 BAR_BG="colour236"; BAR_FG="colour252"; BAR_DIM="colour245"; INK="colour16"
 utf8() { case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) return 0 ;; esac; return 1; }
 lane_stopped() { # lane -> 0 when a STOP file is newer than the lane's last launch or relay
@@ -860,14 +860,22 @@ lane_stopped() { # lane -> 0 when a STOP file is newer than the lane's last laun
   for f in $d/$STOP_GLOB; do [ -e "$f" ] || continue; m="$(mtime "$f" || echo 0)"; [ "$m" -gt "$ref" ] && return 0; done
   return 1
 }
+lane_state() { # LANE -> its state word. A session `up` resumed before 0.2.36 has no SessionStart hook, so its state file
+  # still says "starting ... restore" while it waits at its prompt; after two minutes, and while nobody has given it
+  # work (status/<lane>.restored), that is shown as "resumed", as the hook now writes.
+  local st="" ts="" src=""; [ -f "$STATUS/$1" ] && read -r st ts src _ <"$STATUS/$1"
+  if [ "$st" = starting ] && [ "$src" = restore ] && [ -f "$STATUS/$1.restored" ] && [[ $ts =~ ^[0-9]+$ ]] \
+     && [ $(( $(date +%s) - ts )) -ge 120 ]; then st=resumed; fi
+  printf '%s' "$st"
+}
 # lane_look: sets look_key (working|waiting|stop|done|ended), look_col, look_word, look_mark, look_lab, look_time.
 lane_look() {
   local l="$1" st="" since el
-  [ -f "$STATUS/$l" ] && read -r st _ <"$STATUS/$l"
+  st="$(lane_state "$l")"
   look_lab="-"; [ -f "$STATUS/$l.label" ] && look_lab="$(<"$STATUS/$l.label")"; look_lab="${look_lab//#/}"
   case "$st" in
     working) look_key=working; look_col=colour71; look_word=working ;;
-    waiting|idle|starting) look_key=waiting; look_col=colour214; look_word="$st" ;;
+    waiting|idle|starting|resumed) look_key=waiting; look_col=colour214; look_word="$st" ;;
     *) look_key=ended; look_col=colour245; look_word="${st:-no task}" ;;
   esac
   if [ -f "$STATUS/$l.done" ]; then look_key="done"; look_col=colour75; look_word="done"
@@ -1230,7 +1238,7 @@ remote_control_warnings() { # what keeps Remote Control off whatever the flag sa
 launch_settings() { # [BIN]: the --settings every lane session gets: the status hooks, after LAUNCH_SETTINGS_EXTRA's members
   local q settings; q="$(printf '%q' "${1:-$SELF}")"
   q="${q//\\/\\\\}"; q="${q//\"/\\\"}"        # as a JSON string: a path with a space is quoted with a backslash
-  settings=$(printf '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"PreToolUse":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"Notification":[{"hooks":[{"type":"command","command":"%s hook waiting"}]}],"Stop":[{"hooks":[{"type":"command","command":"%s hook idle"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"%s hook ended"}]}]}}' "$q" "$q" "$q" "$q" "$q")
+  settings=$(printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s hook started"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"PreToolUse":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"Notification":[{"hooks":[{"type":"command","command":"%s hook waiting"}]}],"Stop":[{"hooks":[{"type":"command","command":"%s hook idle"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"%s hook ended"}]}]}}' "$q" "$q" "$q" "$q" "$q" "$q")
   [ -z "$LAUNCH_SETTINGS_EXTRA" ] || settings="{$LAUNCH_SETTINGS_EXTRA,${settings:1}"   # the config's members first
   printf '%s' "$settings"
 }
@@ -1314,9 +1322,17 @@ cmd_hook() {
   fi
   in="$(cat 2>/dev/null)" || true        # the hook's JSON on stdin: its session id and transcript are kept for restore
   [ -n "$lane" ] || exit 0
-  case "$state" in working|waiting|idle|ended) ;; *) exit 0 ;; esac
+  case "$state" in started|working|waiting|idle|ended) ;; *) exit 0 ;; esac
   mkdir -p "$dir" 2>/dev/null || exit 0
-  printf '%s %s hook\n' "$state" "$(date +%s)" >"$dir/.$lane.$$" && mv -f "$dir/.$lane.$$" "$dir/$lane"
+  if [ "$state" = started ]; then
+    # SessionStart. A session `restore` resumed gets no prompt, so no other hook fires until someone gives it work: say
+    # it is up and waiting ("resumed") instead of leaving "starting" for good. A fresh launch's first prompt says
+    # working a moment later, and a /clear or compaction inside a session keeps its state, so neither is written here.
+    local cur="" src=""; [ -f "$dir/$lane" ] && read -r cur _ src _ <"$dir/$lane"
+    [ "$cur" = starting ] && [ "$src" = restore ] && printf 'resumed %s hook\n' "$(date +%s)" >"$dir/.$lane.$$" && mv -f "$dir/.$lane.$$" "$dir/$lane"
+  else
+    printf '%s %s hook\n' "$state" "$(date +%s)" >"$dir/.$lane.$$" && mv -f "$dir/.$lane.$$" "$dir/$lane"
+  fi
   [ "$state" = working ] && rm -f -- "$dir/$lane.restored"   # a resumed session given work is in use (relay: restored)
   local re_id='"session_id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]{1,100})"' re_t='"transcript_path"[[:space:]]*:[[:space:]]*"([^"\\]+)"'
   # No bound over 255 in these: macOS's regex library refuses one (RE_DUP_MAX), so the whole match would fail.
@@ -2151,7 +2167,7 @@ cmd_status() {
   printf '%-6s %-14s %-6s %-10s %-34s %s\n' LANE STATE FOR PANE TASK DIRECTORY
   for l in $LANES; do
     st="-"; age="-"; note="-"
-    if [ -f "$STATUS/$l" ]; then read -r st ts _ <"$STATUS/$l"; age="$(age_str $(( now_s - ${ts:-0} )))"; fi
+    if [ -f "$STATUS/$l" ]; then read -r st ts _ <"$STATUS/$l"; age="$(age_str $(( now_s - ${ts:-0} )))"; st="$(lane_state "$l")"; fi
     cmd="$(lane_cmd "$l")"
     [ -f "$STATUS/$l.done" ] && st="$st+done"
     lane_stopped "$l" && st="$st+STOP"
@@ -2363,8 +2379,10 @@ cmd_doctor() {
     if [ ! -x "$hp" ]; then d_fail "lane $l's hooks run $hp, which is gone or not executable: its state will not update (relaunch or restore the lane)"
     elif [ "$(abs_path "$hp")" != "$SELF" ]; then d_warn "lane $l's hooks run $hp, not this cc-parallel ($SELF)"
     fi
-    st="-"; ts=""; [ -f "$STATUS/$l" ] && read -r st ts _ <"$STATUS/$l"
-    if [ "$st" = starting ] && [ -n "$ts" ] && [ $(( now_s - ts )) -gt 600 ]; then
+    st="-"; ts=""; [ -f "$STATUS/$l" ] && { read -r st ts _ <"$STATUS/$l"; st="$(lane_state "$l")"; }
+    if [ "$st" = resumed ] && [ -f "$STATUS/$l.restored" ] && [[ $ts =~ ^[0-9]+$ ]]; then
+      d_ok "lane $l: the session up resumed $(age_str $(( now_s - ts ))) ago waits at its prompt with no work; its next launch starts a fresh session"
+    elif [ "$st" = starting ] && [ -n "$ts" ] && [ $(( now_s - ts )) -gt 600 ]; then
       d_warn "lane $l runs Claude Code but has said 'starting' for $(age_str $(( now_s - ts ))): its hooks may not be firing"
     elif [ "$st" = ended ] || [ "$st" = "-" ]; then d_warn "lane $l runs Claude Code but its state is '$st': its hooks may not be firing"; fi
   done
@@ -3338,7 +3356,7 @@ wake_idle() { # sets IDLE_N (live lanes idle or waiting with no launch or relay 
   IDLE_N=0; LIVE_N=0
   for l in $LANES; do
     st=""; [ -f "$STATUS/$l" ] && read -r st _ <"$STATUS/$l"
-    case "$st" in working|starting) LIVE_N=$((LIVE_N + 1)) ;;
+    case "$st" in working|starting|resumed) LIVE_N=$((LIVE_N + 1)) ;;
       idle|waiting) LIVE_N=$((LIVE_N + 1)); compgen -G "$RELAY/inbox/$l-*.txt" >/dev/null || IDLE_N=$((IDLE_N + 1)) ;;
     esac   # ended or never started: a lane nobody uses does not make the wake hurry
   done

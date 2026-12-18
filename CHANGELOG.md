@@ -2,6 +2,18 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.36 (18 Dec 2026)
+
+- **Fix: a lane `up` resumed said "starting" for good.** `restore` resumes a session with no prompt, and none of the
+  lane hooks (UserPromptSubmit, PreToolUse, Notification, Stop, SessionEnd) fires until someone gives it work, so after
+  a reboot its state stayed `starting ... restore` for as long as it sat there (CloudOS lanes G, H and I showed it for
+  21 hours), `doctor` said its hooks might not be firing, and the adaptive wake never counted it. Lanes now also get a
+  `SessionStart` hook: on a resumed session it writes the new state `resumed` (amber, up and waiting with no work). It
+  is not an `idle` event, so it wakes nobody, and a queued launch still replaces the session. A fresh launch's
+  `SessionStart` leaves `starting` for its first prompt. Sessions resumed by an older version, which lack the hook, are
+  shown as `resumed` by `status`, the bars, the dashboard and `doctor` once they have said `starting ... restore` for
+  two minutes. Five smoke checks added.
+
 ## 0.2.35 (16 Dec 2026)
 
 - **Fix: reports written on a remote host were never copied back.** `REMOTE_PULL_GLOBS` (`*.md` by default) was
