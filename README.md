@@ -68,7 +68,8 @@ Lanes run Claude Code by default. A lane can run **OpenAI Codex CLI** or **Googl
   - `ON_CHANGE` runs a command whenever a lane turns idle or waiting, for example a desktop notification.
   - The dash (`DASH=on`): the wall as a read-only web page, for a browser here or, opt-in with a token, your phone
     on your own network. Lanes, hold, inbox, wake, plans and sprint metrics; never a prompt, a pane's screen or a
-    token. See [docs/DASH.md](docs/DASH.md).
+    token. With `DASH_CONTROLS=on` it gains token-gated buttons to pause a lane, hold all launches or lift a cap,
+    which go to the relay as checked requests. See [docs/DASH.md](docs/DASH.md) and [docs/CONTROLS.md](docs/CONTROLS.md).
 - **Conflict radar:** once a minute the relay checks which files each lane has changed (its branch since `main`, plus
   uncommitted and untracked files). When two lanes have changed the same file, `status` lists the pair and the files,
   the wall shows `⇄ B` on each lane's title and counts the overlaps, `relay.log` records it, and the wake gets a
@@ -224,6 +225,22 @@ Have finished work reviewed and landed in order ([docs/REVIEW.md](docs/REVIEW.md
 ```
 cc-parallel review          # REVIEW="on" and MERGE_QUEUE="on" in the config, MERGE_TEST="make test"
 cc-parallel merge
+```
+
+See what got done and what it cost, over a week or for one plan, as text or Markdown
+([docs/BUDGETS.md](docs/BUDGETS.md#the-report)):
+
+```
+cc-parallel report                  # totals, by lane, by model, by day, each task: landed rate and $ per landed task
+cc-parallel report Q910 --md        # one plan's sprints against its budget
+```
+
+Hold every launch, or pause one lane, without touching a running session; lift it again when you are ready
+([docs/CONTROLS.md](docs/CONTROLS.md)):
+
+```
+cc-parallel hold "migrating the database"     # cc-parallel release
+cc-parallel pause C "reviewing its branch"     # cc-parallel resume C
 ```
 
 See every lane's state, the relay, the hold and what is waiting:

@@ -30,7 +30,7 @@ cat >"$WORK/bin/ssh" <<EOF
 while [ \$# -gt 0 ]; do case "\$1" in -o) case "\$2" in ControlPath=*) printf '%s\n' "\${2#ControlPath=}" >>"$WORK/ctl.log" ;; esac; shift 2 ;; -p|-i|-l|-F|-J) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done
 h="\$1"; shift
 printf '%s\n' "\$h" >>"$WORK/ssh.log"
-if [ "\$h" != box ] || [ -e "$WORK/down" ]; then echo "ssh: connect to host \$h port 22: Connection refused" >&2; exit 255; fi
+if [ "\$h" != box ] || [ -e "$WORK/down" ]; then why="Connection refused"; [ -s "$WORK/down" ] && why="\$(cat "$WORK/down")"; echo "ssh: connect to host \$h port 22: \$why" >&2; exit 255; fi
 cd "$RH" && exec env -u TMUX HOME="$RH" TMUX_TMPDIR="$RTMUX" sh -c "\$*"
 EOF
 chmod +x "$WORK/bin/ssh"
@@ -192,6 +192,8 @@ check "the shared-connection socket path fits a unix socket" bash -c "[ -s '$WOR
 check "doctor finds lane E's checkout there" grep -q "^ok    lane E: box:$RH/lanes/e is a git checkout" <<<"$out"
 check "doctor finds the host's copy is this cc-parallel" grep -q '^ok    host box: its cc-parallel is this one' <<<"$out"
 if grep -q 'lane E:.*does not exist' <<<"$out"; then no "doctor looks for lane E's directory on this machine"; else ok "doctor does not look for lane E's directory on this machine"; fi
+echo "No route to host" >"$WORK/down"; out="$("$CCP" doctor 2>&1)"; rm -f "$WORK/down"
+check "doctor says a host that does not answer is off the network, not a key problem" grep -q '^FAIL  host box: ssh cannot reach it: the host does not answer on the network' <<<"$out"
 
 echo; echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

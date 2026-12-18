@@ -145,6 +145,11 @@ check "the done marker it consumed is restored" wait_for "[ -e '$XDG_STATE_HOME/
 rm -f "$HOME/stuck-A"
 "$CCP" queue A t7.md opus task --after-done >/dev/null
 check "the re-queued follow-on starts without a second done" wait_for "grep -q 'T7 · lane A' '$HOME/claude-args-A' 2>/dev/null" 80
+# Markers whose launch file left the inbox some other way are swept out by the relay (every 12 polls).
+IB="$XDG_STATE_HOME/cc-parallel/relay/inbox"
+: >"$IB/.exit-sent-A-20261115T180921-launch.txt"; : >"$IB/.armed-B-20261115T180922-launch.txt"
+check "the relay sweeps markers whose launch file is gone" wait_for "[ ! -e '$IB/.exit-sent-A-20261115T180921-launch.txt' ] && [ ! -e '$IB/.armed-B-20261115T180922-launch.txt' ] && [ -e '$XDG_STATE_HOME/cc-parallel/relay/rejected/.armed-B-20261115T180922-launch.txt' ]" 40
+check "the sweep is logged" grep -q 'STALE .exit-sent-A-20261115T180921-launch.txt: its launch file A-20261115T180921-launch.txt is gone' "$RL"
 
 # A relay line whose file is gone says so, and names the send command.
 printf 'gone\n' >"$HOME/Downloads/r2.md"; s2="$(sha256 "$HOME/Downloads/r2.md" | cut -c1-8)"; rm -f "$HOME/Downloads/r2.md"
@@ -445,6 +450,17 @@ check "the resumed session keeps the status hooks" grep -q '"Stop"' "$HOME/claud
 check "the resumed session gets no prompt: it waits as it was" bash -c "! grep -q 'lane B' '$HOME/claude-args-B'"
 check "a lane launched before 0.2.12 resumes with the model its status line names" wait_for "grep -A1 -x -- '--model' '$HOME/claude-args-F' 2>/dev/null | grep -qx sonnet"
 check "the restored lane's state says so" grep -q '^starting [0-9]* restore sess-B' "$SD/B"
+check "the resumed session gets a SessionStart hook" grep -q '"SessionStart".*hook started' "$HOME/claude-args-B"
+cp "$SD/B" "$WORK/B.state-before"
+check "SessionStart on a resumed session says resumed, not starting for good" bash -c "printf '{\"session_id\":\"sess-B\",\"hook_event_name\":\"SessionStart\",\"source\":\"resume\"}' | CC_PARALLEL_LANE=B CC_PARALLEL_STATUS='$SD' '$CCP' hook started && grep -q '^resumed [0-9]* hook' '$SD/B'"
+check "status shows the resumed lane as resumed" bash -c "'$CCP' status | grep -Eq '^B +resumed '"
+printf 'starting %s restore sess-B\n' "$(( $(date +%s) - 300 ))" >"$SD/B"
+check "a lane resumed before the SessionStart hook shows resumed after two minutes" bash -c "'$CCP' status | grep -Eq '^B +resumed '"
+cp "$WORK/B.state-before" "$SD/B"
+cp -p "$SD/E" "$WORK/E.state-before" 2>/dev/null || : >"$WORK/E.state-before"
+printf 'starting %s launch T9 task\n' "$(date +%s)" >"$SD/E"
+check "SessionStart on a fresh launch leaves starting for its first prompt" bash -c "echo '{}' | CC_PARALLEL_LANE=E CC_PARALLEL_STATUS='$SD' '$CCP' hook started && grep -q '^starting [0-9]* launch T9' '$SD/E'"
+if [ -s "$WORK/E.state-before" ]; then cp -p "$WORK/E.state-before" "$SD/E"; else rm -f "$SD/E"; fi
 check "up says which lanes it resumed and why others are at a shell" bash -c "grep -q 'created window B, resuming its session sess-B' '$WORK/up-restore.out' && grep -q 'created window C (at a shell: session sess-C has no transcript on disk)' '$WORK/up-restore.out' && grep -q 'created window D (at a shell: its session was exited)' '$WORK/up-restore.out'"
 check "lanes with no transcript, or exited with /exit, are left at a shell" bash -c "[ ! -e '$HOME/claude-args-C' ] && [ ! -e '$HOME/claude-args-D' ]"
 wait_for "[ \"\$(tmux display-message -p -t parallel:B '#{pane_current_command}')\" = claude ]"
@@ -1020,11 +1036,74 @@ TK="$(cat "$WORK/dash.token")"
 check "dash: a LAN bind refuses a request with no token" test "$(hc http://127.0.0.1:$DP2/)" = 401
 check "dash: ... and with a wrong one" test "$(hc "http://127.0.0.1:$DP2/?t=wrong-wrong-wrong-wrong")" = 401
 check "dash: the token in the url sets a cookie and moves to /, out of the address bar" bash -c "curl -s -D - -o /dev/null 'http://127.0.0.1:$DP2/?t=$TK' | tr -d '\r' | grep -q '^Location: /$'"
-check "dash: ... and the cookie then opens the page" test "$(hc -b "ccp_dash=$TK" "http://127.0.0.1:$DP2/")" = 200
+check "dash: ... and the cookie then opens the page" test "$(hc -b "ccp_dash_$DP2=$TK" "http://127.0.0.1:$DP2/")" = 200
 check "dash url: names the LAN address and the token" bash -c "CC_PARALLEL_CONF='$DC' '$CCP' dash url 2>/dev/null | grep -q ':$DP2/?t=$TK\$'"
 check "dash: doctor finds the LAN bind with a private token" bash -c "CC_PARALLEL_CONF='$DC' '$CCP' doctor 2>/dev/null | grep -q '^ok    the dash listens on 0.0.0.0, with a token only you can read'"
 kill "$DSV" 2>/dev/null; wait "$DSV" 2>/dev/null
+
+# Controls: hold/release and pause/resume by hand, then the dash's buttons (DASH_CONTROLS=on), which go through the relay.
+dc pause A "look at its branch" >/dev/null
+check "pause: marks the lane and logs a CONTROL line" bash -c "[ -f '$DS/status/A.paused' ] && grep -q 'CONTROL pause A (from the cli: look at its branch)' '$DS/relay/log/relay.log'"
+check "pause: status shows +PAUSED and who paused it" bash -c "CC_PARALLEL_CONF='$DC' '$CCP' status | grep -q '^A .*+PAUSED' && CC_PARALLEL_CONF='$DC' '$CCP' status | grep -q '^pause:  lane A paused from the cli'"
+check "pause: an unknown lane is refused" bash -c "! CC_PARALLEL_CONF='$DC' '$CCP' pause Z 2>/dev/null"
+dc hold "db migration" >/dev/null
+check "hold: status shows the hand hold" bash -c "CC_PARALLEL_CONF='$DC' '$CCP' status | grep -q '^hold:   HAND HOLD, launches wait: held by hand from the cli .*: db migration'"
+HF3="$WORK/dash-hold.txt"; echo HOLD >"$HF3"; printf 'HOLD_FILE=%q\n' "$HF3" >>"$DC"
+check "release: lifts the hand hold, says HOLD_FILE still holds, and leaves that file alone" bash -c "CC_PARALLEL_CONF='$DC' '$CCP' release | grep -q 'HOLD_FILE still holds' && [ ! -e '$DS/hold.hand' ] && [ \"\$(cat '$HF3')\" = HOLD ]"
+printf 'HOLD_FILE=\n' >>"$DC"
+DP3=$(( DP + 2 )); printf 'DASH_BIND=127.0.0.1\nDASH_PORT=%s\nDASH_CONTROLS=on\nPOLL=1\n' "$DP3" >>"$DC"
+printf 't2.md opus task 12345678\n' >"$DS/relay/inbox/A-20261215T000001-00-launch.txt"
+rm -f "$DS/dash/index.html"
+CC_PARALLEL_CONF="$DC" "$CCP" relay >/dev/null 2>&1 &
+DRP=$!
+check "controls: the relay serves the page" wait_for "[ \"\$(hc http://127.0.0.1:$DP3/)\" = 200 ]" 60
+check "pause: the relay holds a paused lane's launch" wait_for "grep -q 'HOLD A-20261215T000001-00-launch.txt: lane A is paused' '$DS/relay/log/relay.log'" 40
+TK="$(cat "$WORK/dash.token")"; CK="ccp_dash_$DP3"
+check "controls: without the token the page has no button, and says how to sign in" bash -c "curl -s http://127.0.0.1:$DP3/ | grep -q 'Controls are on' && ! curl -s http://127.0.0.1:$DP3/ | grep -qiE '<form|__CSRF__'"
+check "controls: the token url sets a cookie for this port" bash -c "curl -s -D - -o /dev/null 'http://127.0.0.1:$DP3/?t=$TK' | tr -d '\r' | grep -q '^Set-Cookie: $CK=$TK;.*HttpOnly; SameSite=Strict'"
+check "controls: signed in, the page has Resume for the paused lane and a form key" wait_for "curl -s -b '$CK=$TK' http://127.0.0.1:$DP3/ | grep -q 'value=\"resume\"' && ! curl -s -b '$CK=$TK' http://127.0.0.1:$DP3/ | grep -q __CSRF__" 40
+CSRF="$(curl -s -b "$CK=$TK" "http://127.0.0.1:$DP3/" | sed -n 's/.*name="csrf" value="\([0-9a-f]*\)".*/\1/p' | head -n 1)"
+check "controls: POST with no token is refused" test "$(hc -d "action=resume&lane=A&csrf=$CSRF" http://127.0.0.1:$DP3/control)" = 401
+check "controls: POST without the form key is refused (forged click)" test "$(hc -b "$CK=$TK" -d "action=resume&lane=A" http://127.0.0.1:$DP3/control)" = 403
+check "controls: POST from another origin is refused" test "$(hc -H 'Origin: http://evil.example' -b "$CK=$TK" -d "action=resume&lane=A&csrf=$CSRF" http://127.0.0.1:$DP3/control)" = 403
+check "controls: an unknown action or lane is refused" bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -b '$CK=$TK' -d 'action=launch&lane=A&csrf=$CSRF' http://127.0.0.1:$DP3/control)\" = 400 ] && [ \"\$(curl -s -o /dev/null -w '%{http_code}' -b '$CK=$TK' -d 'action=pause&lane=Z&csrf=$CSRF' http://127.0.0.1:$DP3/control)\" = 400 ]"
+check "controls: Resume goes to the relay (303 back to the page)" test "$(hc -H "Origin: http://127.0.0.1:$DP3" -b "$CK=$TK" -d "action=resume&lane=A&csrf=$CSRF" http://127.0.0.1:$DP3/control)" = 303
+check "controls: the relay applies it and logs it from the dash" wait_for "[ ! -e '$DS/status/A.paused' ] && grep -q 'CONTROL resume A (from the dash)' '$DS/relay/log/relay.log'" 40
+check "controls: a bearer token works for scripts (hold, 202)" test "$(hc -H "Authorization: Bearer $TK" -d action=hold http://127.0.0.1:$DP3/control)" = 202
+check "controls: ... and the relay holds launches by hand" wait_for "[ -f '$DS/hold.hand' ] && grep -q 'CONTROL hold (from the dash)' '$DS/relay/log/relay.log'" 40
+check "controls: the page then offers Release" wait_for "curl -s -b '$CK=$TK' http://127.0.0.1:$DP3/ | grep -q 'HELD BY HAND'" 40
+printf 'pause A; rm -rf /\n' >"$DS/relay/control/zz-bad.req"
+check "controls: the relay rejects a request file that is not ACTION [LANE]" wait_for "[ ! -e '$DS/relay/control/zz-bad.req' ] && grep -q 'CONTROL rejected zz-bad.req' '$DS/relay/log/relay.log'" 40
+kill "$DRP"; wait "$DRP" 2>/dev/null
+dc release >/dev/null; rm -f "$DS/relay/inbox/A-20261215T000001-00-launch.txt"
 else echo "skip dash tests (needs python3 and curl)"; fi
+
+# report: tasks and spend from sprints.log and each lane's current task, over a window or for one plan. Read-only.
+RS="$WORK/report-state"; mkdir -p "$RS/status"; RC="$XDG_CONFIG_HOME/cc-parallel/config-report"
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$RC"; printf 'STATE_DIR=%q\nLANES="A B C"\nSESSION=no-such-session\nHOLD_FILE=\nWAKE_CMD=\nSTOP_GLOB=\n' "$RS" >>"$RC"
+rc_() { CC_PARALLEL_CONF="$RC" "$CCP" "$@"; }
+NS=$(date +%s)
+{ echo "$((NS - 90000)) A T1 opus task done $((NS - 97200)) 100000 200000 3000000 50000 backend"
+  echo "$((NS - 7200)) A T2 opus task stop $((NS - 9000)) 20000 50000 400000 10000 -"
+  echo "$((NS - 3600)) B T3 sonnet task done $((NS - 7200)) 300000 100000 2000000 80000 docs"
+  echo "$((NS - 40 * 86400)) C T0 opus task done $((NS - 40 * 86400 - 60)) 1 1 1 1 -"; } >"$RS/status/sprints.log"
+echo "$((NS - 600)) T9 opus task -" >"$RS/status/C.sprint"
+find "$RS" -type f | sort >"$WORK/report-before"
+rc_ report >"$WORK/report.out" 2>&1
+check "report: totals over the window, the running task included (and the 40-day-old one left out)" grep -q '^4 task(s): 2 done, 1 stop, 0 left, 1 running; 67% of those that ended landed' "$WORK/report.out"
+check "report: tokens and an estimate at PRICE_<model>" grep -q '910k tokens (fresh input + cache writes + output), about \$5.46, \$2.73 per task done' "$WORK/report.out"
+check "report: by lane, by model, by day and each task" bash -c "grep -qE '^  A +2 +1 +1 +0 +0 +50% +2h30m +430k +\\\$3.61' '$WORK/report.out' && grep -qE '^  sonnet +1 +1 ' '$WORK/report.out' && grep -q '^By day' '$WORK/report.out' && grep -qE '^  now +C +T9 +opus +running' '$WORK/report.out'"
+check "report: writes nothing" bash -c "find '$RS' -type f | sort | diff -q '$WORK/report-before' - >/dev/null"
+check "report --lane --md: Markdown tables for one lane" bash -c "CC_PARALLEL_CONF='$RC' '$CCP' report --lane B --md | grep -q '^| 2026-[0-9-]* [0-9:]* | B | T3 | sonnet | done | 1h00m | 480k | \\\$1.85 |\$'"
+check "report: a bad --days or lane is refused" bash -c "! CC_PARALLEL_CONF='$RC' '$CCP' report --days 0 2>/dev/null && ! CC_PARALLEL_CONF='$RC' '$CCP' report --lane Z 2>/dev/null"
+RP="$RS/plans/P1"; mkdir -p "$RP"; printf '# T2 · fix\n' >"$RP/t2.md"; printf '# T3 · docs\n' >"$RP/t3.md"; printf '# T8 · later\n' >"$RP/t8.md"
+printf 'budget tokens=1M usd=10\nlane A t2.md opus task touch=src/*\nlane B t3.md sonnet task touch=docs/*\nlane C t8.md opus task touch=x/*\n' >"$RP/plan.md"
+echo "$((NS - 20000)) x" >"$RP/go"
+rc_ report P1 >"$WORK/report-p1.out" 2>&1
+check "report CODE: the plan's spend against its budget" grep -q '^spend: 560k tokens of a cap of 1M (56%), about \$2.46 of a cap of \$10.00 (25%)' "$WORK/report-p1.out"
+check "report CODE: each sprint's state and cost, a queued one at zero" bash -c "grep -qE '^  A +t2.md +T2 +opus +stop +1 +0h30m +80k' '$WORK/report-p1.out' && grep -qE '^  C +t8.md +T8 +opus +queued +0 ' '$WORK/report-p1.out'"
+check "report: the window lists the plan" bash -c "CC_PARALLEL_CONF='$RC' '$CCP' report | grep -q '^  P1: 3 sprint(s)'"
+check "report: an unknown plan is refused" bash -c "! CC_PARALLEL_CONF='$RC' '$CCP' report NOPE 2>/dev/null"
 
 check "nothing in the inbox was deleted: every file is in sent/ or rejected/" test "$(ls "$XDG_STATE_HOME/cc-parallel/relay/inbox"/*.txt 2>/dev/null | wc -l)" -eq 0
 
