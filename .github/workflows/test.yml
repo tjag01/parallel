@@ -27,6 +27,8 @@ jobs:
         run: bash tests/review-merge-smoke.sh
       - name: claims, acting on overlaps, version at merge time
         run: bash tests/claims-smoke.sh
+      - name: GitHub issues as tasks (stub gh)
+        run: bash tests/issues-smoke.sh
       - name: smoke test with BSD-style tools (a GNU-only flag fails here before it reaches a Mac)
         run: bash tests/bsd-smoke.sh
 
@@ -54,6 +56,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/review-merge-smoke.sh
       - name: claims, acting on overlaps, version at merge time
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/claims-smoke.sh
+      - name: GitHub issues as tasks (stub gh)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/issues-smoke.sh
 
   windows-wsl:
     runs-on: windows-latest

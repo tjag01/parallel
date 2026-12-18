@@ -2,6 +2,26 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.42 (18 Dec 2026)
+
+GitHub issues as tasks. Off by default. See [docs/ISSUES.md](docs/ISSUES.md).
+
+- **Issues become lane tasks.** `ISSUES="on"`: every `ISSUES_EVERY` seconds (300) the relay starts one detached
+  `issues sync`, which lists the open issues labelled `ISSUES_LABEL` (`parallel`) with one `gh` call. An issue opened
+  by an author in `ISSUES_AUTHORS` (empty: only the account `gh` is signed in as) becomes `GH<n>.md` in `PROMPT_DIR`,
+  queued for a free lane in `ISSUES_LANES` (a `lane:C` label picks one), at most `ISSUES_MAX_OPEN` (2) at once. It is
+  an ordinary launch from there: holds, claims, caps, `MODEL_FLOOR` and the land gate apply. Others' issues and pull
+  requests are left alone.
+- **Untrusted text stays quoted.** The task file's header and a fixed note come first; the issue's text follows with
+  every line indented, between markers it can't forge, without control or bidi characters, cut at `ISSUES_MAX_KB`.
+  Only its first `Tags:` and `Files:` lines are lifted, filtered to safe characters, so tags pick the model and files
+  become the claim. Comments on the issue are never read.
+- **Linking back.** The same sync follows each task and comments once per step (`ISSUES_COMMENT`): queued, started,
+  stopped, done (branch, head, commits ahead), the pull request from the lane's branch, and its merge or the merge
+  queue's landing; a refused launch says why. The task asks the lane to write `Fixes #<n>` in its pull request.
+- `cc-parallel issues [list | sync | forget N]`; `status` and `doctor` lines; `ISSUE #<n>` lines in `relay.log`.
+- Tests: `tests/issues-smoke.sh` (27 checks, a stub `gh`); CI runs it on Linux and macOS.
+
 ## 0.2.41 (18 Dec 2026)
 
 Keeping lanes off each other's files, so conflicts are rare, caught early and never reach `main`. All off by default.
