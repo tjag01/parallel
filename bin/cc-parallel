@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.35"
+VERSION="0.2.38"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -187,6 +187,25 @@ CONFLICT_EVERY=6                   # the relay looks every N polls (60 s at POLL
                                    # its hooks ran, its HEAD or the base moved, or CONFLICT_MAX_AGE seconds have passed
 CONFLICT_MAX_AGE=600
 CONFLICT_WAKE="on"                 # with WAKE_CMD: a new overlap is a CONFLICT event (once per pair, until it clears)
+# Review and the merge queue (docs/REVIEW.md). Both off by default.
+REVIEW="off"                       # on: a lane's finished work (it ran done, with commits ahead of the target) is reviewed first
+REVIEW_BY="round"                  # round: a headless Claude Code round; lane: another free lane, as a read-only (ground) task
+REVIEW_MODEL="opus"                # the reviewer's model (MODEL_FLOOR applies, as to every launch)
+REVIEW_LANES=""                    # lane mode: the lanes that may review (empty: every local lane); never the author
+REVIEW_LANE_WAIT=600               # lane mode: no lane free this many seconds, and a round reviews it instead
+REVIEW_TIMEOUT=1800                # a round is stopped, or a reviewing lane given up on, after this many seconds
+REVIEW_MAX_ROUNDS=3                # reviews of one task in one lane; after that a "changes" verdict waits for you
+REVIEW_SEND_BACK="on"              # on: a "changes" verdict is sent to the author lane (still on that task) to fix, then done again
+REVIEW_MAX_DIFF_KB=400             # the diff handed to the reviewer is cut here (it can read the rest with git)
+MERGE_QUEUE="off"                  # on: approved work (or, with REVIEW off, any finished work) lands in order: rebased, tested, fast-forwarded
+MERGE_TARGET=""                    # the branch it lands on; empty: main or master
+MERGE_TEST=""                      # a command (sh -c) run in the merge worktree before a branch lands, e.g. "make test"
+MERGE_TIMEOUT=1800                 # MERGE_TEST is stopped (and the branch does not land) after this many seconds
+MERGE_LAND="local"                 # local: move the target branch in REPO; push: push it to MERGE_REMOTE (never forced)
+MERGE_REMOTE="origin"
+MERGE_SEND_BACK="on"               # on: a branch that conflicts or fails its tests goes back to its lane (still on that task)
+MERGE_EVERY=3                      # the relay looks at the queue every N polls
+LAND_GATE="on"                     # on: a lane's launch queued --after-done waits while its finished work is in review or the queue
 # Spend caps (docs/BUDGETS.md). Empty or 0: no cap. NAME_<lane> (e.g. BUDGET_TOKENS_C="5M") overrides NAME for a lane.
 # Tokens = fresh input + cache writes + output; numbers take k, M or G. A plan's cap is a line in its plan.md.
 # shellcheck disable=SC2034  # read indirectly, by lane_var and price_of
@@ -1177,6 +1196,7 @@ cmd_launch() {
   sprint_close "$lane"                                                                     # the last task's line in sprints.log
   printf 'starting %s launch %s %s\n' "$start" "$code" "$mode" >"$STATUS/$lane"
   [ -e "$STATUS/$lane.done" ] && mv -f -- "$STATUS/$lane.done" "$STATUS/$lane.done.prev"   # a new task starts undone
+  printf '%s\n' "$file" >"$STATUS/$lane.file"                                              # the task file, for its review
   printf '%s\n' "$code" >"$STATUS/$lane.code"                                              # what gc must not touch
   printf '%s\n' "$model" >"$STATUS/$lane.model"                                            # what restore resumes with
   if [ "$agent" = claude ]; then rm -f -- "$STATUS/$lane.agent"; else printf '%s\n' "$agent" >"$STATUS/$lane.agent"; fi  # ... and with which agent
@@ -2167,6 +2187,8 @@ cmd_status() {
   status_budget
   local pg; for pg in "$PLANS"/*/go; do [ -e "$pg" ] || continue; pg="$(basename -- "$(dirname -- "$pg")")"; echo "plan $pg: $(plan_summary "$pg")"; done
   conflict_status
+  review_status
+  merge_status
   echo
   local rv hb; rv="$(relay_version)"
   if relay_running; then
@@ -2463,6 +2485,8 @@ cmd_doctor() {
     else d_warn "no main, master or origin/HEAD in $REPO: overlaps count only uncommitted changes (set CONFLICT_BASE)"; fi
     [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] || d_warn "CONFLICT_EVERY ($CONFLICT_EVERY) is not a whole number of polls: the relay never looks"
   fi
+  # Review and the merge queue.
+  review_doctor
   if [ -n "$ON_CHANGE" ]; then
     local oc; oc="$(cmd_name "$ON_CHANGE")"
     if command -v "$oc" >/dev/null 2>&1 || [ -x "$oc" ] || [ "$(type -t "$oc" 2>/dev/null)" = builtin ] || [ "$(type -t "$oc" 2>/dev/null)" = keyword ]; then d_ok "ON_CHANGE runs $(basename -- "$oc")"
@@ -2833,6 +2857,491 @@ cmd_queue() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
+# Review and the merge queue (docs/REVIEW.md). When a lane runs `cc-parallel done` with commits ahead of the target,
+# the relay has them reviewed (REVIEW=on) before anyone else reads them: by a headless round (REVIEW_BY=round) or by
+# another free lane (lane). A "changes" verdict goes back to the author lane to fix; an approved branch, or with REVIEW
+# off any finished one, joins the merge queue (MERGE_QUEUE=on). The queue lands branches one at a time, in the order
+# they finished: rebased onto MERGE_TARGET in a worktree of its own, tested with MERGE_TEST, then fast-forwarded. It
+# never touches a lane's worktree or branch. While a lane's work waits for its review or its landing, a launch queued
+# for it --after-done waits too (LAND_GATE), so a fix request reaches the session that wrote the code.
+#   $REVIEWS/<lane>-<sha12>/  info, state, diff.patch, log.txt, prompt.txt, verdict.md, round.log
+#   $REVIEWS/log              <epoch> <lane> <sha12> <code> <approve|changes|error> <round> <by>
+#   $MERGE/queue              <epoch> <lane> <sha> <code> <review id or ->, oldest first
+#   $MERGE/log                <epoch> <lane> <sha12> <code> <landed|conflict|failed|already> <new sha12 or -> <detail>
+#   $STATUS/<lane>.gate       "review <id>" or "merge <sha>": what the lane's --after-done launch waits for
+# ---------------------------------------------------------------------------------------------------------------
+REVIEWS="$STATE_DIR/reviews"
+MERGE="$STATE_DIR/merge"
+on_val() { case "${1,,}" in on|1|true|yes) true ;; *) false ;; esac; }
+review_on() { on_val "$REVIEW"; }
+merge_on() { on_val "$MERGE_QUEUE"; }
+merge_target() { # -> the branch the queue lands on: MERGE_TARGET, else main or master (1 when none)
+  if [ -n "$MERGE_TARGET" ]; then printf '%s' "$MERGE_TARGET"; return 0; fi
+  local b; for b in main master; do cgit -C "$REPO" rev-parse -q --verify "refs/heads/$b" >/dev/null 2>&1 && { printf '%s' "$b"; return 0; }; done
+  return 1
+}
+land_base() { # -> what a lane's work is measured against: the target branch (its remote one with MERGE_LAND=push)
+  local t; t="$(merge_target)" || { conflict_base; return 0; }
+  if [ "$MERGE_LAND" = push ] && cgit -C "$REPO" rev-parse -q --verify "refs/remotes/$MERGE_REMOTE/$t" >/dev/null 2>&1; then printf '%s' "$MERGE_REMOTE/$t"
+  else printf '%s' "$t"; fi
+}
+kv() { local k v; while IFS='=' read -r k v; do [ "$k" = "$2" ] && { printf '%s' "$v"; return 0; }; done <"$1" 2>/dev/null; return 0; }   # FILE KEY
+done_latest() { # lane -> DN_EPOCH DN_CODE of its newest `done` (.done, or the copy launch or the relay moved aside); 0 when none
+  local f c e; DN_EPOCH=0; DN_CODE=""
+  for f in "$STATUS/$1.done" "$STATUS/$1.done.used" "$STATUS/$1.done.prev"; do
+    [ -f "$f" ] || continue; c=""; e=""; read -r c e _ <"$f"
+    [[ $e =~ ^[0-9]+$ ]] && [ "$e" -gt "$DN_EPOCH" ] && { DN_EPOCH="$e"; DN_CODE="$c"; }
+  done
+  return 0
+}
+mk_lock() { # DIR: a mkdir lock holding our pid; one whose pid is gone is taken over. 1: someone else holds it
+  local p=""; if mkdir "$1" 2>/dev/null; then echo $$ >"$1/pid"; return 0; fi
+  [ -f "$1/pid" ] && read -r p <"$1/pid"
+  if [[ $p =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null; then return 1; fi
+  [ -z "$p" ] && [ $(( $(date +%s) - $(mtime "$1" || date +%s) )) -lt 10 ] && return 1   # just made, its pid not written yet
+  rm -rf -- "${1:?}"; mkdir "$1" 2>/dev/null && { echo $$ >"$1/pid"; return 0; }; return 1
+}
+lock_held() { local p=""; [ -f "$1/pid" ] && read -r p <"$1/pid"; [[ $p =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null; }
+q_lock() { local i; for i in $(seq 1 50); do mk_lock "$MERGE/queue.lock" && return 0; sleep 0.1; done; return 1; }
+q_unlock() { rm -rf -- "${MERGE:?}/queue.lock"; }
+detach() { if command -v setsid >/dev/null 2>&1; then setsid -f "$@" </dev/null >/dev/null 2>&1; else nohup "$@" </dev/null >/dev/null 2>&1 & fi; }
+land_event() { # NAME PATH LANE ON_CHANGE-EVENT: a wake event and ON_CHANGE for a review or merge outcome
+  if [ -n "$WAKE_CMD" ] && wake_lock; then printf '%s %s %s %s\n' "$(now)" "$3" "$1" "$2" >>"$WAKE/pending"; wlog "EVENT $3 $1 $2"; wake_unlock; wake_scan ""; fi
+  [ -z "$ON_CHANGE" ] || LANE="$3" STATE="${4%%-*}" EVENT="$4" bash -c "$ON_CHANGE" >>"$RELAY/log/relay.log" 2>&1 &
+  return 0
+}
+gate_set() { on_val "$LAND_GATE" && mkdir -p "$STATUS" && printf '%s\n' "$2" >"$STATUS/$1.gate"; return 0; }
+gate_clear() { [ -f "$STATUS/$1.gate" ] || return 0; rm -f -- "${STATUS:?}/${1:?}.gate"; [ -z "${2:-}" ] || blog "GATE $1: released ($2)"; }
+gate_holds() { # lane -> 0, with GATE_WHY, while its finished work waits for a review or the merge queue
+  on_val "$LAND_GATE" && [ -f "$STATUS/$1.gate" ] || return 1
+  local k v st=""; read -r k v <"$STATUS/$1.gate"
+  case "$k" in
+    review) [ -d "$REVIEWS/$v" ] || { gate_clear "$1"; return 1; }
+            read -r st _ <"$REVIEWS/$v/state" 2>/dev/null
+            if [ "$st" = changes ]; then GATE_WHY="lane $1's review asked for changes; waits for the fix and its next done (or: cc-parallel review release $1)"
+            else GATE_WHY="lane $1's finished work ($(kv "$REVIEWS/$v/info" code) ${v##*-}) is in review (${st:-queued})"; fi ;;
+    merge)  GATE_WHY="lane $1's finished work (${v:0:8}) waits to land in the merge queue (or: cc-parallel review release $1)" ;;
+    *) gate_clear "$1"; return 1 ;;
+  esac
+  return 0
+}
+lane_still_on() { sprint_open "$1" && [ "$SP_CODE" = "$2" ]; }   # LANE CODE: the lane's current task is still CODE
+send_back() { inbox_put "$1" relay "$2 $(sha8 "$PROMPT_DIR/$2")" >/dev/null && blog "SEND-BACK $1: $2"; }   # LANE FILE: "read FILE", typed by the relay
+
+landed_watch() { # the relay, every poll before the inbox: a lane's new `done` is reviewed, or queued to land
+  review_on || merge_on || return 0
+  mkdir -p "$REVIEWS" "$MERGE" || return 0
+  [ -f "$REVIEWS/.since" ] || date +%s >"$REVIEWS/.since"   # dones from before the feature was turned on are left alone
+  local l seen since; read -r since <"$REVIEWS/.since"
+  for l in $LANES; do
+    done_latest "$l"; [ "$DN_EPOCH" -gt 0 ] || continue
+    seen="$since"; [ -f "$REVIEWS/.seen-$l" ] && read -r seen <"$REVIEWS/.seen-$l"
+    [ "$DN_EPOCH" -gt "${seen:-0}" ] || continue
+    printf '%s\n' "$DN_EPOCH" >"$REVIEWS/.seen-$l"
+    landed_new "$l" "$DN_CODE"
+  done
+  return 0
+}
+landed_new() { # LANE CODE: the lane's task said done: review its commits, or queue them to land
+  local l="$1" code="$2" d head base n br t
+  case "$code" in REVIEW-*) return 0 ;; esac   # a review task's own done: it wrote a verdict, not commits
+  gate_clear "$l" "lane $l ran done again"
+  if is_remote "$l"; then blog "REVIEW $l: $code ran on $(lane_host "$l"); review and the merge queue cover local lanes only"; return 0; fi
+  d="$(lane_dir "$l")"; head="$(cgit -C "$d" rev-parse -q --verify HEAD 2>/dev/null)" || return 0
+  base="$(land_base)"; [ -n "$base" ] || { blog "REVIEW $l: no target branch to measure $code against (set MERGE_TARGET)"; return 0; }
+  br="$(cgit -C "$d" symbolic-ref -q --short HEAD 2>/dev/null)"; t="$(merge_target 2>/dev/null)"
+  if [ -n "$br" ] && [ "$br" = "$t" ]; then blog "REVIEW $l: $code was committed on $t itself: nothing to review or land"; return 0; fi
+  n="$(cgit -C "$d" rev-list --count "$base..$head" 2>/dev/null || echo 0)"
+  if [ "$n" = 0 ]; then blog "REVIEW $l: $code is done with no commits ahead of $base: nothing to review or land"; return 0; fi
+  [ -z "$(cgit -C "$d" status --porcelain --untracked-files=no 2>/dev/null)" ] || blog "REVIEW $l: $code left uncommitted changes; only its commits count"
+  if review_on; then review_add "$l" "$head" "$code"
+  elif merge_on; then merge_add "$l" "$head" "$code" -; fi
+}
+
+# --- review ---------------------------------------------------------------------------------------------------
+write_review_prompt() { # the review's prompt template, once; edit it in $CONF_DIR/review-prompt.txt
+  local f="$CONF_DIR/review-prompt.txt"; [ -f "$f" ] && return 0
+  mkdir -p "$CONF_DIR"; cat >"$f" <<'PROMPT'
+You are reviewing work another agent finished in lane {lane} for task {code}, before it lands on {target}. This is
+review round {round} of at most {max}.
+The task it was given: {task}
+The lane's worktree: {dir} (branch {branch}, commit {sha}). Its commits since {base} are listed in {log};
+the whole diff is {diff}.
+
+Review it as a careful senior engineer would, reading the code around every change in the worktree:
+1. Scope: does it do what the task asked, and nothing it was told not to? Name files it should not have touched.
+2. Correctness: bugs, missed edge cases, error handling, races, and security (injection, secrets, unsafe paths).
+3. Tests: is each new behaviour tested, and would the existing tests still pass? Read them; do not run builds.
+4. Landing: anything that breaks other work on {target}: renamed interfaces, migrations, version or changelog clashes.
+Do not edit the repository, build, commit or push. Write {verdict} and nothing else. Its first line is exactly
+"VERDICT: approve" or "VERDICT: changes". Approve when nothing must change before it lands, and list minor points under
+"Notes". Ask for changes only for what must be fixed first: numbered items, each with file:line and what to do.
+PROMPT
+}
+review_prompt() { # REVIEW-DIR VERDICT-PATH -> the filled-in prompt on stdout
+  local r="$1" p task f
+  write_review_prompt; p="$(<"$CONF_DIR/review-prompt.txt")"
+  task="$(kv "$r/info" task)"; f="$PROMPT_DIR/$task"
+  if [ -n "$task" ] && [ -f "$f" ]; then task="$f (read it whole first)"; else task="not on record; judge the commits by their messages"; fi
+  p="${p//\{lane\}/$(kv "$r/info" lane)}"; p="${p//\{code\}/$(kv "$r/info" code)}"; p="${p//\{target\}/$(kv "$r/info" target)}"
+  p="${p//\{round\}/$(kv "$r/info" round)}"; p="${p//\{max\}/$REVIEW_MAX_ROUNDS}"; p="${p//\{task\}/$task}"
+  p="${p//\{dir\}/$(kv "$r/info" dir)}"; p="${p//\{branch\}/$(kv "$r/info" branch)}"; p="${p//\{sha\}/$(kv "$r/info" sha)}"
+  p="${p//\{base\}/$(kv "$r/info" base)}"; p="${p//\{log\}/$r/log.txt}"; p="${p//\{diff\}/$r/diff.patch}"; p="${p//\{verdict\}/$2}"
+  printf '%s\n' "$p"
+}
+review_add() { # LANE SHA CODE [STATE]: a review directory with the commits and the diff; review_tick hands it out
+  local l="$1" sha="$2" code="$3" id r d base mb round task="" kb
+  id="$l-${sha:0:12}"; r="$REVIEWS/$id"; [ -e "$r" ] && return 0
+  mkdir -p "$r" || return 0
+  d="$(lane_dir "$l")"; base="$(land_base)"; mb="$(cgit -C "$d" merge-base "$base" "$sha" 2>/dev/null)" || mb="$base"
+  cgit -C "$d" log --stat --format='commit %H%nAuthor: %an <%ae>%nDate:   %ad%n%n    %s%n' "$mb..$sha" >"$r/log.txt" 2>/dev/null
+  cgit -C "$d" diff --no-color "$mb" "$sha" >"$r/diff.patch" 2>/dev/null
+  kb="$(( $(fsize "$r/diff.patch" || echo 0) / 1024 ))"
+  if [ "$kb" -gt "$REVIEW_MAX_DIFF_KB" ]; then
+    head -c $(( REVIEW_MAX_DIFF_KB * 1024 )) -- "$r/diff.patch" >"$r/diff.cut" && mv -f -- "$r/diff.cut" "$r/diff.patch"
+    printf '\n\n[cut at %s KB of %s KB: read the rest with git diff %s %s in %s]\n' "$REVIEW_MAX_DIFF_KB" "$kb" "${mb:0:12}" "${sha:0:12}" "$d" >>"$r/diff.patch"
+  fi
+  round=$(( $(awk -v l="$l" -v c="$code" '$2 == l && $4 == c' "$REVIEWS/log" 2>/dev/null | grep -c '') + 1 ))
+  [ -f "$STATUS/$l.file" ] && lane_still_on "$l" "$code" && IFS= read -r task <"$STATUS/$l.file"
+  { printf 'lane=%s\nsha=%s\ncode=%s\nbase=%s\ntarget=%s\nround=%s\ntask=%s\ndir=%s\n' "$l" "$sha" "$code" "$mb" "$(merge_target 2>/dev/null || echo "$base")" "$round" "$task" "$d"
+    printf 'branch=%s\nqueued=%s\n' "$(cgit -C "$d" symbolic-ref -q --short HEAD 2>/dev/null || echo detached)" "$(date +%s)"; } >"$r/info"
+  echo "${4:-queued}" >"$r/state"
+  [ -n "${4:-}" ] || gate_set "$l" "review $id"
+  blog "REVIEW $l: $code ${sha:0:8} queued (round $round, $(grep -c '^commit ' "$r/log.txt") commit(s), by ${4:+hand, }$REVIEW_BY)"
+}
+verdict_of() { # file -> approve | changes | nothing (no verdict line)
+  [ -f "$1" ] || return 0
+  sed -n 's/^[[:space:]#*>]*[Vv][Ee][Rr][Dd][Ii][Cc][Tt]:[[:space:]*]*\([A-Za-z]*\).*/\1/p' "$1" | head -n 1 | tr '[:upper:]' '[:lower:]' | grep -xE 'approve|changes'
+  return 0
+}
+review_pick_lane() { # AUTHOR -> a lane free to review now (local, not the author, idle or done, nothing queued)
+  local l; for l in ${REVIEW_LANES:-$LANES}; do
+    [ "$l" = "$1" ] && continue; is_lane "$l" && ! is_remote "$l" || continue
+    [ -f "$STATUS/$l.gate" ] || [ -f "$STATUS/$l.reviewing" ] && continue
+    budget_capped "$l" && continue
+    lane_has "$l" && lane_free "$l" >/dev/null || continue
+    printf '%s' "$l"; return 0
+  done; return 1
+}
+review_to_lane() { # REVIEW-DIR LANE: a ground-mode review task in PROMPT_DIR, queued for LANE; its verdict comes back as a file
+  local r="$1" rl="$2" id f model ex="" a
+  id="$(basename -- "$r")"; f="REVIEW-$id.md"; a="$(lane_agent "$rl")"
+  { printf '# REVIEW-%s · review lane %s'"'"'s %s\n\n**Kind:** a read-only review.\n\n' "$id" "$(kv "$r/info" lane)" "$(kv "$r/info" code)"
+    review_prompt "$r" "$PROMPT_DIR/REVIEW-${id}_VERDICT.md"; } >"$PROMPT_DIR/$f" || return 1
+  model="$REVIEW_MODEL"; [ "$a" = claude ] || model="$(lane_default_model "$rl")"
+  agent_pick "$a" "$PROMPT_DIR/$f" "$model" || { blog "REVIEW $(kv "$r/info" lane): lane $rl cannot run it: $PICK_WHY"; return 1; }
+  lane_runs_agent "$rl" && ex=" next"
+  inbox_put "$rl" launch "$f $model ground $(sha8 "$PROMPT_DIR/$f")$ex" >/dev/null || return 1
+  printf '%s\n' "$id" >"$STATUS/$rl.reviewing"
+  printf 'lane %s %s\n' "$rl" "$(date +%s)" >"$r/state"
+  blog "REVIEW $(kv "$r/info" lane): $(kv "$r/info" code) goes to lane $rl ($f)"
+}
+review_tick() { # the relay, every poll: hand queued reviews out, collect lane verdicts, keep the round runner going
+  review_on && [ -d "$REVIEWS" ] || return 0
+  local r st a b rl id want_round=""
+  for r in "$REVIEWS"/*/; do
+    r="${r%/}"; [ -f "$r/state" ] || continue; st=""; a=""; b=""; read -r st a b <"$r/state"
+    case "$st" in
+      queued)
+        if [ "$REVIEW_BY" = lane ]; then
+          if rl="$(review_pick_lane "$(kv "$r/info" lane)")" && review_to_lane "$r" "$rl"; then continue; fi
+          [ $(( $(date +%s) - $(kv "$r/info" queued) )) -lt "$REVIEW_LANE_WAIT" ] && continue
+          blog "REVIEW $(kv "$r/info" lane): no lane free to review for ${REVIEW_LANE_WAIT}s; a round reviews it"; echo round >"$r/state"
+        fi
+        want_round=1 ;;
+      round) want_round=1 ;;
+      lane)
+        id="$(basename -- "$r")"
+        if [ -n "$(verdict_of "$PROMPT_DIR/REVIEW-${id}_VERDICT.md")" ]; then
+          cp -f -- "$PROMPT_DIR/REVIEW-${id}_VERDICT.md" "$r/verdict.md"; rm -f -- "${STATUS:?}/${a:?}.reviewing"; review_finish "$r" "lane $a"
+        elif [ $(( $(date +%s) - ${b:-0} )) -ge "$REVIEW_TIMEOUT" ]; then
+          rm -f -- "${STATUS:?}/${a:?}.reviewing"; review_finish "$r" "lane $a" "no verdict from lane $a in ${REVIEW_TIMEOUT}s"
+        fi ;;
+    esac
+  done
+  [ -n "$want_round" ] && ! lock_held "$REVIEWS/run.d" && detach "$SELF" review run
+  return 0
+}
+review_round() { # REVIEW-DIR: a headless Claude Code round writes verdict.md (it may read, and write that one file)
+  local r="$1" m rc d
+  m="$(floored "$REVIEW_MODEL")" || { review_finish "$r" round "REVIEW_MODEL $REVIEW_MODEL is below MODEL_FLOOR $MODEL_FLOOR (refuse)"; return 0; }
+  d="$(kv "$r/info" dir)"; review_prompt "$r" "$r/verdict.md" >"$r/prompt.txt"
+  printf 'running %s %s\n' "$(date +%s)" "$m" >"$r/state"
+  blog "REVIEW $(kv "$r/info" lane): $(kv "$r/info" code) round started ($m)"
+  # As plan close: headless, allowed nothing that would ask. The prompt goes on stdin, named inside the command.
+  ( cd "$d" && run_timeout "$REVIEW_TIMEOUT" bash -c '"$@" <"$0"' "$r/prompt.txt" "$CLAUDE_BIN" -p --model "$m" \
+      --permission-mode dontAsk --add-dir "$r" --add-dir "$PROMPT_DIR" \
+      --allowedTools "Read,Grep,Glob,Bash(git log *),Bash(git show *),Bash(git diff *),Write(/$r/verdict.md)" >"$r/round.log" 2>&1 )
+  rc=$?
+  if [ "$rc" = 0 ]; then review_finish "$r" "round $m"; else review_finish "$r" "round $m" "the round failed (rc=$rc; see $r/round.log)"; fi
+}
+review_finish() { # REVIEW-DIR BY [ERROR]: record the verdict and act on it
+  local r="$1" rby="$2" err="${3:-}" v l code sha round f note
+  l="$(kv "$r/info" lane)"; code="$(kv "$r/info" code)"; sha="$(kv "$r/info" sha)"; round="$(kv "$r/info" round)"
+  v=""; [ -n "$err" ] || v="$(verdict_of "$r/verdict.md")"
+  [ -n "$v" ] || { v=error; err="${err:-no VERDICT line in $r/verdict.md}"; }
+  printf '%s %s %s\n' "$v" "$(date +%s)" "$rby" >"$r/state"
+  printf '%s %s %s %s %s %s %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$v" "$round" "${rby// /:}" >>"$REVIEWS/log"
+  blog "REVIEW $l: $code ${sha:0:8} $v (round $round, by $rby)${err:+: $err}"
+  if [ "$v" = error ]; then land_event REVIEW "$r" "$l" review-error; else land_event REVIEW "$r/verdict.md" "$l" "review-$v"; fi
+  case "$v" in
+    approve) if merge_on; then merge_add "$l" "$sha" "$code" "$(basename -- "$r")"; else gate_clear "$l" "review approved"; fi ;;
+    changes)
+      if on_val "$REVIEW_SEND_BACK" && [ "$round" -lt "$REVIEW_MAX_ROUNDS" ] && lane_still_on "$l" "$code"; then
+        f="${code}_REVIEW_${round}.md"
+        { printf '# %s review, round %s of %s: changes asked for\n\n' "$code" "$round" "$REVIEW_MAX_ROUNDS"
+          printf 'Another reviewer (%s) read your commits up to %s and asks for the changes below before they land.\n' "$rby" "${sha:0:12}"
+          printf 'Fix each numbered item (or, where you are sure it is wrong, say why in your report), run the tests, commit\n'
+          printf 'and push as your task file says, then run `%s done %s` again. That starts the next review.\n\n---\n\n' "$SELF" "$code"
+          cat -- "$r/verdict.md"; } >"$PROMPT_DIR/$f" && send_back "$l" "$f"
+      else
+        note="REVIEW_SEND_BACK is off"; [ "$round" -ge "$REVIEW_MAX_ROUNDS" ] && note="round $round of REVIEW_MAX_ROUNDS $REVIEW_MAX_ROUNDS"
+        lane_still_on "$l" "$code" || note="lane $l has moved on to another task"
+        blog "REVIEW $l: $code needs changes and waits for you ($note): $r/verdict.md"; gate_clear "$l" "$note"
+      fi ;;
+    *) gate_clear "$l" "the review could not run" ;;
+  esac
+}
+cmd_review_run() { # the round runner: one round at a time, oldest first, while the machine is free
+  mkdir -p "$REVIEWS"; mk_lock "$REVIEWS/run.d" || return 0
+  trap 'rm -rf -- "${REVIEWS:?}/run.d"' EXIT
+  local r st pick q best
+  while :; do
+    pick=""; best=""
+    for r in "$REVIEWS"/*/; do
+      r="${r%/}"; st=""; read -r st _ <"$r/state" 2>/dev/null
+      case "$st" in queued) [ "$REVIEW_BY" = lane ] && continue ;; round) ;; *) continue ;; esac
+      q="$(kv "$r/info" queued)"; { [ -z "$best" ] || [ "${q:-0}" -lt "$best" ]; } && { best="${q:-0}"; pick="$r"; }
+    done
+    [ -n "$pick" ] || break
+    machine_hold && { blog "REVIEW waits: $HOLD_WHY"; break; }
+    review_round "$pick"
+  done
+}
+
+# --- merge queue ----------------------------------------------------------------------------------------------
+merge_add() { # LANE SHA CODE REVIEW-ID|-: join the queue (once per commit)
+  mkdir -p "$MERGE"; q_lock || { blog "MERGE $1: the queue stayed locked; ${2:0:8} not queued"; return 1; }
+  if [ -f "$MERGE/queue" ] && awk -v s="$2" '$3 == s { f = 1 } END { exit !f }' "$MERGE/queue"; then q_unlock; return 0; fi
+  printf '%s %s %s %s %s\n' "$(date +%s)" "$1" "$2" "$3" "${4:--}" >>"$MERGE/queue"
+  local n; n="$(grep -c '' "$MERGE/queue")"; q_unlock
+  gate_set "$1" "merge $2"
+  blog "MERGE $1: $3 ${2:0:8} queued to land on $(merge_target 2>/dev/null || echo '?') (position $n)"
+}
+merge_drop() { # SHA: take its entry out of the queue
+  q_lock || return 1
+  [ -f "$MERGE/queue" ] && awk -v s="$1" '$3 != s' "$MERGE/queue" >"$MERGE/queue.$$" && mv -f -- "$MERGE/queue.$$" "$MERGE/queue"
+  q_unlock
+}
+merge_tick() { # the relay, every MERGE_EVERY polls: keep the runner going while the queue has entries; re-read overlaps after a landing
+  [ -f "$MERGE/rescan" ] && { rm -f -- "${MERGE:?}/rescan"; conflict_scan; }
+  merge_on && [ -s "$MERGE/queue" ] && ! lock_held "$MERGE/run.d" && detach "$SELF" merge run
+  return 0
+}
+merge_holder() { # BRANCH -> the worktree that has it checked out, if any
+  cgit -C "$REPO" worktree list --porcelain 2>/dev/null | awk -v b="refs/heads/$1" '/^worktree / { w = substr($0, 10) } $0 == "branch " b { print w; exit }'
+}
+MERGE_SAID=""
+merge_say() { [ "$1" = "$MERGE_SAID" ] || { blog "MERGE $1"; MERGE_SAID="$1"; }; }
+merge_one() { # "epoch lane sha code review" -> 0: finished with it (landed or failed); 2: leave it for a later run
+  local _e l sha code rid t tsha w new rc files holder hl st lg tries
+  read -r _e l sha code rid <<<"$1"
+  mkdir -p "$MERGE/runs"; lg="$MERGE/runs/$(date -u +%Y%m%dT%H%M%S)-$l-${sha:0:8}.log"
+  t="$(merge_target)" || { merge_result "$1" failed - "no target branch (set MERGE_TARGET)" "$lg"; return 0; }
+  if [ "$MERGE_LAND" = push ]; then
+    run_timeout 120 git -C "$REPO" fetch -q "$MERGE_REMOTE" "$t" >>"$lg" 2>&1 || { merge_say "fetch of $t from $MERGE_REMOTE failed; tried again later"; return 2; }
+    tsha="$(cgit -C "$REPO" rev-parse -q --verify "FETCH_HEAD^{commit}" 2>/dev/null)"
+  else tsha="$(cgit -C "$REPO" rev-parse -q --verify "refs/heads/$t^{commit}" 2>/dev/null)"; fi
+  [ -n "$tsha" ] || { merge_result "$1" failed - "target $t does not resolve" "$lg"; return 0; }
+  cgit -C "$REPO" cat-file -e "$sha^{commit}" 2>/dev/null || { merge_result "$1" failed - "commit ${sha:0:12} is gone" "$lg"; return 0; }
+  if cgit -C "$REPO" merge-base --is-ancestor "$sha" "$tsha"; then merge_result "$1" already "${tsha:0:12}" "already on $t" "$lg"; return 0; fi
+  w="$MERGE/work"
+  if ! git -C "$w" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+    rm -rf -- "${MERGE:?}/work"; git -C "$REPO" worktree prune 2>/dev/null
+    git -C "$REPO" worktree add -q --detach "$w" "$tsha" >>"$lg" 2>&1 || { merge_say "cannot make the merge worktree $w (see $lg)"; return 2; }
+  fi
+  git -C "$w" rebase --abort >/dev/null 2>&1; git -C "$w" reset -q --hard >>"$lg" 2>&1; git -C "$w" clean -fdq >>"$lg" 2>&1
+  git -C "$w" checkout -q --detach "$sha" >>"$lg" 2>&1 || { merge_result "$1" failed - "cannot check out ${sha:0:12}" "$lg"; return 0; }
+  if ! cgit -C "$w" merge-base --is-ancestor "$tsha" "$sha"; then
+    echo "== rebase ${sha:0:12} onto $t ${tsha:0:12}" >>"$lg"
+    [ -n "$(git -C "$w" config user.email)" ] || export GIT_COMMITTER_NAME="cc-parallel" GIT_COMMITTER_EMAIL="cc-parallel@localhost"
+    if ! git -C "$w" rebase -q "$tsha" >>"$lg" 2>&1; then
+      files="$(git -C "$w" diff --name-only --diff-filter=U 2>/dev/null)"; git -C "$w" rebase --abort >/dev/null 2>&1
+      merge_result "$1" conflict - "rebase onto $t conflicts in $(conflict_list "$files")" "$lg"; return 0
+    fi
+  fi
+  new="$(git -C "$w" rev-parse HEAD)"
+  if [ -n "$MERGE_TEST" ]; then
+    echo "== MERGE_TEST: $MERGE_TEST" >>"$lg"
+    ( cd "$w" && run_timeout "$MERGE_TIMEOUT" sh -c "$MERGE_TEST" ) >>"$lg" 2>&1; rc=$?
+    [ "$rc" = 0 ] || { merge_result "$1" failed - "MERGE_TEST failed (rc=$rc)" "$lg"; return 0; }
+  fi
+  echo "== land ${new:0:12} on $t ($MERGE_LAND)" >>"$lg"
+  if [ "$MERGE_LAND" = push ]; then
+    tries="$(grep -c " ${sha:0:12} [^ ]* push-fail " "$MERGE/log" 2>/dev/null)"
+    if ! run_timeout 300 git -C "$w" push -q "$MERGE_REMOTE" "$new:refs/heads/$t" >>"$lg" 2>&1; then
+      [ "${tries:-0}" -ge 4 ] && { merge_result "$1" failed - "push to $MERGE_REMOTE $t failed 5 times" "$lg"; return 0; }
+      printf '%s %s %s %s push-fail - see %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$lg" >>"$MERGE/log"
+      merge_say "push of $l ${sha:0:8} to $MERGE_REMOTE $t failed; tried again later"; return 2
+    fi
+    holder="$(merge_holder "$t")"   # keep the local branch in step when nothing has it checked out
+    [ -z "$holder" ] && cgit -C "$REPO" merge-base --is-ancestor "refs/heads/$t" "$new" 2>/dev/null && git -C "$REPO" update-ref "refs/heads/$t" "$new" 2>/dev/null
+  else
+    holder="$(merge_holder "$t")"
+    if [ -z "$holder" ]; then
+      git -C "$REPO" update-ref "refs/heads/$t" "$new" "$tsha" >>"$lg" 2>&1 || { merge_say "$t moved while ${sha:0:8} was tested; tried again"; return 2; }
+    else   # the target is checked out (often in the main checkout, the first lane's): move it only while clean and that lane not working
+      hl=""; for st in $LANES; do [ "$(lane_dir "$st")" = "$holder" ] && hl="$st"; done; st=""
+      [ -n "$hl" ] && [ -f "$STATUS/$hl" ] && read -r st _ <"$STATUS/$hl"
+      if [ -n "$(cgit -C "$holder" status --porcelain --untracked-files=no 2>/dev/null)" ] || [ "$st" = working ] || [ "$st" = starting ]; then
+        merge_say "$t is checked out in $holder${hl:+ (lane $hl, ${st:-?})} with work going on; ${sha:0:8} lands once it is clean and not working"; return 2
+      fi
+      git -C "$holder" merge -q --ff-only "$new" >>"$lg" 2>&1 || { merge_say "$t in $holder did not fast-forward to ${new:0:8}; tried again"; return 2; }
+    fi
+  fi
+  local how="on $t"; [ "$new" = "$sha" ] || how="$how, rebased"
+  if [ -n "$MERGE_TEST" ]; then how="$how, tests passed"; else how="$how, untested (no MERGE_TEST)"; fi
+  merge_result "$1" landed "${new:0:12}" "$how" "$lg" "$tsha" "$new"
+}
+merge_result() { # ENTRY OUTCOME NEW12 DETAIL LOG [OLD NEW]: record it, tell the wake and the lanes, take it off the queue
+  local _e l sha code rid out="$2" detail="$4" lg="$5" f files o ov="" n
+  read -r _e l sha code rid <<<"$1"
+  merge_drop "$sha"
+  printf '%s %s %s %s %s %s %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$out" "$3" "$detail" >>"$MERGE/log"
+  echo "== $out: $detail" >>"$lg"
+  blog "MERGE $l: $code ${sha:0:8} $out: $detail"
+  case "$out" in
+    landed|already)
+      gate_clear "$l" "its work landed"
+      if [ -n "${6:-}" ]; then   # the radar: who else is changing what just landed
+        files="$(cgit -C "$REPO" diff --name-only "$6" "$7" 2>/dev/null)"
+        for o in $LANES; do
+          [ "$o" = "$l" ] && continue; [ -f "$STATUS/$o.files" ] || continue
+          n="$(grep -Fx -f <(printf '%s\n' "$files") "$STATUS/$o.files" 2>/dev/null)"; [ -n "$n" ] && ov="$ov; lane $o: $(conflict_list "$n")"
+        done
+        [ -z "$ov" ] || { blog "MERGE note: other lanes are changing files that just landed, and should rebase onto $(merge_target): ${ov#; }"; printf 'overlaps: %s\n' "${ov#; }" >>"$lg"; }
+        : >"$MERGE/rescan"
+      fi
+      land_event MERGED "$lg" "$l" merged ;;
+    *)
+      land_event MERGE_FAILED "$lg" "$l" "merge-$out"
+      if on_val "$MERGE_SEND_BACK" && lane_still_on "$l" "$code"; then
+        f="${code}_MERGE_$(date -u +%H%M%S).md"
+        { printf '# %s could not land: %s\n\n' "$code" "$out"
+          printf 'Your commit %s did not land on %s: %s.\n' "${sha:0:12}" "$(merge_target)" "$detail"
+          printf 'The merge queue'"'"'s log is %s; its last lines are below.\n\n' "$lg"
+          printf 'Bring your branch up to date (git rebase %s), resolve what conflicts, run the tests, commit and push as your\n' "$(merge_target)"
+          printf 'task file says, then run `%s done %s` again; the queue takes it from there.\n\n```\n' "$SELF" "$code"
+          tail -n 40 -- "$lg"; printf '```\n'; } >"$PROMPT_DIR/$f" && send_back "$l" "$f"
+      else gate_clear "$l" "it did not land ($out) and waits for you"; fi ;;
+  esac
+}
+cmd_merge_run() { # the runner: the queue's entries in order, one at a time, while the machine is free
+  need_repo; mkdir -p "$MERGE"
+  mk_lock "$MERGE/run.d" || { echo "merge: a run is going already (pid $(cat "$MERGE/run.d/pid" 2>/dev/null))"; return 0; }
+  trap 'rm -rf -- "${MERGE:?}/run.d"' EXIT
+  local e rc
+  while :; do
+    e=""; [ -s "$MERGE/queue" ] && IFS= read -r e <"$MERGE/queue"; [ -n "$e" ] || break
+    machine_hold && { merge_say "waits: $HOLD_WHY"; break; }
+    merge_one "$e"; rc=$?; [ "$rc" = 0 ] || break
+  done
+}
+
+# --- commands and status --------------------------------------------------------------------------------------
+ago_of() { age_str $(( $(date +%s) - ${1:-0} )); }
+review_status() { # status's review line (read-only)
+  review_on || return 0
+  local r st n_q=0 n_r=0 run="" last e l s c v
+  for r in "$REVIEWS"/*/; do r="${r%/}"; [ -f "$r/state" ] || continue; read -r st _ <"$r/state"
+    case "$st" in queued|round) n_q=$((n_q + 1)) ;; running|lane) n_r=$((n_r + 1)); run="$run, $(kv "$r/info" lane) $(kv "$r/info" code)" ;; esac; done
+  last="$([ -f "$REVIEWS/log" ] && tail -n 1 "$REVIEWS/log")"
+  printf 'review: on (by %s, %s): %s running%s, %s queued' "$REVIEW_BY" "$REVIEW_MODEL" "$n_r" "${run:+ (${run#, })}" "$n_q"
+  [ -n "$last" ] && { read -r e l s c v _ <<<"$last"; printf '; last: %s %s %s, %s ago' "$l" "$c" "$v" "$(ago_of "$e")"; }
+  echo
+}
+merge_status() { # status's merge queue line (read-only)
+  merge_on || return 0
+  local n=0 w="" e l s c o last
+  [ -f "$MERGE/queue" ] && while read -r e l s c _; do [ -n "$s" ] || continue; n=$((n + 1)); w="$w, $l $c"; done <"$MERGE/queue"
+  last="$([ -f "$MERGE/log" ] && grep -v ' push-fail ' "$MERGE/log" | tail -n 1)"
+  printf 'merge queue: on, to %s (%s, %s): %s waiting%s' "$(merge_target 2>/dev/null || echo '?')" "$MERGE_LAND" "$([ -n "$MERGE_TEST" ] && echo tested || echo untested)" "$n" "${w:+ (${w#, })}"
+  lock_held "$MERGE/run.d" && printf ', landing now'
+  [ -n "$last" ] && { read -r e l s c o _ <<<"$last"; printf '; last: %s %s %s, %s ago' "$l" "$c" "$o" "$(ago_of "$e")"; }
+  echo
+}
+lane_ahead() { # LANE -> sets AH_HEAD; 0 when the lane has commits ahead of the target (dies with why otherwise)
+  is_remote "$1" && die "lane $1 is on $(lane_host "$1"); review and the merge queue cover local lanes only"
+  local d; d="$(lane_dir "$1")"; AH_HEAD="$(cgit -C "$d" rev-parse -q --verify HEAD 2>/dev/null)" || die "lane $1 has no commit"
+  [ "$(cgit -C "$d" rev-list --count "$(land_base)..$AH_HEAD" 2>/dev/null || echo 0)" -gt 0 ] || die "lane $1 has no commits ahead of $(land_base)"
+}
+cmd_review() {
+  need_repo; mkdir -p "$REVIEWS"
+  local l e s c v rd by code="" id
+  case "${1:-}" in
+    "") if review_on; then review_status; else echo "review is off (REVIEW=$REVIEW)"; fi
+        [ -f "$REVIEWS/log" ] && { echo "recent:"; tail -n 15 "$REVIEWS/log" | while read -r e l s c v rd by; do printf '  %s ago  lane %s %s %s: %s (round %s, by %s)\n' "$(ago_of "$e")" "$l" "$c" "${s:0:8}" "$v" "$rd" "${by//:/ }"; done; }
+        for l in $LANES; do gate_holds "$l" && echo "gate: $GATE_WHY"; done; return 0 ;;
+    run) cmd_review_run ;;
+    release) is_lane "${2:-}" || die "review: usage: cc-parallel review release LANE"
+             [ -f "$STATUS/$2.gate" ] || { echo "lane $2 has no gate"; return 0; }
+             gate_clear "$2" "by hand"; echo "lane $2: released; a launch queued --after-done can start" ;;
+    *) is_lane "$1" || die "review: usage: cc-parallel review [LANE | release LANE]"
+       lane_ahead "$1"; sprint_open "$1" && code="$SP_CODE"; id="$1-${AH_HEAD:0:12}"
+       [ -e "$REVIEWS/$id" ] && die "review: $id has a review already ($(cut -d' ' -f1 "$REVIEWS/$id/state")): $REVIEWS/$id"
+       machine_hold && die "review: held: $HOLD_WHY"
+       review_add "$1" "$AH_HEAD" "${code:-$1}" manual
+       echo "review $id: a round ($REVIEW_MODEL) in $(lane_dir "$1")"
+       review_round "$REVIEWS/$id"; echo "review $id: $(cut -d' ' -f1 "$REVIEWS/$id/state") · $REVIEWS/$id/verdict.md" ;;
+  esac
+}
+cmd_merge() {
+  need_repo; mkdir -p "$MERGE"
+  local e l s c rid o n d i=0 x code=""
+  case "${1:-}" in
+    "") if merge_on; then merge_status; else echo "the merge queue is off (MERGE_QUEUE=$MERGE_QUEUE)"; fi
+        [ -s "$MERGE/queue" ] && { echo "waiting, in order:"; while read -r e l s c rid; do i=$((i + 1)); printf '  %s. lane %s %s %s, queued %s ago%s\n' "$i" "$l" "$c" "${s:0:8}" "$(ago_of "$e")" "$([ "$rid" = - ] || echo ", reviewed ($rid)")"; done <"$MERGE/queue"; }
+        [ -f "$MERGE/log" ] && { echo "recent:"; grep -v ' push-fail ' "$MERGE/log" | tail -n 10 | while read -r e l s c o n d; do printf '  %s ago  lane %s %s %s: %s%s, %s\n' "$(ago_of "$e")" "$l" "$c" "${s:0:8}" "$o" "$([ "$n" = - ] || echo " as ${n:0:8}")" "$d"; done; }
+        return 0 ;;
+    add) is_lane "${2:-}" || die "merge: usage: cc-parallel merge add LANE"
+         lane_ahead "$2"; sprint_open "$2" && code="$SP_CODE"
+         merge_add "$2" "$AH_HEAD" "${code:-$2}" - && echo "queued lane $2 ${AH_HEAD:0:8} to land on $(merge_target)" ;;
+    remove) is_lane "${2:-}" || die "merge: usage: cc-parallel merge remove LANE"
+            s="$(awk -v l="$2" '$2 == l { print $3 }' "$MERGE/queue" 2>/dev/null)"; [ -n "$s" ] || { echo "lane $2 has nothing in the queue"; return 0; }
+            for x in $s; do merge_drop "$x"; done; gate_clear "$2" "taken off the merge queue"; blog "MERGE $2: taken off the queue by hand"; echo "lane $2: taken off the queue" ;;
+    run) cmd_merge_run ;;
+    *) die "merge: usage: cc-parallel merge [add LANE | remove LANE | run]" ;;
+  esac
+}
+review_doctor() { # doctor's lines on review and the merge queue
+  if ! review_on && ! merge_on; then d_ok "review and the merge queue are off (REVIEW, MERGE_QUEUE)"; return 0; fi
+  local l t h
+  if review_on; then
+    case "$REVIEW_BY" in round|lane) ;; *) d_fail "REVIEW_BY $REVIEW_BY is not round or lane" ;; esac
+    if below_floor "$REVIEW_MODEL"; then
+      if floor_refuses; then d_fail "REVIEW_MODEL $REVIEW_MODEL is below MODEL_FLOOR $MODEL_FLOOR: review rounds are refused"
+      else d_warn "REVIEW_MODEL $REVIEW_MODEL is below MODEL_FLOOR $MODEL_FLOOR: rounds run $MODEL_FLOOR"; fi
+    else d_ok "review: by $REVIEW_BY, $REVIEW_MODEL, at most $REVIEW_MAX_ROUNDS round(s) per task, send-back $REVIEW_SEND_BACK, gate $LAND_GATE"; fi
+    if [ "$REVIEW_BY" = lane ] && [ "$(for l in ${REVIEW_LANES:-$LANES}; do is_lane "$l" && ! is_remote "$l" && echo "$l"; done | grep -c '')" -lt 2 ]; then
+      d_warn "REVIEW_BY lane needs two local lanes to choose from: reviews fall back to a round after ${REVIEW_LANE_WAIT}s"
+    fi
+  fi
+  merge_on || return 0
+  if ! t="$(merge_target)"; then d_fail "the merge queue has no target: no main or master in $REPO (set MERGE_TARGET)"; return 0; fi
+  cgit -C "$REPO" rev-parse -q --verify "refs/heads/$t" >/dev/null 2>&1 || d_fail "MERGE_TARGET $t is not a branch in $REPO"
+  case "$MERGE_LAND" in
+    local) h="$(merge_holder "$t")"
+           if [ -n "$h" ]; then d_ok "the merge queue lands on $t, checked out in $h (moved only while clean and its lane is not working)"
+           else d_ok "the merge queue lands on $t"; fi ;;
+    push) if git -C "$REPO" remote get-url "$MERGE_REMOTE" >/dev/null 2>&1; then d_ok "the merge queue pushes to $MERGE_REMOTE $t"
+          else d_fail "MERGE_REMOTE $MERGE_REMOTE is not a remote of $REPO"; fi ;;
+    *) d_fail "MERGE_LAND $MERGE_LAND is not local or push" ;;
+  esac
+  [ -n "$MERGE_TEST" ] || d_warn "MERGE_TEST is empty: branches land after a clean rebase, untested"
+  review_on || d_warn "REVIEW is off: every finished branch joins the merge queue unreviewed"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
 # relay: the watcher. It never runs what a file says. It types one composed, checked line into a lane, or
 # starts `cc-parallel launch` there. Files are moved to sent/ or rejected/, never deleted.
 # ---------------------------------------------------------------------------------------------------------------
@@ -3056,6 +3565,7 @@ cmd_relay() {
     if pressure_on && [ -n "$LAST_LAUNCH" ] && [ $(( $(date +%s) - LAST_LAUNCH )) -lt "$HOLD_LAUNCH_GAP" ]; then
       hold "$f" "waits ${HOLD_LAUNCH_GAP}s after the last launch (HOLD_LAUNCH_GAP), so the machine reading sees it"; return
     fi
+    if [ "$ex" = next ] && [ ! -e "$RELAY/inbox/.armed-$f" ] && gate_holds "$lane"; then hold "$f" "$GATE_WHY"; return; fi
     if [ "$ex" = next ] && [ ! -e "$RELAY/inbox/.armed-$f" ]; then
       # One armed follow-on per lane at a time, and only once the current task has said it is done.
       compgen -G "$RELAY/inbox/.armed-$lane-*" >/dev/null && { hold "$f" "another follow-on for $lane is starting"; return; }
@@ -3190,7 +3700,9 @@ cmd_relay() {
       log "GC start (free $(free_gb) GB)"; cmd_gc 2>&1 | while IFS= read -r line; do log "$line"; done; log "GC end (free $(free_gb) GB)"; GC_DUE=0
     fi
     case "$AUTO_UPDATE" in pull) update_pull; update_restart ;; restart) update_restart ;; esac   # before the inbox: a launch goes out on the new version
+    landed_watch; review_tick   # before the inbox: a new done's review gate is set before its --after-done launch is armed
     for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] || continue; handle "$(basename -- "$p")"; done
+    [[ $MERGE_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % MERGE_EVERY)) -eq 2 ] && merge_tick
     [ $((n % 6)) -eq 3 ] && plan_watch
     [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % CONFLICT_EVERY)) -eq 1 ] && conflict_scan
     [ $((t - BT)) -ge "$BUDGET_CHECK" ] && { budget_watch; BT="$t"; }
@@ -3731,6 +4243,10 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          without touching the lanes (read-only; exit 1 when a check fails)
   cc-parallel conflicts [--now]          files two lanes have both changed, as the relay last saw them (--now:
                                          read git afresh); status, the wall and relay.log show them too
+  cc-parallel review [LANE | release LANE]   reviews of finished lane work (REVIEW=on: the relay starts them when a lane
+                                         runs done); LANE: review its commits now; release: let its next launch start
+  cc-parallel merge [add LANE | remove LANE | run]   the merge queue (MERGE_QUEUE=on): finished work lands on MERGE_TARGET
+                                         in order, rebased and tested (MERGE_TEST) in a worktree of its own (docs/REVIEW.md)
   cc-parallel plan [new GOAL|show|check|go CODE]   one goal split across lanes: plan it, list, show, check
                                          or queue a plan in
                                          $PLANS/CODE (docs/PLANS.md)
@@ -3774,6 +4290,9 @@ case "$sub" in
   plan) cmd_plan "$@" ;;
   conflicts) cmd_conflicts "$@" ;;
   conflict-scan) conflict_scan ;;   # internal: what the relay runs every CONFLICT_EVERY polls
+  review) cmd_review "$@" ;;
+  merge) cmd_merge "$@" ;;
+  land-tick) landed_watch; review_tick; merge_tick ;;   # internal: what the relay runs for review and the merge queue (tests)
   budget) cmd_budget "$@" ;;
   doctor) cmd_doctor "$@" ;;
   dash) cmd_dash "$@" ;;
