@@ -68,7 +68,8 @@ Lanes run Claude Code by default. A lane can run **OpenAI Codex CLI** or **Googl
   - `ON_CHANGE` runs a command whenever a lane turns idle or waiting, for example a desktop notification.
   - The dash (`DASH=on`): the wall as a read-only web page, for a browser here or, opt-in with a token, your phone
     on your own network. Lanes, hold, inbox, wake, plans and sprint metrics; never a prompt, a pane's screen or a
-    token. See [docs/DASH.md](docs/DASH.md).
+    token. With `DASH_CONTROLS=on` it gains token-gated buttons to pause a lane, hold all launches or lift a cap,
+    which go to the relay as checked requests. See [docs/DASH.md](docs/DASH.md) and [docs/CONTROLS.md](docs/CONTROLS.md).
 - **Conflict radar:** once a minute the relay checks which files each lane has changed (its branch since `main`, plus
   uncommitted and untracked files). When two lanes have changed the same file, `status` lists the pair and the files,
   the wall shows `⇄ B` on each lane's title and counts the overlaps, `relay.log` records it, and the wake gets a
@@ -103,6 +104,10 @@ Lanes run Claude Code by default. A lane can run **OpenAI Codex CLI** or **Googl
   hooks, or the pane: changing means working, still for `AGENT_IDLE_SECS` means idle), the line that quits it, and
   whether it can resume a session. Codex resumes its thread after a reboot; token metrics are Claude Code's only.
   Add your own agent in the config: [docs/AGENTS.md](docs/AGENTS.md).
+- **Lessons (optional):** with `LESSONS=on` a lane records, in one sentence, what a later task should know (a check
+  CI enforces, a command that hangs). Once you approve it, every launch it applies to (by lane, tag, mode or agent)
+  gets it in its kickoff, bounded to a few lines, and each lesson keeps a record of how the tasks given it landed.
+  See [docs/LESSONS.md](docs/LESSONS.md).
 - **Back after a boot (optional):** `cc-parallel autostart install` writes a systemd user service (a LaunchAgent on
   macOS) that, when the machine starts, waits for `HOLD_FILE` to say `FREE` and then runs `up`, so a reboot or a
   power cut needs nobody at the keyboard. Off by default; one service per config. See [docs/AUTOSTART.md](docs/AUTOSTART.md).
@@ -231,6 +236,30 @@ cc-parallel review          # REVIEW="on" and MERGE_QUEUE="on" in the config, ME
 cc-parallel merge
 ```
 
+See what got done and what it cost, over a week or for one plan, as text or Markdown
+([docs/BUDGETS.md](docs/BUDGETS.md#the-report)):
+
+```
+cc-parallel report                  # totals, by lane, by model, by day, each task: landed rate and $ per landed task
+cc-parallel report Q910 --md        # one plan's sprints against its budget
+```
+
+Hold every launch, or pause one lane, without touching a running session; lift it again when you are ready
+([docs/CONTROLS.md](docs/CONTROLS.md)):
+
+```
+cc-parallel hold "migrating the database"     # cc-parallel release
+cc-parallel pause C "reviewing its branch"     # cc-parallel resume C
+```
+
+Let lanes learn from each other: with `LESSONS=on`, a lane's `cc-parallel lesson "..."` waits for your review, then
+goes into every later kickoff it matches ([docs/LESSONS.md](docs/LESSONS.md)):
+
+```
+cc-parallel lessons                 # active, proposed, each one's record
+cc-parallel lessons approve L7
+```
+
 See every lane's state, the relay, the hold and what is waiting:
 
 ```
@@ -308,7 +337,8 @@ change:
 | `WAKE_CMD` | empty | A command run once per batch of lane events, so a supervising agent can act when a lane stops or finishes, without polling. It gets `WAKE_EVENTS_FILE`, a file of `<UTC time> <lane or -> <NAME> <path>` lines. See "Waking an agent on lane events" in [docs/RELAY.md](docs/RELAY.md). Empty: no wake. Restart the relay after setting it. |
 | `WAKE_LANE_GLOBS` | empty | `NAME=glob` pairs, relative to each lane's directory, e.g. `"STOP=target/*-scratch/drafts/STOP_QUESTIONS.md"`. A match that is new or changed when the lane turns idle or waiting is a `NAME` event. A lane's `cc-parallel done` is always the event `DONE`. |
 | `WAKE_GLOBAL_GLOBS` | empty | `NAME=glob` pairs with absolute globs, e.g. `"REPORT=$HOME/Downloads/*_REPORT_*.md"`, checked whenever any lane turns idle or waiting. |
-| `WAKE_QUIET_NAMES` | `PAUSED` | Event names that go into the next batch but never start one on their own. |
+| `LESSONS`, `LESSONS_REVIEW`, `LESSONS_MAX`, `LESSONS_CHARS` | `off`, `you`, `6`, `1500` | `on`: a lane may record a lesson for later tasks (`cc-parallel lesson`); once approved (`cc-parallel lessons approve`; `supervisor` lets a wake run approve, `off` skips review) each launch's kickoff gets the matching ones, at most `LESSONS_MAX` and `LESSONS_CHARS`. A new one is a quiet `LESSON` wake event. See [docs/LESSONS.md](docs/LESSONS.md). |
+| `WAKE_QUIET_NAMES` | `PAUSED LESSON` | Event names that go into the next batch but never start one on their own. |
 | `WAKE_TRUSTED_QUIET` | empty | Event names (e.g. `DONE REPORT`) that are quiet only for a trusted lane: one whose last `TRUST_STREAK` tasks ran done with no stop. Fewer check-ins for lanes that keep landing. See [docs/RELAY.md](docs/RELAY.md). |
 | `TRUST_STREAK` | `3` | Tasks in a row that must run done (no stop) before a lane is trusted. |
 | `TRUST_MAX_QUIET` | `14400` | Seconds a trusted lane's quiet event waits before it starts a wake on its own. |

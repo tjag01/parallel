@@ -88,3 +88,21 @@ the next check). Lifting a lane does not lift its plan's cap: `budget lift` says
 
 `status` prints one `budget:` line when caps are set, naming any capped lane or plan; `doctor` warns of a capped
 lane and of a cap it cannot read as a number.
+
+## The report
+
+`cc-parallel report` puts the same numbers into a summary of what got done and what it cost. It is read-only.
+
+```
+cc-parallel report                    the last REPORT_DAYS (7) days: totals, by lane, by model, by day, each task
+cc-parallel report --days 30 --lane C one lane over 30 days
+cc-parallel report Q910               one plan: its budget and spend, each sprint's state, tries, time and cost
+cc-parallel report Q910 --md          the same as Markdown tables, to paste into a PR, a chat or the plan's report
+```
+
+It reads `sprints.log` (each task closed at its lane's next launch) and each lane's current task, which shows as
+`running` with what it has used so far. `LANDED` is the share of tasks that ran `cc-parallel done` among those that
+ended (done, stop or left); `$ PER DONE` divides all the spend, the failed tries included, by the tasks that landed,
+so it is what a landed task really cost. Dollars are the same estimate at `PRICE_<model>` as the caps use. The window
+report lists the plans that went in it or still run, with their spend against their caps. The dash shows the last
+24 h's totals line too.

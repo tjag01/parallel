@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.40 (18 Dec 2026)
+## 0.2.41 (18 Dec 2026)
 
 Keeping lanes off each other's files, so conflicts are rare, caught early and never reach `main`. All off by default.
 See [docs/CONFLICTS.md](docs/CONFLICTS.md).
@@ -25,9 +25,23 @@ See [docs/CONFLICTS.md](docs/CONFLICTS.md).
   step doesn't land and isn't sent back to the lane. Landings are logged with their version.
 - Fix: a landing was logged as "rebased" when only the queue's own commit was added; it now says so only after a rebase.
 - Tests: `tests/claims-smoke.sh` (36 checks); CI runs it on Linux and macOS.
-- Built on 0.2.38 (the merge queue); 0.2.39 is taken by the lessons change.
 
-## 0.2.38 (18 Dec 2026)
+## 0.2.40 (18 Dec 2026)
+
+- **Lessons: lanes learn from each other's tasks** (`LESSONS=on`, off by default; docs/LESSONS.md). Every kickoff
+  tells the agent how to record, in one sentence, what a later task should know (`cc-parallel lesson --code C
+  "..."`, at most `LESSONS_PER_TASK` per task). The relay files new ones in `proposed.md` (a repeat of an active,
+  proposed or retired lesson is skipped) and the wake gets a quiet `LESSON` event. `cc-parallel lessons` lists them;
+  `approve`, `reject`, `drop` and `add` review them (`LESSONS_REVIEW`: `you` by default, `supervisor` lets a wake
+  run approve, `off` skips review; a lane may never approve). Each launch appends the active lessons that match its
+  lane, tags, mode and agent, most specific first, at most `LESSONS_MAX` (6) and `LESSONS_CHARS` (1500); the planner
+  round gets the general ones. Each closed task scores the lessons it was given (`stats`; `sprints.log` field 13 is
+  how many), `lessons` flags one that keeps going out before stops, and compares how tasks given lessons landed with
+  tasks given none. `lessons for LANE FILE` shows what a launch would get; `status` and `doctor` count them; a wake
+  run gets `WAKE_LESSONS` and `WAKE_LESSONS_PROPOSED`. Remote lanes' lessons come back with their hook state.
+  `WAKE_QUIET_NAMES` now defaults to `PAUSED LESSON`.
+
+## 0.2.39 (18 Dec 2026)
 
 - **Cross-lane review.** `REVIEW="on"`: when a lane runs `cc-parallel done` with commits ahead of the target branch,
   someone else reviews them before you do: a headless Claude Code round (`REVIEW_BY=round`, `REVIEW_MODEL` opus, under
@@ -48,6 +62,52 @@ See [docs/CONFLICTS.md](docs/CONFLICTS.md).
   `doctor` lines. Both features are off by default. See [docs/REVIEW.md](docs/REVIEW.md).
 - `launch` records the task file in `status/<lane>.file`, for the reviewer.
 - Tests: `tests/review-merge-smoke.sh` (41 checks); CI runs it on Linux and macOS.
+
+## 0.2.38 (18 Dec 2026)
+
+- **`cc-parallel report`: what got done and what it cost.** Over the last `REPORT_DAYS` (7) days, or `--days N`,
+  optionally `--lane L`: a totals line (tasks done, stopped, left and running; the share that landed; lane time;
+  tokens; estimated dollars and dollars per landed task), then tables by lane, by model and by day, and every task.
+  `report CODE` does one plan: when it went, its budget against its spend, and each sprint's state, tries, time and
+  cost. `--md` prints Markdown tables. It reuses the sprint metrics (`sprints.log`, each lane's current task) and the
+  spend caps' prices and counts, and writes nothing. The dash gains a "Spend · last 24 h" line from the same numbers.
+  See [docs/BUDGETS.md](docs/BUDGETS.md#the-report).
+- Tests: 10 new smoke checks.
+
+## 0.2.37 (18 Dec 2026)
+
+- **Hold and pause by hand.** `cc-parallel hold [WHY]` holds every launch, as `HOLD_FILE` does, until
+  `cc-parallel release`; it is a file of its own and never touches `HOLD_FILE`. `cc-parallel pause LANE [WHY]` makes
+  the relay send that lane no launch and no relay until `cc-parallel resume LANE`. Neither types into a lane: a
+  running session finishes its turn. `status`, the lane's status line and the dash show both; `relay.log` has a
+  `CONTROL` line for each change.
+- **Controls on the dash (`DASH_CONTROLS=on`, off by default).** Pause/Resume on each lane's card, Lift caps on a
+  capped lane, Hold all launches / Release in the machine box. They need the token even on loopback (open the
+  `cc-parallel dash url` address once), carry a form key derived from the token, and refuse another origin; the page
+  still has no script. A click only writes a request (`ACTION [LANE]`) into `$RELAY/control/`, which the relay checks
+  again and applies on its next poll. Scripts can post with `Authorization: Bearer`. See
+  [docs/CONTROLS.md](docs/CONTROLS.md).
+- The dash cookie is now named per port (`ccp_dash_<port>`), so two sessions' dashes on one machine no longer sign
+  each other out; the old name is still accepted.
+- Tests: 21 new smoke checks.
+
+## 0.2.36 (18 Dec 2026)
+
+- **Fix: a lane `up` resumed said "starting" for good.** `restore` resumes a session with no prompt, and none of the
+  lane hooks (UserPromptSubmit, PreToolUse, Notification, Stop, SessionEnd) fires until someone gives it work, so after
+  a reboot its state stayed `starting ... restore` for as long as it sat there (CloudOS lanes G, H and I showed it for
+  21 hours), `doctor` said its hooks might not be firing, and the adaptive wake never counted it. Lanes now also get a
+  `SessionStart` hook: on a resumed session it writes the new state `resumed` (amber, up and waiting with no work). It
+  is not an `idle` event, so it wakes nobody, and a queued launch still replaces the session. A fresh launch's
+  `SessionStart` leaves `starting` for its first prompt. Sessions resumed by an older version, which lack the hook, are
+  shown as `resumed` by `status`, the bars, the dashboard and `doctor` once they have said `starting ... restore` for
+  two minutes. Five smoke checks added.
+- **Fix: stale inbox markers lingered.** A launch file that left the inbox other than through the relay (removed by
+  hand, or by a relay older than the reject fix) left its `.exit-sent-*` / `.armed-*` markers behind for good; a stale
+  `.armed-*` holds that lane's follow-ons. The relay now sweeps such markers into `rejected/` every 12 polls (logged
+  `STALE`, a consumed done marker goes back), and `doctor` says whether a stale marker blocks anything.
+- **`doctor` says why ssh cannot reach a host.** It used to blame keys for every failure. It now tells a host that is
+  off the network (no route, timed out), refuses ssh, does not resolve, has a changed host key, or refuses the key.
 
 ## 0.2.35 (16 Dec 2026)
 

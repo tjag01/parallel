@@ -70,7 +70,8 @@ check "a working lane is not typed into" bash -c "! grep -q 'cut off by a droppe
 # Idle with the error standing still: one resume line.
 CC_PARALLEL_LANE=A "$CCP" hook idle </dev/null >/dev/null 2>&1
 check "an idle lane on a dropped call gets the resume line" wait_for "grep -q 'cut off by a dropped connection' '$HOME/claude-input-A' 2>/dev/null"
-check "the relay logs it with the error it saw" grep -q 'API-RESUME A: typed the resume line (API Error: Connection lost)' "$RL"
+# The relay logs after it has typed the line, so on a slow machine the log can come a moment after the input.
+check "the relay logs it with the error it saw" wait_for "grep -q 'API-RESUME A: typed the resume line (API Error: Connection lost)' '$RL'"
 check "it waited for the error to stand still (not on first sight)" bash -c "[ \$(grep -c 'API-RESUME A: typed' '$RL') -eq 1 ]"
 # The stub prints a fresh error: a second line is allowed (cap 2 an hour), a third is not.
 check "a fresh error screen gets a second line" wait_for "[ \$(grep -c 'cut off by a dropped connection' '$HOME/claude-input-A') -eq 2 ]"
@@ -89,7 +90,7 @@ check "and logged once, not every round" test "$(grep -c 'LOCK build held by' "$
 mv "$LK" "$LK.released-B-Q1-20260101T000000Z"
 check "a released copy is moved into locks-archive" wait_for "[ -d '$WORK/locks/locks-archive/build.lock.released-B-Q1-20260101T000000Z' ]" 120
 check "with its owner file (nothing deleted)" grep -q 'lane B' "$WORK/locks/locks-archive/build.lock.released-B-Q1-20260101T000000Z/owner"
-check "the archiving is logged" grep -q 'LOCK build: archived build.lock.released-B-Q1-20260101T000000Z' "$RL"
+check "the archiving is logged" wait_for "grep -q 'LOCK build: archived build.lock.released-B-Q1-20260101T000000Z' '$RL'" 10   # logged just after the move
 
 # Off means off.
 sed 's/^API_RESUME_AFTER=2$/API_RESUME="off"/' "$CONF" >"$CONF.n" && cat "$CONF.n" >"$CONF"

@@ -137,10 +137,11 @@ the machine's own readings, so a launch never piles onto a laptop that is short 
 
 ## Lane states
 
-Each launch installs five hooks through `--settings`:
+Each launch installs six hooks through `--settings`:
 
 | Hook | State |
 |---|---|
+| `SessionStart` | `resumed`, only for a session `restore` (or `up`) resumed; otherwise the state is left as it is |
 | `UserPromptSubmit` | `working` |
 | `PreToolUse` | `working` |
 | `Notification` | `waiting` |
@@ -149,6 +150,12 @@ Each launch installs five hooks through `--settings`:
 
 The relay logs every change, and runs `ON_CHANGE` with `LANE`, `STATE` and `EVENT` set whenever a lane turns
 `idle` or `waiting`. That is the moment a supervisor should look at the lane, so it is the one worth a notification.
+
+A resumed session gets no prompt, so before 0.2.36 no hook fired and its state said `starting` until someone gave it
+work (`doctor` then blamed the hooks). It now says `resumed`: up, at its prompt, with nothing to do. That is not an
+`idle` event, so it wakes nobody, and a launch queued for the lane still replaces the session with a fresh one.
+Sessions resumed by an older version have no `SessionStart` hook; `status`, the bars and `doctor` show them as
+`resumed` too once they have said `starting ... restore` for two minutes.
 
 ## Waking an agent on lane events
 
@@ -160,6 +167,8 @@ so an agent can rule a stop, record a report or start the next task the moment i
 
 - each `NAME=glob` of `WAKE_LANE_GLOBS`, under that lane's directory;
 - `status/<lane>.done`, written by the lane's `cc-parallel done`, as the event `DONE`;
+- with `LESSONS=on`, `status/<lane>.lesson`, grown by the lane's `cc-parallel lesson`, as the event `LESSON`
+  (in the default `WAKE_QUIET_NAMES`, so it rides with the next other event; see [LESSONS.md](LESSONS.md));
 - each `NAME=glob` of `WAKE_GLOBAL_GLOBS`, absolute.
 
 A marker moves to the newest file it has seen (`touch -r`). The relay's start sets every missing marker without an
