@@ -67,7 +67,7 @@ check "B lands" wait_for 'on_main b.txt | grep -qx "from b"'
 check "... as the next version, in one commit of the queue's" wait_for 'on_main VERSION | grep -qx 1.4.10'
 check "the changelog has B's entry under 1.4.10, above 1.4.9" bash -c "on() { git -C '$R' show main:CHANGELOG.md; }; on | grep -q '^## 1.4.10 (' && on | grep -q \"^- \*\*B's feature\" && [ \"\$(on | grep -n '^## ' | head -n 1 | cut -d: -f2-)\" != '## 1.4.9 (1 Dec 2026)' ]"
 check "the entry file is gone from main" bash -c "! git -C '$R' cat-file -e main:changes/T1.md 2>/dev/null"
-check "the landing says its version" grep -q "MERGE B: T1 .* landed: on main, as v1.4.10, untested" "$LOG"
+check "the landing says its version" wait_for 'grep -q "MERGE B: T1 .* landed: on main, as v1.4.10, untested" "$LOG"'   # main moves just before the log line
 check "C, told about b.txt, gets a rebase note when B lands" wait_for 'inbox C | grep -q "^T2_REBASE_"'
 check "... saying B's work landed" bash -c "grep -q \"Lane B's work just landed\" \"\$(ls '$P'/T2_REBASE_*.md | head -n 1)\" && grep -q 'git rebase main' \"\$(ls '$P'/T2_REBASE_*.md | head -n 1)\""
 check "the act is cleared" test ! -f "$ST/conflicts.d/B-C.act"
