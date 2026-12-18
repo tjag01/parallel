@@ -259,6 +259,10 @@ before you add `--dangerously-skip-permissions`.
 
 Two lanes that edit the same file will meet at merge time. The relay tells you while they still work.
 
+The radar only reports. To keep lanes from starting on the same files (`CLAIMS`), to send the later lane a note on a
+new overlap (`CONFLICT_ACT`), and to stop lanes conflicting on the version and changelog (`MERGE_BUMP`), see
+[CONFLICTS.md](CONFLICTS.md).
+
 Every `CONFLICT_EVERY` polls (6, so once a minute at `POLL=10`) it lists, for each lane, the files it has changed:
 the lane's commits since it left the base, plus staged, unstaged and new untracked files (`git diff --name-only
 <merge-base>` and `git ls-files --others --exclude-standard`). A file in two lanes' lists is an overlap.

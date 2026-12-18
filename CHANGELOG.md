@@ -2,6 +2,31 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.40 (18 Dec 2026)
+
+Keeping lanes off each other's files, so conflicts are rare, caught early and never reach `main`. All off by default.
+See [docs/CONFLICTS.md](docs/CONFLICTS.md).
+
+- **Claims.** `CLAIMS="on"`: a task's `**Files:** src/api/*, docs/API.md` line claims the files it will change. The
+  relay records the claim when it launches the task (`status/<lane>.claims`) and holds any other launch whose claims
+  overlap a standing claim, or a file another lane has changed that is not on the base yet (the conflict radar's lists;
+  a file put back or landed no longer counts), until that lane runs `done` or its change lands. Ground, resume and
+  review launches are never held. `CLAIMS_UNDECLARED="reject"` refuses a task with no Files line. The kickoff names the
+  lane's claims. `cc-parallel claims [check LANE FILE | let LANE | release LANE]`; `status` and `doctor` lines.
+- **Acting on an overlap.** `CONFLICT_ACT="tell"` or `"pause"`: when the radar sees a new pair, the lane on an
+  unfinished task that started later gets a note through the relay: put the files back if it doesn't need them, else
+  keep the changes small and rebase when the other lands (`tell`), or commit and wait (`pause`). It gets a rebase note
+  when the other lane's work lands through the merge queue, the pair clears, or (pause, no queue) the other runs
+  `done`. With it set, any lane changing files that just landed gets the rebase note. Logged as `OVERLAP`.
+- **Version and changelog at merge time.** `MERGE_BUMP="on"`: the merge queue raises the patch version in
+  `MERGE_VERSION_FILE` (on the line `MERGE_VERSION_LINE` picks) and adds a `## <version> (<date>)` section to
+  `MERGE_CHANGELOG` from the lanes' `MERGE_CHANGES_DIR/<code>.md` entry files, as one commit after the rebase and
+  before `MERGE_TEST`. `MERGE_BUMP_CMD` runs your own step instead. Kickoffs tell lanes to leave both alone. A failed
+  step doesn't land and isn't sent back to the lane. Landings are logged with their version.
+- Fix: a landing was logged as "rebased" when only the queue's own commit was added; it now says so only after a rebase.
+- Tests: `tests/claims-smoke.sh` (36 checks); CI runs it on Linux and macOS.
+- Built on 0.2.38 (the merge queue); 0.2.39 is taken by the lessons change.
+
 ## 0.2.38 (18 Dec 2026)
 
 - **Cross-lane review.** `REVIEW="on"`: when a lane runs `cc-parallel done` with commits ahead of the target branch,

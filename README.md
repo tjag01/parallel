@@ -80,6 +80,11 @@ Lanes run Claude Code by default. A lane can run **OpenAI Codex CLI** or **Googl
   `MERGE_QUEUE=on`, approved branches land one at a time, in the order they finished: rebased onto `main` in a
   worktree of their own, tested with `MERGE_TEST`, then fast-forwarded; a conflict or a failing test goes back to the
   lane, and the conflict radar names the lanes that should rebase. See [docs/REVIEW.md](docs/REVIEW.md).
+- **Keeping lanes off each other's files (optional):** a task's `**Files:**` line claims what it will change, and the
+  relay won't launch a task onto files another lane is changing (`CLAIMS=on`); a new overlap tells the lane that
+  started later to keep it small or pause, then to rebase when the other lands (`CONFLICT_ACT`); and the merge queue
+  sets the version and changelog as each branch lands, so lanes never conflict on them (`MERGE_BUMP=on`). See
+  [docs/CONFLICTS.md](docs/CONFLICTS.md).
 - **The relay:** a watcher that reads one-line files from an inbox and either types a fixed, checked sentence into a
   lane's running session ("Read <file> whole (sha256 starts …) and follow it.") or launches a task in a free lane.
   It never executes what a file says, and every file is checked first (see [docs/RELAY.md](docs/RELAY.md)). This is
@@ -280,6 +285,9 @@ change:
 | `CONFLICT_RADAR` | `on` | The relay notes files two lanes have both changed, every `CONFLICT_EVERY` (6) polls, and shows them in `status`, the wall and `relay.log`; with `WAKE_CMD`, a new pair is a `CONFLICT` event (`CONFLICT_WAKE`, on). `off`: it never looks. See [docs/RELAY.md](docs/RELAY.md#the-conflict-radar). |
 | `CONFLICT_BASE` | empty | The ref lanes are measured against. Empty: `main` or `master`, or `origin/HEAD` when that is newer. |
 | `CONFLICT_IGNORE` | empty | Globs of files an overlap never counts, e.g. `"Cargo.lock *.snap"`. |
+| `CLAIMS`, `CLAIMS_UNDECLARED` | `off`, `run` | `on`: a task's `**Files:**` line claims what it will change; the relay holds a launch whose claims meet another lane's open claim or a change not on the base yet. `reject`: a task with no Files line is refused. See [docs/CONFLICTS.md](docs/CONFLICTS.md). |
+| `CONFLICT_ACT` | `off` | A new overlap sends the lane that started later a note: `tell` (keep it small, rebase when the other lands) or `pause` (commit and wait); then a rebase note when the other lands. See [docs/CONFLICTS.md](docs/CONFLICTS.md). |
+| `MERGE_BUMP`, `MERGE_VERSION_FILE`, `MERGE_CHANGELOG`, `MERGE_CHANGES_DIR` | `off`, empty, `CHANGELOG.md`, `changes` | `on`: the merge queue raises the version and writes the changelog section as each branch lands; lanes write entries to `changes/<code>.md`. `MERGE_BUMP_CMD`: your own step. See [docs/CONFLICTS.md](docs/CONFLICTS.md#3-the-version-and-changelog-at-merge-time). |
 | `BUDGET_TOKENS`, `BUDGET_USD`, `BUDGET_DAY_TOKENS`, `BUDGET_DAY_USD` | empty | Spend caps: a lane's current task, and the lane over any 24 h, in tokens (fresh input + cache writes + output) or estimated dollars (at `PRICE_<model>`). `NAME_<lane>` sets one lane's. A lane over a cap gets no launch or relay until `cc-parallel budget lift`, and the wake a `CAP` event. A plan's cap is a `budget tokens=... usd=...` line in its `plan.md`. See [docs/BUDGETS.md](docs/BUDGETS.md). |
 | `BUDGET_ACTION` | `hold` | `block`: a capped lane's hooks also refuse its tool calls, so its turn winds down. |
 | `DASH`, `DASH_BIND`, `DASH_PORT` | `off`, `127.0.0.1`, `8765` | `on`: the relay keeps a read-only web page of the wall and serves it (needs `python3`). Loopback by default; `DASH_BIND=0.0.0.0` opens it to your network behind a token (`cc-parallel dash url`). See [docs/DASH.md](docs/DASH.md). |
@@ -357,6 +365,15 @@ This checks review and the merge queue with a stub reviewer: approve, land and r
 and reviewed again; a rebased landing; a rebase conflict and a failing `MERGE_TEST` that do not land; `MERGE_LAND=push`
 to a bare remote; and `REVIEW_BY=lane` through the relay, with the author's `--after-done` launch held until the
 verdict.
+
+```
+bash tests/claims-smoke.sh
+```
+
+This checks keeping lanes apart: two lanes' changelog entries and the version settled by the merge queue as each lands,
+with no conflict; `tell` and `pause` notes on a new overlap and the rebase note when the other lane lands or runs
+`done`; a launch held by another lane's claim until it runs `done`, and by an unlanded change; `claims let`; and
+`CLAIMS_UNDECLARED=reject`.
 
 ```
 bash tests/agents-smoke.sh

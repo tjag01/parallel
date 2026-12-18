@@ -25,6 +25,8 @@ jobs:
         run: bash tests/resume-locks-smoke.sh
       - name: review and the merge queue
         run: bash tests/review-merge-smoke.sh
+      - name: claims, acting on overlaps, version at merge time
+        run: bash tests/claims-smoke.sh
       - name: smoke test with BSD-style tools (a GNU-only flag fails here before it reaches a Mac)
         run: bash tests/bsd-smoke.sh
 
@@ -50,6 +52,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/resume-locks-smoke.sh
       - name: review and the merge queue
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/review-merge-smoke.sh
+      - name: claims, acting on overlaps, version at merge time
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/claims-smoke.sh
 
   windows-wsl:
     runs-on: windows-latest

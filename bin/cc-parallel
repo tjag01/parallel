@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.38"
+VERSION="0.2.40"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -206,6 +206,20 @@ MERGE_REMOTE="origin"
 MERGE_SEND_BACK="on"               # on: a branch that conflicts or fails its tests goes back to its lane (still on that task)
 MERGE_EVERY=3                      # the relay looks at the queue every N polls
 LAND_GATE="on"                     # on: a lane's launch queued --after-done waits while its finished work is in review or the queue
+# Keeping lanes off each other's files (docs/CONFLICTS.md). All off by default.
+CLAIMS="off"                       # on: a task's "**Files:**" line claims the files it will change; the relay holds its launch
+                                   # while another lane's open task claims any of them, or another lane has changed one of them
+                                   # and that change is not on the base yet (the conflict radar's lists)
+CLAIMS_UNDECLARED="run"            # a task with no Files line: run (it claims nothing) or reject (it is refused, with why)
+CONFLICT_ACT="off"                 # a new overlap the radar sees: tell (a note to the lane that started later: keep it small,
+                                   # rebase when the other lands) or pause (it commits what it has and waits); off: log only
+MERGE_BUMP="off"                   # on: the merge queue sets the version and the changelog as a branch lands, so lanes never edit
+                                   # them (and never conflict on them); lanes write their entry to MERGE_CHANGES_DIR/<code>.md
+MERGE_VERSION_FILE=""              # the file holding the version the queue raises (x.y.z, patch + 1), e.g. "VERSION"; empty: none
+MERGE_VERSION_LINE=""              # an ERE picking its line, e.g. '^VERSION="'; empty: the first line with an x.y.z
+MERGE_CHANGELOG="CHANGELOG.md"     # where the entry goes, as a "## <version> (<date>)" section above the newest one
+MERGE_CHANGES_DIR="changes"        # the lanes' changelog entries, one file per task; the queue moves them into the changelog
+MERGE_BUMP_CMD=""                  # instead of the built-in step: a command (sh -c) run in the merge worktree after the rebase
 # Spend caps (docs/BUDGETS.md). Empty or 0: no cap. NAME_<lane> (e.g. BUDGET_TOKENS_C="5M") overrides NAME for a lane.
 # Tokens = fresh input + cache writes + output; numbers take k, M or G. A plan's cap is a line in its plan.md.
 # shellcheck disable=SC2034  # read indirectly, by lane_var and price_of
@@ -1190,6 +1204,11 @@ cmd_launch() {
   prompt="${prompt//\{path\}/$tpath}"; prompt="${prompt//\{file\}/$file}"
   prompt="${prompt//\{lane\}/$lane}"; prompt="${prompt//\{code\}/$code}"
   prompt="${prompt//\{done\}/$bin done $code}"
+  if [ "$mode" != ground ]; then
+    prompt+="$(bump_note "$code")"
+    local cg=""; claims_on && cg="$(task_files "$path")"
+    [ -n "$cg" ] && prompt+=" This task claims $cg: other lanes keep off those files while it runs. Change files outside them only where the task needs it."
+  fi
   local start; start="$(date +%s)"
   if [ -n "$h" ]; then remote_state "$lane" "starting $start launch $code $mode" || die "launch: could not write lane $lane's state on $h"; fi
   mkdir -p "$STATUS"
@@ -1204,6 +1223,7 @@ cmd_launch() {
   if budget_capped "$lane"; then echo "lane $lane was capped ($(capped_why "$lane")); the new task starts uncapped, and the relay checks again" >&2; fi
   rm -f -- "$STATUS/$lane.capped" "$STATUS/$lane.lift" "$STATUS/$lane.spend"                 # caps count from this task
   printf '%s %s %s %s %s\n' "$(date +%s)" "$code" "$model" "$mode" "$tag" >"$STATUS/$lane.sprint"  # what sprint_close reads
+  claims_on && claims_take "$lane" "$file" "$mode"                                         # what other lanes keep off (CLAIMS)
   local lab; if [ "$agent" != claude ] && [ "$model" = default ]; then lab="$(agent_label "$agent")"; else lab="$(label_model "$model")"; fi
   printf '%s · %s\n' "$lab" "$(sprint_name "$path")" >"$STATUS/$lane.label"  # the status line's
   { local w; w="$(win "$lane")"; [ -n "$w" ] && tmux set-option -w -t "$w" @cc_label "$(<"$STATUS/$lane.label")"; } >/dev/null 2>&1
@@ -2109,6 +2129,7 @@ conflict_scan() { # the relay, every CONFLICT_EVERY polls: refresh $STATUS/confl
       if [ -n "$WAKE_CMD" ] && case "${CONFLICT_WAKE,,}" in on|1|true|yes) true ;; *) false ;; esac && wake_lock; then
         printf '%s - CONFLICT %s\n' "$(now)" "$pf" >>"$WAKE/pending"; wlog "EVENT - CONFLICT $pf"; wake_unlock; woke=1
       fi
+      overlap_act "${k%% *}" "${k#* }" "${cur[$k]}"
     elif [ "$n" -gt "$(printf '%s' "${was[$k]}" | grep -c '')" ]; then
       printf '%s CONFLICT %s: now %s file(s) changed in both: %s\n' "$(now)" "$k" "$n" "$(conflict_list "${cur[$k]}")" >>"$RELAY/log/relay.log"
     fi
@@ -2116,8 +2137,10 @@ conflict_scan() { # the relay, every CONFLICT_EVERY polls: refresh $STATUS/confl
   for k in "${!was[@]}"; do
     [ -n "${cur[$k]:-}" ] && continue
     printf '%s CONFLICT-CLEAR %s: no file changed in both now\n' "$(now)" "$k" >>"$RELAY/log/relay.log"; rm -f -- "$STATUS/conflicts.d/${k/ /-}"
+    overlap_release "${k/ /-}" cleared
   done
   mv -f -- "$tmp" "$STATUS/conflicts"
+  overlap_watch
   [ "$woke" = 0 ] || wake_scan ""   # starts a batch for it
   return 0
 }
@@ -2151,6 +2174,208 @@ cmd_conflicts() { # conflicts [--now]: the overlaps the relay last saw; --now re
     "") conflict_status ;;
     *) die "conflicts: usage: cc-parallel conflicts [--now]" ;;
   esac
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Claims (CLAIMS=on, docs/CONFLICTS.md). A task file's "**Files:** src/api/*, docs/API.md" line (in its first 12 lines)
+# names the files it will change. When the relay launches it, the lane's claim is kept in $STATUS/<lane>.claims
+# ("<code> <epoch>", then the globs) and stands until that task runs done (or the lane moves to another task). The
+# relay holds a launch whose claims overlap another lane's standing claim, or a file another lane has changed that the
+# base does not have yet (the conflict radar's $STATUS/<lane>.files), so two lanes never start on the same files.
+# A ground (read-only) or resume launch claims nothing and is never held. `cc-parallel claims let LANE` lets the
+# lane's next launch through once.
+# ---------------------------------------------------------------------------------------------------------------
+claims_on() { case "${CLAIMS,,}" in on|1|true|yes) true ;; *) false ;; esac; }
+task_files() { # task file -> its claimed globs, comma separated ("" when it has none): "**Files:** a/*, b.md" or "Files: a/"
+  head -n 12 -- "$1" 2>/dev/null | awk '{ l = $0; sub(/\r$/, "", l)
+    if (match(tolower(l), /^[ \t]*(\*\*)?files(\*\*)?:(\*\*)?[ \t]*/)) { r = substr(l, RLENGTH + 1); gsub(/`/, "", r); gsub(/[,;]/, " ", r)
+      n = split(r, w, /[ \t]+/); o = ""
+      for (i = 1; i <= n; i++) { g = w[i]; sub(/^\.\//, "", g)
+        if (g ~ /^[A-Za-z0-9_.\/*?\[\]-]+$/ && g !~ /(^|\/)\.\.(\/|$)/ && g !~ /^\//) o = o (o == "" ? "" : ",") g }
+      print o; exit } }'
+}
+claim_hits() { # GLOB FILE -> 0 when the claim covers the file: the glob matches its path, or names a directory it is in
+  local g="${1%/}"
+  # shellcheck disable=SC2254  # the claim is a glob
+  case "$2" in $g|$g/*) return 0 ;; esac
+  return 1
+}
+claim_open() { # lane -> 0, with CL_CODE and CL_GLOBS, while its claim stands: its task is still the lane's (or the launch is
+  # on its way: the relay writes the claim before the lane's launch records the task) and has not run done since
+  CL_CODE=""; CL_GLOBS=""; local at="" t
+  [ -s "$STATUS/$1.claims" ] || return 1
+  { read -r CL_CODE at; IFS= read -r CL_GLOBS; } <"$STATUS/$1.claims"
+  [ -n "$CL_GLOBS" ] && [[ $at =~ ^[0-9]+$ ]] || return 1
+  t="$(date +%s)"
+  if sprint_open "$1" && [ "$SP_CODE" = "$CL_CODE" ]; then :
+  elif [ $(( t - at )) -lt 300 ] && { [ -z "$SP_START" ] || [ "$SP_START" -le "$at" ]; }; then :
+  else return 1; fi
+  done_latest "$1"; [ "$DN_EPOCH" -le "$at" ]
+}
+claims_take() { # LANE FILE MODE: the lane's claim for this launch (none for ground, resume or a task with no Files line)
+  mkdir -p "$STATUS" || return 0
+  local g=""; case "$3" in ground|resume) ;; *) g="$(task_files "$PROMPT_DIR/$2")" ;; esac
+  rm -f -- "$STATUS/$1.claims-let"
+  if [ -z "$g" ]; then rm -f -- "$STATUS/$1.claims"; return 0; fi
+  printf '%s %s\n%s\n' "$(task_code "$PROMPT_DIR/$2")" "$(date +%s)" "$g" >"$STATUS/.$1.claims.$$" && mv -f -- "$STATUS/.$1.claims.$$" "$STATUS/$1.claims"
+}
+claims_block() { # LANE FILE MODE -> 0, with CLAIM_WHY, when the launch must wait: its claims meet another lane's work
+  claims_on || return 1
+  case "$3" in ground|resume) return 1 ;; esac
+  case "$(task_code "$PROMPT_DIR/$2")" in REVIEW-*) return 1 ;; esac
+  [ -f "$STATUS/$1.claims-let" ] && return 1
+  local mine o f g hit b bs="" d; local -a gs
+  mine="$(task_files "$PROMPT_DIR/$2")"; [ -n "$mine" ] || return 1
+  IFS=, read -r -a gs <<<"$mine"
+  if conflict_on; then b="$(conflict_base)"; [ -n "$b" ] && bs="$(cgit -C "$REPO" rev-parse -q --verify "$b^{commit}" 2>/dev/null)"; fi
+  for o in $LANES; do
+    [ "$o" = "$1" ] && continue
+    if claim_open "$o" && globs_overlap "$mine" "$CL_GLOBS"; then
+      CLAIM_WHY="its Files ($mine) overlap lane $o's open task $CL_CODE ($CL_GLOBS); waits for $o to run done (or: cc-parallel claims let $1)"
+      return 0
+    fi
+    conflict_on && ! is_remote "$o" && [ -s "$STATUS/$o.files" ] || continue
+    d="$(lane_dir "$o")"; hit=""
+    [ "$d" = "$(lane_dir "$1")" ] && continue
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      for g in "${gs[@]}"; do
+        claim_hits "$g" "$f" || continue
+        # the same as on the base (it landed, or was put back): nothing to conflict with
+        if [ -n "$bs" ] && [ -e "$d/$f" ] && cgit -C "$d" diff --quiet "$bs" -- "$f" 2>/dev/null; then break; fi
+        hit+="$f"$'\n'; break
+      done
+    done <"$STATUS/$o.files"
+    if [ -n "$hit" ]; then
+      CLAIM_WHY="lane $o has changed $(conflict_list "$hit"), which its Files ($mine) claim, and that is not on ${b:-the base} yet; waits for it to land (or: cc-parallel claims let $1)"
+      return 0
+    fi
+  done
+  return 1
+}
+claims_status() { # status's claims line (read-only)
+  claims_on || return 0
+  local l out=""
+  for l in $LANES; do claim_open "$l" && out+="${out:+; }lane $l $CL_CODE: $CL_GLOBS"; done
+  echo "claims: on${out:+, standing: $out}${out:- (none standing)}"
+}
+cmd_claims() { # claims [check LANE FILE [MODE] | release LANE | let LANE]
+  case "${1:-}" in
+    "") claims_on || { echo "claims are off (CLAIMS=$CLAIMS; docs/CONFLICTS.md)"; return 0; }
+        local l any=""
+        for l in $LANES; do claim_open "$l" && { any=1; echo "lane $l · $CL_CODE · $CL_GLOBS"; }; [ -f "$STATUS/$l.claims-let" ] && echo "lane $l · its next launch skips the claims check (let)"; done
+        [ -n "$any" ] || echo "no claims standing" ;;
+    check) local lane="${2:-}" file="${3:-}" mode="${4:-$DEFAULT_MODE}"
+           is_lane "$lane" && [ -f "$PROMPT_DIR/$file" ] || die "claims: usage: cc-parallel claims check LANE FILE [MODE]"
+           local g; g="$(task_files "$PROMPT_DIR/$file")"
+           [ -n "$g" ] || echo "$file has no **Files:** line$(claims_on && [ "${CLAIMS_UNDECLARED,,}" = reject ] && echo ': the relay would refuse it (CLAIMS_UNDECLARED=reject)')"
+           [ -n "$g" ] && echo "$file claims: $g"
+           if CLAIMS=on claims_block "$lane" "$file" "$mode"; then echo "held: $CLAIM_WHY"; claims_on || echo "(CLAIMS is off, so the relay would not hold it)"; return 1; fi
+           echo "free: no other lane's claims or changes meet it" ;;
+    release) is_lane "${2:-}" || die "claims: usage: cc-parallel claims release LANE"
+             rm -f -- "$STATUS/$2.claims"; echo "lane $2's claims released" ;;
+    let) is_lane "${2:-}" || die "claims: usage: cc-parallel claims let LANE"
+         mkdir -p "$STATUS"; : >"$STATUS/$2.claims-let"; echo "lane $2's next launch skips the claims check" ;;
+    *) die "claims: usage: cc-parallel claims [check LANE FILE [MODE] | release LANE | let LANE]" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Acting on an overlap (CONFLICT_ACT=tell|pause, docs/CONFLICTS.md). When the radar sees a new pair, the lane on an
+# unfinished task that started later gets a note (a relay, like a review's send-back): tell: keep it small, rebase
+# when the other lands; pause: commit what you have and wait. $STATUS/conflicts.d/<pair>.act keeps
+# "<lane told> <its code> <tell|pause> <other lane> <epoch>". When the other lane's work lands (the merge queue), the
+# pair clears, or (pause, no merge queue) the other lane runs done, the told lane gets a second note: rebase now and
+# carry on. With CONFLICT_ACT set, any lane changing files that just landed gets that rebase note too.
+# ---------------------------------------------------------------------------------------------------------------
+act_mode() { case "${CONFLICT_ACT,,}" in tell|pause) printf '%s' "${CONFLICT_ACT,,}" ;; *) return 1 ;; esac; }
+overlap_target() { # A B -> of the two, the lane on an unfinished task (not done since it started) that started later
+  local l best="" bs=0
+  for l in "$1" "$2"; do
+    is_remote "$l" && continue
+    sprint_open "$l" || continue; [ "$SP_MODE" = ground ] && continue
+    done_latest "$l"; [ "$DN_EPOCH" -gt "$SP_START" ] && continue
+    [ "$SP_START" -ge "$bs" ] && { bs="$SP_START"; best="$l"; }
+  done
+  printf '%s' "$best"
+}
+rebase_how() { local b="$1"; case "$b" in */*) printf 'git fetch %s, then git rebase %s' "${b%%/*}" "$b" ;; *) printf 'git rebase %s' "$b" ;; esac; }
+overlap_act() { # A B FILES: a new pair; tell the later lane
+  local mode a="$1" b="$2" t o code ocode f base act="$STATUS/conflicts.d/$1-$2.act"
+  mode="$(act_mode)" && [ -d "$PROMPT_DIR" ] || return 0
+  [ -f "$act" ] && return 0
+  t="$(overlap_target "$a" "$b")"; [ -n "$t" ] || { blog "OVERLAP $a $b: neither lane is on an unfinished task; no note sent"; return 0; }
+  o="$a"; [ "$t" = "$a" ] && o="$b"
+  sprint_open "$o"; ocode="${SP_CODE:-no task}"; sprint_open "$t"; code="$SP_CODE"
+  base="$(conflict_base)"; base="${base:-main}"
+  f="${code}_OVERLAP_$(date -u +%H%M%S).md"
+  { printf '# %s: lane %s is changing the same files as you\n\n' "$code" "$o"
+    printf 'The conflict radar sees that lane %s (task %s) and you have both changed these files since %s:\n\n' "$o" "$ocode" "$base"
+    printf '%s\n' "$3" | sed '/^$/d; s/^/- /'
+    printf '\nTwo lanes changing one file is how merge conflicts start. Lane %s started first, so you adapt:\n\n' "$o"
+    printf '1. If your task does not need these files, put them back as they are on %s (`git checkout %s -- <file>`,\n   and delete any you added), commit, and carry on.\n' "$base" "$base"
+    if [ "$mode" = pause ]; then
+      printf '2. Otherwise stop editing now. Commit what you have (a work-in-progress commit on your branch is fine), then\n'
+      printf '   end your turn without starting new edits. When lane %s'"'"'s work lands, or the overlap clears, the relay sends\n' "$o"
+      printf '   you a note to rebase onto it and carry on. If the person tells you to carry on before that, do.\n'
+    else
+      printf '2. Otherwise keep your changes to them small and local: no reformatting, renaming, moving or reordering code\n'
+      printf '   your task does not need. Commit often. When lane %s'"'"'s work lands you get a note to rebase onto it: do it\n' "$o"
+      printf '   then, while the overlap is small. Carry on with your task meanwhile.\n'
+    fi
+    printf '\nDo not run `cc-parallel done` because of this note; run it when your task is finished, as before.\n'
+  } >"$PROMPT_DIR/$f" || return 0
+  mkdir -p "$STATUS/conflicts.d"
+  send_back "$t" "$f" && printf '%s %s %s %s %s\n' "$t" "$code" "$mode" "$o" "$(date +%s)" >"$act" \
+    && blog "OVERLAP $t: $mode note sent ($f): lane $o ($ocode) is changing $(conflict_list "$3") too"
+}
+overlap_rebase() { # LANE CODE WHY MODE: tell a lane still on that task to rebase onto the base now, and carry on
+  local l="$1" code="$2" base f
+  lane_still_on "$l" "$code" || return 0
+  done_latest "$l"; [ "$DN_EPOCH" -gt "$SP_START" ] && return 0   # finished already: the merge queue rebases it
+  base="$(land_base 2>/dev/null)"; [ -n "$base" ] || base="$(conflict_base)"; base="${base:-main}"
+  f="${code}_REBASE_$(date -u +%H%M%S)-$l.md"
+  { printf '# %s: rebase onto %s now\n\n%s.\n\n' "$code" "$base" "$3"
+    printf 'Rebase your branch onto %s now, while the overlap is small: commit what you have, %s, resolve any\n' "$base" "$(rebase_how "$base")"
+    printf 'conflict keeping what both lanes meant, and run the tests. Then carry on with your task%s.\n' "$([ "$4" = pause ] && echo ': your pause is over')"
+  } >"$PROMPT_DIR/$f" || return 0
+  send_back "$l" "$f" && blog "OVERLAP $l: rebase note sent ($f): $3"
+}
+overlap_release() { # PAIR KIND: the overlap a note was sent about is over (cleared | landed | done); send the rebase note
+  local act="$STATUS/conflicts.d/$1.act" t code mode o at why
+  [ -f "$act" ] || return 0
+  read -r t code mode o at _ <"$act"; rm -f -- "$act"
+  case "$2" in
+    landed) why="Lane $o's work just landed, with the files you both changed" ;;
+    done) why="Lane $o has finished its task (it ran done), so it is no longer changing the files you both changed" ;;
+    *) why="Lane $o and you no longer change the same files" ;;
+  esac
+  overlap_rebase "$t" "$code" "$why" "$mode"
+}
+overlap_watch() { # conflict_scan's part: a paused lane whose other lane ran done (and no merge queue will land it) goes on
+  local a t code mode o at
+  for a in "$STATUS"/conflicts.d/*.act; do
+    [ -f "$a" ] || continue; read -r t code mode o at _ <"$a"
+    lane_still_on "$t" "$code" || { rm -f -- "$a"; continue; }
+    [ "$mode" = pause ] && ! merge_on || continue
+    done_latest "$o"; [ "$DN_EPOCH" -gt "${at:-0}" ] && { a="${a##*/}"; overlap_release "${a%.act}" "done"; }
+  done
+  return 0
+}
+overlap_landed() { # LANE LANDED-FILES: the merge queue landed LANE's work; lanes told about it, or changing those files, rebase
+  local l="$1" a t code mode o at x n told=" "
+  for a in "$STATUS"/conflicts.d/*.act; do
+    [ -f "$a" ] || continue; read -r t code mode o at _ <"$a"
+    [ "$o" = "$l" ] && { x="${a##*/}"; overlap_release "${x%.act}" landed; told+="$t "; }
+  done
+  act_mode >/dev/null || return 0
+  for o in $LANES; do
+    [ "$o" = "$l" ] && continue; [ -f "$STATUS/$o.files" ] || continue
+    case "$told" in *" $o "*) continue ;; esac
+    n="$(grep -Fx -f <(printf '%s\n' "$2") "$STATUS/$o.files" 2>/dev/null)"; [ -n "$n" ] || continue
+    sprint_open "$o" || continue
+    overlap_rebase "$o" "$SP_CODE" "Lane $l's work just landed and changes $(conflict_list "$n"), which you are changing too" tell
+  done
 }
 
 age_str() { local s="$1"; [ "$s" -ge 0 ] 2>/dev/null || s=0
@@ -2187,6 +2412,7 @@ cmd_status() {
   status_budget
   local pg; for pg in "$PLANS"/*/go; do [ -e "$pg" ] || continue; pg="$(basename -- "$(dirname -- "$pg")")"; echo "plan $pg: $(plan_summary "$pg")"; done
   conflict_status
+  claims_status
   review_status
   merge_status
   echo
@@ -2487,6 +2713,7 @@ cmd_doctor() {
   fi
   # Review and the merge queue.
   review_doctor
+  claims_doctor
   if [ -n "$ON_CHANGE" ]; then
     local oc; oc="$(cmd_name "$ON_CHANGE")"
     if command -v "$oc" >/dev/null 2>&1 || [ -x "$oc" ] || [ "$(type -t "$oc" 2>/dev/null)" = builtin ] || [ "$(type -t "$oc" 2>/dev/null)" = keyword ]; then d_ok "ON_CHANGE runs $(basename -- "$oc")"
@@ -3144,7 +3371,7 @@ merge_holder() { # BRANCH -> the worktree that has it checked out, if any
 MERGE_SAID=""
 merge_say() { [ "$1" = "$MERGE_SAID" ] || { blog "MERGE $1"; MERGE_SAID="$1"; }; }
 merge_one() { # "epoch lane sha code review" -> 0: finished with it (landed or failed); 2: leave it for a later run
-  local _e l sha code rid t tsha w new rc files holder hl st lg tries
+  local _e l sha code rid t tsha w new rc files holder hl st lg tries rebased=""
   read -r _e l sha code rid <<<"$1"
   mkdir -p "$MERGE/runs"; lg="$MERGE/runs/$(date -u +%Y%m%dT%H%M%S)-$l-${sha:0:8}.log"
   t="$(merge_target)" || { merge_result "$1" failed - "no target branch (set MERGE_TARGET)" "$lg"; return 0; }
@@ -3164,11 +3391,17 @@ merge_one() { # "epoch lane sha code review" -> 0: finished with it (landed or f
   git -C "$w" checkout -q --detach "$sha" >>"$lg" 2>&1 || { merge_result "$1" failed - "cannot check out ${sha:0:12}" "$lg"; return 0; }
   if ! cgit -C "$w" merge-base --is-ancestor "$tsha" "$sha"; then
     echo "== rebase ${sha:0:12} onto $t ${tsha:0:12}" >>"$lg"
+    rebased=1
     [ -n "$(git -C "$w" config user.email)" ] || export GIT_COMMITTER_NAME="cc-parallel" GIT_COMMITTER_EMAIL="cc-parallel@localhost"
     if ! git -C "$w" rebase -q "$tsha" >>"$lg" 2>&1; then
       files="$(git -C "$w" diff --name-only --diff-filter=U 2>/dev/null)"; git -C "$w" rebase --abort >/dev/null 2>&1
       merge_result "$1" conflict - "rebase onto $t conflicts in $(conflict_list "$files")" "$lg"; return 0
     fi
+  fi
+  BUMP_NEW=""
+  if on_val "$MERGE_BUMP"; then
+    echo "== MERGE_BUMP" >>"$lg"
+    merge_bump "$w" "$l" "$code" "$tsha" >>"$lg" 2>&1 || { merge_result "$1" failed - "MERGE_BUMP failed: $BUMP_WHY" "$lg"; return 0; }
   fi
   new="$(git -C "$w" rev-parse HEAD)"
   if [ -n "$MERGE_TEST" ]; then
@@ -3199,9 +3432,53 @@ merge_one() { # "epoch lane sha code review" -> 0: finished with it (landed or f
       git -C "$holder" merge -q --ff-only "$new" >>"$lg" 2>&1 || { merge_say "$t in $holder did not fast-forward to ${new:0:8}; tried again"; return 2; }
     fi
   fi
-  local how="on $t"; [ "$new" = "$sha" ] || how="$how, rebased"
+  local how="on $t"; [ -n "$rebased" ] && how="$how, rebased"; [ -n "$BUMP_NEW" ] && how="$how, as v$BUMP_NEW"
   if [ -n "$MERGE_TEST" ]; then how="$how, tests passed"; else how="$how, untested (no MERGE_TEST)"; fi
   merge_result "$1" landed "${new:0:12}" "$how" "$lg" "$tsha" "$new"
+}
+merge_bump() { # WORKTREE LANE CODE TARGET-SHA: the version and changelog, set as the branch lands (MERGE_BUMP=on); sets
+  # BUMP_NEW (the new version, if any) or BUMP_WHY (why it failed). One commit on top of the rebased branch.
+  local w="$1" code="$3" vf="$MERGE_VERSION_FILE" cl="$MERGE_CHANGELOG" old="" n="" fr entry="" head id=()
+  local -a frags=()
+  BUMP_NEW=""; BUMP_WHY=""
+  [ -n "$(git -C "$w" config user.email)" ] || id=(-c user.name=cc-parallel -c user.email=cc-parallel@localhost)
+  if [ -n "$MERGE_BUMP_CMD" ]; then
+    echo "MERGE_BUMP_CMD: $MERGE_BUMP_CMD"
+    ( cd "$w" && MERGE_LANE="$2" MERGE_CODE="$code" MERGE_TARGET_SHA="$4" run_timeout "$MERGE_TIMEOUT" sh -c "$MERGE_BUMP_CMD" ) || { BUMP_WHY="MERGE_BUMP_CMD exited $?"; return 1; }
+  else
+    if [ -n "$vf" ]; then
+      [ -f "$w/$vf" ] || { BUMP_WHY="there is no $vf"; return 1; }
+      n="$(awk -v re="$MERGE_VERSION_LINE" '(re == "" || $0 ~ re) && /[0-9]+\.[0-9]+\.[0-9]+/ { print NR; exit }' "$w/$vf")"
+      [ -n "$n" ] || { BUMP_WHY="no x.y.z version in $vf${MERGE_VERSION_LINE:+ on a line matching $MERGE_VERSION_LINE}"; return 1; }
+      old="$(sed -n "${n}p" "$w/$vf" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
+      BUMP_NEW="${old%.*}.$(( ${old##*.} + 1 ))"
+      awk -v n="$n" -v o="$old" -v v="$BUMP_NEW" 'NR == n { i = index($0, o); $0 = substr($0, 1, i - 1) v substr($0, i + length(o)) } { print }' "$w/$vf" >"$w/.ccp-bump" \
+        && cat -- "$w/.ccp-bump" >"$w/$vf" && rm -f -- "$w/.ccp-bump" || { BUMP_WHY="could not write $vf"; return 1; }
+      echo "version $old -> $BUMP_NEW in $vf"
+    fi
+    if [ -n "$MERGE_CHANGES_DIR" ] && [ -d "$w/$MERGE_CHANGES_DIR" ]; then
+      for fr in "$w/$MERGE_CHANGES_DIR"/*.md; do [ -f "$fr" ] && frags+=("$fr"); done
+    fi
+    for fr in ${frags[@]+"${frags[@]}"}; do entry+="$(cat -- "$fr")"$'\n'; done
+    [ -n "${entry//[[:space:]]/}" ] || entry="- $code: $(git -C "$w" log -1 --format=%s)"
+    entry="$(printf '%s' "$entry")"   # no trailing blank lines
+    head="## ${BUMP_NEW:-$code} ($(date -u '+%d %b %Y' | sed 's/^0//'))"
+    [ -f "$w/$cl" ] || printf '# Changelog\n' >"$w/$cl"
+    H="$head" E="$entry" awk '!d && /^## / { print ENVIRON["H"]; print ""; print ENVIRON["E"]; print ""; d = 1 } { print }
+      END { if (!d) { print ""; print ENVIRON["H"]; print ""; print ENVIRON["E"] } }' "$w/$cl" >"$w/.ccp-bump" \
+      && cat -- "$w/.ccp-bump" >"$w/$cl" && rm -f -- "$w/.ccp-bump" || { BUMP_WHY="could not write $cl"; return 1; }
+    echo "changelog: $head (${#frags[@]} entry file(s))"
+    for fr in ${frags[@]+"${frags[@]}"}; do git -C "$w" rm -q -- "${fr#"$w"/}" || { BUMP_WHY="could not remove ${fr#"$w"/}"; return 1; }; done
+  fi
+  git -C "$w" add -A -- . || { BUMP_WHY="git add failed"; return 1; }
+  git -C "$w" diff --cached --quiet && { echo "MERGE_BUMP: nothing changed"; return 0; }
+  git -C "$w" "${id[@]+"${id[@]}"}" commit -q -m "$code: ${BUMP_NEW:+v$BUMP_NEW, }changelog (merge queue)" || { BUMP_WHY="the commit failed"; return 1; }
+}
+bump_note() { # CODE -> the kickoff's sentence on the version and changelog when MERGE_BUMP is on
+  on_val "$MERGE_BUMP" || return 0
+  local what="$MERGE_CHANGELOG"; [ -n "$MERGE_VERSION_FILE" ] && what="the version in $MERGE_VERSION_FILE and $what"
+  if [ -n "$MERGE_BUMP_CMD" ]; then printf ' Do not change %s: the merge queue sets them when your work lands.' "$what"
+  else printf ' Do not change %s: the merge queue sets them when your work lands. Write your changelog entry (markdown bullet lines) to %s/%s.md instead.' "$what" "$MERGE_CHANGES_DIR" "$1"; fi
 }
 merge_result() { # ENTRY OUTCOME NEW12 DETAIL LOG [OLD NEW]: record it, tell the wake and the lanes, take it off the queue
   local _e l sha code rid out="$2" detail="$4" lg="$5" f files o ov="" n
@@ -3220,12 +3497,13 @@ merge_result() { # ENTRY OUTCOME NEW12 DETAIL LOG [OLD NEW]: record it, tell the
           n="$(grep -Fx -f <(printf '%s\n' "$files") "$STATUS/$o.files" 2>/dev/null)"; [ -n "$n" ] && ov="$ov; lane $o: $(conflict_list "$n")"
         done
         [ -z "$ov" ] || { blog "MERGE note: other lanes are changing files that just landed, and should rebase onto $(merge_target): ${ov#; }"; printf 'overlaps: %s\n' "${ov#; }" >>"$lg"; }
+        overlap_landed "$l" "$files"
         : >"$MERGE/rescan"
       fi
       land_event MERGED "$lg" "$l" merged ;;
     *)
       land_event MERGE_FAILED "$lg" "$l" "merge-$out"
-      if on_val "$MERGE_SEND_BACK" && lane_still_on "$l" "$code"; then
+      if on_val "$MERGE_SEND_BACK" && [ "${detail#MERGE_BUMP}" = "$detail" ] && lane_still_on "$l" "$code"; then
         f="${code}_MERGE_$(date -u +%H%M%S).md"
         { printf '# %s could not land: %s\n\n' "$code" "$out"
           printf 'Your commit %s did not land on %s: %s.\n' "${sha:0:12}" "$(merge_target)" "$detail"
@@ -3312,6 +3590,28 @@ cmd_merge() {
     run) cmd_merge_run ;;
     *) die "merge: usage: cc-parallel merge [add LANE | remove LANE | run]" ;;
   esac
+}
+claims_doctor() { # doctor's lines on claims, acting on overlaps and the merge-time bump
+  if claims_on; then
+    case "${CLAIMS_UNDECLARED,,}" in run|reject) d_ok "claims: on; a task with no **Files:** line is ${CLAIMS_UNDECLARED,,}$([ "${CLAIMS_UNDECLARED,,}" = run ] && echo ' (claims nothing)')$(conflict_on || echo '; the radar is off, so only claims count')" ;;
+      *) d_fail "CLAIMS_UNDECLARED $CLAIMS_UNDECLARED is not run or reject" ;; esac
+  else case "${CLAIMS,,}" in off|0|false|no|"") ;; *) d_warn "CLAIMS $CLAIMS is not on or off: claims are off" ;; esac; fi
+  case "${CONFLICT_ACT,,}" in
+    off|"") ;;
+    tell|pause) if conflict_on; then d_ok "a new overlap sends the later lane a $CONFLICT_ACT note (CONFLICT_ACT)"; else d_warn "CONFLICT_ACT $CONFLICT_ACT does nothing while the radar is off (CONFLICT_RADAR)"; fi ;;
+    *) d_fail "CONFLICT_ACT $CONFLICT_ACT is not off, tell or pause" ;;
+  esac
+  on_val "$MERGE_BUMP" || return 0
+  merge_on || d_warn "MERGE_BUMP is on but the merge queue is off (MERGE_QUEUE): nothing sets the version or changelog"
+  if [ -n "$MERGE_BUMP_CMD" ]; then d_ok "MERGE_BUMP runs MERGE_BUMP_CMD in the merge worktree as each branch lands"; return 0; fi
+  local t vf="$MERGE_VERSION_FILE" n; t="$(merge_target 2>/dev/null)"
+  if [ -n "$vf" ]; then
+    if [ -n "$t" ] && cgit -C "$REPO" cat-file -e "$t:$vf" 2>/dev/null; then
+      n="$(cgit -C "$REPO" show "$t:$vf" | awk -v re="$MERGE_VERSION_LINE" '(re == "" || $0 ~ re) && /[0-9]+\.[0-9]+\.[0-9]+/ { print; exit }' | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
+      if [ -n "$n" ]; then d_ok "MERGE_BUMP: $vf is at $n on $t; each landing raises it and adds a $MERGE_CHANGELOG section"
+      else d_fail "MERGE_VERSION_FILE $vf on $t has no x.y.z version${MERGE_VERSION_LINE:+ on a line matching $MERGE_VERSION_LINE}: every landing would fail"; fi
+    else d_warn "MERGE_VERSION_FILE $vf is not on ${t:-the target}: every landing would fail"; fi
+  else d_ok "MERGE_BUMP: each landing adds a $MERGE_CHANGELOG section from $MERGE_CHANGES_DIR/<code>.md (no MERGE_VERSION_FILE: no version)"; fi
 }
 review_doctor() { # doctor's lines on review and the merge queue
   if ! review_on && ! merge_on; then d_ok "review and the merge queue are off (REVIEW, MERGE_QUEUE)"; return 0; fi
@@ -3562,6 +3862,15 @@ cmd_relay() {
     done
     machine_hold && { hold "$f" "$HOLD_WHY"; return; }   # before arming and /exit: under a hold, a lane is not ended either
     is_remote "$lane" && remote_hold "$lane" && { hold "$f" "$HOLD_WHY"; return; }   # REMOTE_HOLD_FILE, on the lane's host
+    if claims_on; then   # CLAIMS: a task's Files line, against other lanes' open claims and unlanded changes
+      if [[ $mode =~ ^(task|sprint)$ ]] && [ "${CLAIMS_UNDECLARED,,}" = reject ] && [ -z "$(task_files "$PROMPT_DIR/$file")" ]; then
+        case "$(task_code "$PROMPT_DIR/$file")" in REVIEW-*) ;; *)
+          local fl=""; case "$ex" in exit) fl=" --exit" ;; next) fl=" --after-done" ;; esac
+          reject "$f" "$file has no **Files:** line naming what it will change (CLAIMS_UNDECLARED=reject); add one, then re-queue: cc-parallel queue $lane $file $model $mode$fl"; return ;;
+        esac
+      fi
+      claims_block "$lane" "$file" "$mode" && { hold "$f" "$CLAIM_WHY"; return; }
+    fi
     if pressure_on && [ -n "$LAST_LAUNCH" ] && [ $(( $(date +%s) - LAST_LAUNCH )) -lt "$HOLD_LAUNCH_GAP" ]; then
       hold "$f" "waits ${HOLD_LAUNCH_GAP}s after the last launch (HOLD_LAUNCH_GAP), so the machine reading sees it"; return
     fi
@@ -3600,8 +3909,10 @@ cmd_relay() {
     if is_remote "$lane"; then   # the launch runs here and types its script into the lane's session on the host
       local out; out="$("$SELF" launch "$lane" "$file" "$model" "$mode" 2>&1)" || { hold "$f" "the launch failed: $(tail -n 1 <<<"$out")"; return; }
       sent "$f" "launched $lane $file $model $mode on $(lane_host "$lane")"; LAUNCHED[$lane]="$(date +%s)"; LAST_LAUNCH="${LAUNCHED[$lane]}"
+      claims_on && claims_take "$lane" "$file" "$mode"
     else
-      type_line "$lane" "$(printf '%q' "$SELF") launch $lane $file $model $mode" && { sent "$f" "launched $lane $file $model $mode"; LAUNCHED[$lane]="$(date +%s)"; LAST_LAUNCH="${LAUNCHED[$lane]}"; }
+      type_line "$lane" "$(printf '%q' "$SELF") launch $lane $file $model $mode" && { sent "$f" "launched $lane $file $model $mode"; LAUNCHED[$lane]="$(date +%s)"; LAST_LAUNCH="${LAUNCHED[$lane]}"
+        claims_on && claims_take "$lane" "$file" "$mode"; }   # now, not when the lane's launch runs: the next file this poll sees it
     fi
     [ -e "$RELAY/inbox/.exit-sent-$f" ] && mv -f -- "$RELAY/inbox/.exit-sent-$f" "$RELAY/sent/.exit-sent-$f"
     [ -e "$RELAY/inbox/.armed-$f" ] && mv -f -- "$RELAY/inbox/.armed-$f" "$RELAY/sent/.armed-$f"
@@ -4243,6 +4554,8 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          without touching the lanes (read-only; exit 1 when a check fails)
   cc-parallel conflicts [--now]          files two lanes have both changed, as the relay last saw them (--now:
                                          read git afresh); status, the wall and relay.log show them too
+  cc-parallel claims [check LANE FILE | release LANE | let LANE]   what each lane's open task claims (its "**Files:**"
+                                         line); CLAIMS=on: the relay holds a launch whose claims meet another lane's work
   cc-parallel review [LANE | release LANE]   reviews of finished lane work (REVIEW=on: the relay starts them when a lane
                                          runs done); LANE: review its commits now; release: let its next launch start
   cc-parallel merge [add LANE | remove LANE | run]   the merge queue (MERGE_QUEUE=on): finished work lands on MERGE_TARGET
@@ -4289,6 +4602,7 @@ case "$sub" in
   status) cmd_status "$@" ;;
   plan) cmd_plan "$@" ;;
   conflicts) cmd_conflicts "$@" ;;
+  claims) cmd_claims "$@" ;;
   conflict-scan) conflict_scan ;;   # internal: what the relay runs every CONFLICT_EVERY polls
   review) cmd_review "$@" ;;
   merge) cmd_merge "$@" ;;
