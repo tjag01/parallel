@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.42 (18 Dec 2026)
+## 0.2.44 (18 Dec 2026)
 
 Easy onboarding: from nothing to lanes running in about a minute.
 
@@ -23,6 +23,48 @@ Easy onboarding: from nothing to lanes running in about a minute.
   into the config. `init --repo PATH` without these flags works as before.
 - Tests: `tests/install-smoke.sh` (installer through `sh` from stdin, checksum refusal, other releases, foreign links,
   uninstall; the wizard with typed answers, the demo launch), on Linux, macOS and WSL in CI.
+
+## 0.2.43 (18 Dec 2026)
+
+Parallel from your phone. See [docs/PHONE.md](docs/PHONE.md).
+
+- **The dash on a phone.** A **Needs you** box at the top: lanes stopped, waiting for you, capped, paused or held at
+  their gate, and holds on launches, each with its button when `DASH_CONTROLS=on`. A sticky header, one column of
+  lanes, 44 px buttons on touch screens, room for the notch and the badge, a theme colour, add-to-home-screen.
+- **ntfy notifications.** `NTFY_URL` (and `NTFY_TOKEN_FILE`): the relay sends what needs you (`NTFY_EVENTS`: stop,
+  waiting for two minutes, capped, a launch held `NTFY_HELD_MIN`, a hand hold, review changes or errors, merge
+  conflicts or failures; also merged, approved, machine, paused, gate). Once each, kept across relay restarts, at most
+  four a poll. The token goes in a private header file, never on a command line or in the log; the log names the host,
+  never the topic. Needs `curl`.
+- **Buttons on a notification.** With `DASH_CONTROLS=on` and a dash the phone reaches (`DASH_BIND`, or
+  `NTFY_DASH_URL` for a tunnel): Pause, Lift caps, Release launches, Let next task start. Each is a one-use link,
+  `<dash>/act/<144 random bits>`, good for `NTFY_ACTION_TTL` (an hour); the dash's server claims it, checks it like a
+  dash button and writes the same request for the relay. The dash token never goes to ntfy. A second tap, a late one
+  or a made-up one gets `410`. `cc-parallel ntfy [test | revoke]`; `status` and `doctor` lines.
+- **A sixth control, `ungate`.** "Let next task start" on the dash and in notifications: what
+  `cc-parallel review release LANE` does.
+- A notification ntfy could not take is sent again once the server answers (after a minute), not dropped.
+- Tests: `tests/phone-smoke.sh` (40 checks); CI runs it on Linux and macOS.
+
+## 0.2.42 (18 Dec 2026)
+
+GitHub issues as tasks. Off by default. See [docs/ISSUES.md](docs/ISSUES.md).
+
+- **Issues become lane tasks.** `ISSUES="on"`: every `ISSUES_EVERY` seconds (300) the relay starts one detached
+  `issues sync`, which lists the open issues labelled `ISSUES_LABEL` (`parallel`) with one `gh` call. An issue opened
+  by an author in `ISSUES_AUTHORS` (empty: only the account `gh` is signed in as) becomes `GH<n>.md` in `PROMPT_DIR`,
+  queued for a free lane in `ISSUES_LANES` (a `lane:C` label picks one), at most `ISSUES_MAX_OPEN` (2) at once. It is
+  an ordinary launch from there: holds, claims, caps, `MODEL_FLOOR` and the land gate apply. Others' issues and pull
+  requests are left alone.
+- **Untrusted text stays quoted.** The task file's header and a fixed note come first; the issue's text follows with
+  every line indented, between markers it can't forge, without control or bidi characters, cut at `ISSUES_MAX_KB`.
+  Only its first `Tags:` and `Files:` lines are lifted, filtered to safe characters, so tags pick the model and files
+  become the claim. Comments on the issue are never read.
+- **Linking back.** The same sync follows each task and comments once per step (`ISSUES_COMMENT`): queued, started,
+  stopped, done (branch, head, commits ahead), the pull request from the lane's branch, and its merge or the merge
+  queue's landing; a refused launch says why. The task asks the lane to write `Fixes #<n>` in its pull request.
+- `cc-parallel issues [list | sync | forget N]`; `status` and `doctor` lines; `ISSUE #<n>` lines in `relay.log`.
+- Tests: `tests/issues-smoke.sh` (27 checks, a stub `gh`); CI runs it on Linux and macOS.
 
 ## 0.2.41 (18 Dec 2026)
 

@@ -83,6 +83,10 @@ looks around your repo and writes a short report. Then `cc-parallel wall` shows 
     on your own network. Lanes, hold, inbox, wake, plans and sprint metrics; never a prompt, a pane's screen or a
     token. With `DASH_CONTROLS=on` it gains token-gated buttons to pause a lane, hold all launches or lift a cap,
     which go to the relay as checked requests. See [docs/DASH.md](docs/DASH.md) and [docs/CONTROLS.md](docs/CONTROLS.md).
+  - Your phone (`NTFY_URL`): an [ntfy](https://ntfy.sh) notification when a lane stops, waits for you or hits its cap,
+    when launches are held, or when a review or a landing goes wrong; once each. With the dash's controls on, it has
+    buttons (pause, lift caps, release launches, let the next task start), each a one-use link through the relay. The
+    dash puts what needs you at the top, sized for a phone. See [docs/PHONE.md](docs/PHONE.md).
 - **Conflict radar:** once a minute the relay checks which files each lane has changed (its branch since `main`, plus
   uncommitted and untracked files). When two lanes have changed the same file, `status` lists the pair and the files,
   the wall shows `⇄ B` on each lane's title and counts the overlaps, `relay.log` records it, and the wake gets a
@@ -99,6 +103,9 @@ looks around your repo and writes a short report. Then `cc-parallel wall` shows 
   started later to keep it small or pause, then to rebase when the other lands (`CONFLICT_ACT`); and the merge queue
   sets the version and changelog as each branch lands, so lanes never conflict on them (`MERGE_BUMP=on`). See
   [docs/CONFLICTS.md](docs/CONFLICTS.md).
+- **GitHub issues as tasks (optional):** with `ISSUES=on`, label an issue `parallel` and the relay queues it to a
+  free lane as a task file, with its text quoted as untrusted, and only from authors you allow. The issue hears each
+  step (queued, started, done on a branch, its pull request, landed). See [docs/ISSUES.md](docs/ISSUES.md).
 - **The relay:** a watcher that reads one-line files from an inbox and either types a fixed, checked sentence into a
   lane's running session ("Read <file> whole (sha256 starts …) and follow it.") or launches a task in a free lane.
   It never executes what a file says, and every file is checked first (see [docs/RELAY.md](docs/RELAY.md)). This is
@@ -276,6 +283,14 @@ cc-parallel hold "migrating the database"     # cc-parallel release
 cc-parallel pause C "reviewing its branch"     # cc-parallel resume C
 ```
 
+Queue work from GitHub: with `ISSUES=on`, an issue you open and label `parallel` becomes a lane's task, and the issue
+is told how it went ([docs/ISSUES.md](docs/ISSUES.md)):
+
+```
+cc-parallel issues                  # tracked issues, their lanes and pull requests
+cc-parallel issues sync             # sync now instead of waiting ISSUES_EVERY
+```
+
 Let lanes learn from each other: with `LESSONS=on`, a lane's `cc-parallel lesson "..."` waits for your review, then
 goes into every later kickoff it matches ([docs/LESSONS.md](docs/LESSONS.md)):
 
@@ -341,9 +356,11 @@ change:
 | `CLAIMS`, `CLAIMS_UNDECLARED` | `off`, `run` | `on`: a task's `**Files:**` line claims what it will change; the relay holds a launch whose claims meet another lane's open claim or a change not on the base yet. `reject`: a task with no Files line is refused. See [docs/CONFLICTS.md](docs/CONFLICTS.md). |
 | `CONFLICT_ACT` | `off` | A new overlap sends the lane that started later a note: `tell` (keep it small, rebase when the other lands) or `pause` (commit and wait); then a rebase note when the other lands. See [docs/CONFLICTS.md](docs/CONFLICTS.md). |
 | `MERGE_BUMP`, `MERGE_VERSION_FILE`, `MERGE_CHANGELOG`, `MERGE_CHANGES_DIR` | `off`, empty, `CHANGELOG.md`, `changes` | `on`: the merge queue raises the version and writes the changelog section as each branch lands; lanes write entries to `changes/<code>.md`. `MERGE_BUMP_CMD`: your own step. See [docs/CONFLICTS.md](docs/CONFLICTS.md#3-the-version-and-changelog-at-merge-time). |
+| `ISSUES`, `ISSUES_LABEL`, `ISSUES_AUTHORS`, `ISSUES_LANES` | `off`, `parallel`, empty, empty | `on`: open issues with the label, opened by an allowed author (empty: gh's own account), are queued to a free lane as `GH<n>.md`; a `lane:C` label picks the lane. Progress is commented on the issue (`ISSUES_COMMENT`), with the branch and pull request. See [docs/ISSUES.md](docs/ISSUES.md). |
 | `BUDGET_TOKENS`, `BUDGET_USD`, `BUDGET_DAY_TOKENS`, `BUDGET_DAY_USD` | empty | Spend caps: a lane's current task, and the lane over any 24 h, in tokens (fresh input + cache writes + output) or estimated dollars (at `PRICE_<model>`). `NAME_<lane>` sets one lane's. A lane over a cap gets no launch or relay until `cc-parallel budget lift`, and the wake a `CAP` event. A plan's cap is a `budget tokens=... usd=...` line in its `plan.md`. See [docs/BUDGETS.md](docs/BUDGETS.md). |
 | `BUDGET_ACTION` | `hold` | `block`: a capped lane's hooks also refuse its tool calls, so its turn winds down. |
 | `DASH`, `DASH_BIND`, `DASH_PORT` | `off`, `127.0.0.1`, `8765` | `on`: the relay keeps a read-only web page of the wall and serves it (needs `python3`). Loopback by default; `DASH_BIND=0.0.0.0` opens it to your network behind a token (`cc-parallel dash url`). See [docs/DASH.md](docs/DASH.md). |
+| `NTFY_URL`, `NTFY_TOKEN_FILE`, `NTFY_EVENTS` | empty, empty, `stop waiting capped held hold review merge` | Notifications to your phone through ntfy, with one-use buttons when `DASH_CONTROLS=on` (needs `curl`). See [docs/PHONE.md](docs/PHONE.md). |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. A launch queued for a resumed session nobody has given work to replaces it with a fresh session. |
 | `AUTOSTART_POLL` | `30` | Seconds between two looks at `HOLD_FILE` while `autostart run` waits at boot ([docs/AUTOSTART.md](docs/AUTOSTART.md)). |
 | `HELD_WARN_MIN` | 15 | The relay logs one `WARN HELD` line for an inbox file it has held this many minutes. `0`: no warning. |
