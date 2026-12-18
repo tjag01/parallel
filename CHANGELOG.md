@@ -21,7 +21,8 @@ Parallel from your phone. See [docs/PHONE.md](docs/PHONE.md).
   or a made-up one gets `410`. `cc-parallel ntfy [test | revoke]`; `status` and `doctor` lines.
 - **A sixth control, `ungate`.** "Let next task start" on the dash and in notifications: what
   `cc-parallel review release LANE` does.
-- Tests: `tests/phone-smoke.sh` (38 checks); CI runs it on Linux and macOS.
+- A notification ntfy could not take is sent again once the server answers (after a minute), not dropped.
+- Tests: `tests/phone-smoke.sh` (40 checks); CI runs it on Linux and macOS.
 
 ## 0.2.41 (18 Dec 2026)
 

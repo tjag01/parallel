@@ -3756,7 +3756,9 @@ ntfy_post() { # KIND TITLE TEXT PRIORITY TAGS ACTIONS: the request itself. The t
   code="$(printf '%s' "$3" | curl -s -m 15 -o /dev/null -w '%{http_code}' -H @"$hf" --data-binary @- -- "$NTFY_URL" 2>/dev/null)"
   rm -f -- "$hf"
   if [[ $code =~ ^2[0-9][0-9]$ ]]; then blog "NTFY $1: sent to $(ntfy_host)"; date +%s >"$NTFY_DIR/last"; return 0; fi
-  blog "NTFY $1: not sent to $(ntfy_host) (http ${code:-none}; cc-parallel ntfy test)"; return 1
+  blog "NTFY $1: not sent to $(ntfy_host) (http ${code:-none}; cc-parallel ntfy test)"
+  # ntfy_tick sends it again once the server has had a minute: its key comes off the sent list
+  [ -z "${NTFY_KEY:-}" ] || printf '%s\n' "$NTFY_KEY" >>"$NTFY_DIR/failed"; date +%s >"$NTFY_DIR/fail_at"; return 1
 }
 ntfy_send() { # KIND TITLE TEXT PRIORITY TAGS [BUTTON...]: one notification, sent in the background. BUTTON is
   # "view:Label" (opens the dash) or "ctl:ACTION:LANE:Label" (a one-use control); at most three, as ntfy allows.
@@ -3807,7 +3809,12 @@ ntfy_tick() { # the relay, each poll: each new needs_list line in NTFY_EVENTS on
   ntfy_dir || return 0
   local k l key txt seen="" cur="" sent=0 more=0 now_s f e short=""; now_s="$(date +%s)"
   [ "$NTFY_DETAIL" = short ] && short=1
+  e="$(cat "$NTFY_DIR/fail_at" 2>/dev/null)"   # the server failed lately: try again after a minute, not every poll
+  [[ $e =~ ^[0-9]+$ ]] && [ $(( now_s - e )) -lt 60 ] && return 0
   [ -f "$NTFY_DIR/seen" ] && seen="$(<"$NTFY_DIR/seen")"
+  if [ -s "$NTFY_DIR/failed" ]; then   # not sent: off the sent list, so this poll sends them again
+    seen="$(grep -vxF -f "$NTFY_DIR/failed" <<<"$seen")"; rm -f -- "$NTFY_DIR/failed"
+  fi
   while IFS=$'\t' read -r k l key txt; do
     [ -n "$k" ] || continue
     # a lane waiting less than two minutes may be between turns: it is looked at again next poll
@@ -3816,7 +3823,7 @@ ntfy_tick() { # the relay, each poll: each new needs_list line in NTFY_EVENTS on
     ntfy_wants "$k" || continue
     grep -qxF -- "$key" <<<"$seen" && continue
     if [ "$sent" -ge 4 ]; then more=$((more + 1)); continue; fi
-    ntfy_need "$k" "$l" "$txt"; sent=$((sent + 1))
+    NTFY_KEY="$key" ntfy_need "$k" "$l" "$txt"; sent=$((sent + 1))
   done < <(NEEDS_SHORT="$short" needs_list 2>/dev/null)
   [ "$more" -eq 0 ] || ntfy_send more "Parallel: $more more need you" "$more more things need you; the dash shows them all." default "" "view:Open dash"
   printf '%s' "$cur" >"$NTFY_DIR/.seen.$$" && mv -f -- "$NTFY_DIR/.seen.$$" "$NTFY_DIR/seen"

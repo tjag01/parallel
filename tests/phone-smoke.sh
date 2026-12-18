@@ -48,6 +48,7 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 EOF
 NL="$WORK/ntfy.log"; : >"$NL"
 python3 -I "$WORK/ntfy-stub.py" "$NP" "$NL" & PIDS+=($!)
+wait_for "curl -s -o /dev/null -d x http://127.0.0.1:$NP/warmup" 80; : >"$NL"   # the stand-in is listening
 nget() { python3 -I -c 'import json, sys
 for l in open(sys.argv[1]):
     m = json.loads(l)
@@ -117,6 +118,17 @@ N0="$(ncount)"; kill "$RP"; wait "$RP" 2>/dev/null
 check "ntfy: a restarted relay is up" wait_for "[ \"\$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$DP/)\" = 200 ]" 80
 sleep 4
 check "ntfy: ... and sends nothing again" test "$(ncount)" -eq "$N0"
+
+# ntfy is down: what could not be sent is sent again once it is back (after a minute).
+kill "$RP"; wait "$RP" 2>/dev/null; rm -f "$LA/STOP.md"; "$CCP" release >/dev/null 2>&1; "$CCP" resume C >/dev/null; rm -f "$S"/relay/inbox/*.txt
+printf 'NTFY_URL=http://127.0.0.1:%s/%s\n' "$((NP + 7))" "$TOPIC" >>"$C"
+"$CCP" relay >/dev/null 2>&1 & RP=$!; PIDS+=("$RP")
+echo "stop again" >"$LA/STOP.md"
+check "ntfy down: the send fails and is logged" wait_for "grep -q 'NTFY stop: not sent to 127.0.0.1:$((NP + 7))' '$LOG'" 80
+kill "$RP"; wait "$RP" 2>/dev/null
+printf 'NTFY_URL=http://127.0.0.1:%s/%s\n' "$NP" "$TOPIC" >>"$C"; echo $(( $(date +%s) - 61 )) >"$S/ntfy/fail_at"; N1="$(ncount)"
+"$CCP" relay >/dev/null 2>&1 & RP=$!; PIDS+=("$RP")
+check "ntfy back: the failed one is sent" wait_for "[ \"\$(ncount)\" -gt $N1 ] && [ \"\$(nget 'lane A stopped' Title | wc -l)\" -ge 2 ]" 80
 
 # The command and its lines.
 check "ntfy: status names the host and the buttons, not the topic" bash -c "'$CCP' status | grep -q '^ntfy:   on, to 127.0.0.1:$NP .*buttons on, via http://127.0.0.1:$DP/' && ! '$CCP' status | grep -q '$TOPIC'"
