@@ -160,6 +160,8 @@ so an agent can rule a stop, record a report or start the next task the moment i
 
 - each `NAME=glob` of `WAKE_LANE_GLOBS`, under that lane's directory;
 - `status/<lane>.done`, written by the lane's `cc-parallel done`, as the event `DONE`;
+- with `LESSONS=on`, `status/<lane>.lesson`, grown by the lane's `cc-parallel lesson`, as the event `LESSON`
+  (in the default `WAKE_QUIET_NAMES`, so it rides with the next other event; see [LESSONS.md](LESSONS.md));
 - each `NAME=glob` of `WAKE_GLOBAL_GLOBS`, absolute.
 
 A marker moves to the newest file it has seen (`touch -r`). The relay's start sets every missing marker without an

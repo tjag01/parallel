@@ -2,6 +2,21 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.36 (18 Dec 2026)
+
+- **Lessons: lanes learn from each other's tasks** (`LESSONS=on`, off by default; docs/LESSONS.md). Every kickoff
+  tells the agent how to record, in one sentence, what a later task should know (`cc-parallel lesson --code C
+  "..."`, at most `LESSONS_PER_TASK` per task). The relay files new ones in `proposed.md` (a repeat of an active,
+  proposed or retired lesson is skipped) and the wake gets a quiet `LESSON` event. `cc-parallel lessons` lists them;
+  `approve`, `reject`, `drop` and `add` review them (`LESSONS_REVIEW`: `you` by default, `supervisor` lets a wake
+  run approve, `off` skips review; a lane may never approve). Each launch appends the active lessons that match its
+  lane, tags, mode and agent, most specific first, at most `LESSONS_MAX` (6) and `LESSONS_CHARS` (1500); the planner
+  round gets the general ones. Each closed task scores the lessons it was given (`stats`; `sprints.log` field 13 is
+  how many), `lessons` flags one that keeps going out before stops, and compares how tasks given lessons landed with
+  tasks given none. `lessons for LANE FILE` shows what a launch would get; `status` and `doctor` count them; a wake
+  run gets `WAKE_LESSONS` and `WAKE_LESSONS_PROPOSED`. Remote lanes' lessons come back with their hook state.
+  `WAKE_QUIET_NAMES` now defaults to `PAUSED LESSON`.
+
 ## 0.2.35 (16 Dec 2026)
 
 - **Fix: reports written on a remote host were never copied back.** `REMOTE_PULL_GLOBS` (`*.md` by default) was
