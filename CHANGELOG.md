@@ -2,6 +2,25 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.45 (18 Dec 2026)
+
+Parallel picks each task's model. Off by default. See [docs/MODELS.md](docs/MODELS.md#auto-parallel-picks-the-model).
+
+- **Auto model.** `MODEL_AUTO="on"`: an `auto` launch that no tag maps reads the task (how long it is, how many files
+  it names, words like refactor, proof, migration or docs, typo) and calls it light, medium or heavy, each with its
+  own model (`MODEL_AUTO_LIGHT`, `_MEDIUM`, `_HEAVY`; by default the weakest of `MODELS`, `DEFAULT_MODEL` and the
+  strongest). A tag mapped to `auto` (`MODEL_TAGS="proof=auto"`) works with it off. Named models and mapped tags
+  still win.
+- **Learns from sprints.log.** Untagged tasks are counted as `auto.light`, `auto.medium` or `auto.heavy`. A kind's
+  model that lands under `MODEL_AUTO_MIN_RATE` (80%) of at least `MODEL_AUTO_MIN_RUNS` (3) tasks steps up to a
+  stronger one; a cheaper model that keeps landing that kind at least as well steps in for it (`MODEL_AUTO_LEARN`
+  on | up | off).
+- **Never below the floor.** A kind's model below `MODEL_FLOOR` runs the floor model, even with
+  `MODEL_FLOOR_ACTION="refuse"`; a step down never goes below it.
+- `cc-parallel model FILE` shows the reading, the score and the record; launch lines, `doctor` and `plan new`'s prompt
+  say it too; `queue` and issue tasks default to `auto` while it is on.
+- Tests: `tests/auto-model-smoke.sh` (22 checks); CI runs it on Linux and macOS.
+
 ## 0.2.42 (18 Dec 2026)
 
 GitHub issues as tasks. Off by default. See [docs/ISSUES.md](docs/ISSUES.md).
