@@ -90,6 +90,9 @@ Lanes run Claude Code by default. A lane can run **OpenAI Codex CLI** or **Googl
   started later to keep it small or pause, then to rebase when the other lands (`CONFLICT_ACT`); and the merge queue
   sets the version and changelog as each branch lands, so lanes never conflict on them (`MERGE_BUMP=on`). See
   [docs/CONFLICTS.md](docs/CONFLICTS.md).
+- **GitHub issues as tasks (optional):** with `ISSUES=on`, label an issue `parallel` and the relay queues it to a
+  free lane as a task file, with its text quoted as untrusted, and only from authors you allow. The issue hears each
+  step (queued, started, done on a branch, its pull request, landed). See [docs/ISSUES.md](docs/ISSUES.md).
 - **The relay:** a watcher that reads one-line files from an inbox and either types a fixed, checked sentence into a
   lane's running session ("Read <file> whole (sha256 starts …) and follow it.") or launches a task in a free lane.
   It never executes what a file says, and every file is checked first (see [docs/RELAY.md](docs/RELAY.md)). This is
@@ -256,6 +259,14 @@ cc-parallel hold "migrating the database"     # cc-parallel release
 cc-parallel pause C "reviewing its branch"     # cc-parallel resume C
 ```
 
+Queue work from GitHub: with `ISSUES=on`, an issue you open and label `parallel` becomes a lane's task, and the issue
+is told how it went ([docs/ISSUES.md](docs/ISSUES.md)):
+
+```
+cc-parallel issues                  # tracked issues, their lanes and pull requests
+cc-parallel issues sync             # sync now instead of waiting ISSUES_EVERY
+```
+
 Let lanes learn from each other: with `LESSONS=on`, a lane's `cc-parallel lesson "..."` waits for your review, then
 goes into every later kickoff it matches ([docs/LESSONS.md](docs/LESSONS.md)):
 
@@ -321,6 +332,7 @@ change:
 | `CLAIMS`, `CLAIMS_UNDECLARED` | `off`, `run` | `on`: a task's `**Files:**` line claims what it will change; the relay holds a launch whose claims meet another lane's open claim or a change not on the base yet. `reject`: a task with no Files line is refused. See [docs/CONFLICTS.md](docs/CONFLICTS.md). |
 | `CONFLICT_ACT` | `off` | A new overlap sends the lane that started later a note: `tell` (keep it small, rebase when the other lands) or `pause` (commit and wait); then a rebase note when the other lands. See [docs/CONFLICTS.md](docs/CONFLICTS.md). |
 | `MERGE_BUMP`, `MERGE_VERSION_FILE`, `MERGE_CHANGELOG`, `MERGE_CHANGES_DIR` | `off`, empty, `CHANGELOG.md`, `changes` | `on`: the merge queue raises the version and writes the changelog section as each branch lands; lanes write entries to `changes/<code>.md`. `MERGE_BUMP_CMD`: your own step. See [docs/CONFLICTS.md](docs/CONFLICTS.md#3-the-version-and-changelog-at-merge-time). |
+| `ISSUES`, `ISSUES_LABEL`, `ISSUES_AUTHORS`, `ISSUES_LANES` | `off`, `parallel`, empty, empty | `on`: open issues with the label, opened by an allowed author (empty: gh's own account), are queued to a free lane as `GH<n>.md`; a `lane:C` label picks the lane. Progress is commented on the issue (`ISSUES_COMMENT`), with the branch and pull request. See [docs/ISSUES.md](docs/ISSUES.md). |
 | `BUDGET_TOKENS`, `BUDGET_USD`, `BUDGET_DAY_TOKENS`, `BUDGET_DAY_USD` | empty | Spend caps: a lane's current task, and the lane over any 24 h, in tokens (fresh input + cache writes + output) or estimated dollars (at `PRICE_<model>`). `NAME_<lane>` sets one lane's. A lane over a cap gets no launch or relay until `cc-parallel budget lift`, and the wake a `CAP` event. A plan's cap is a `budget tokens=... usd=...` line in its `plan.md`. See [docs/BUDGETS.md](docs/BUDGETS.md). |
 | `BUDGET_ACTION` | `hold` | `block`: a capped lane's hooks also refuse its tool calls, so its turn winds down. |
 | `DASH`, `DASH_BIND`, `DASH_PORT` | `off`, `127.0.0.1`, `8765` | `on`: the relay keeps a read-only web page of the wall and serves it (needs `python3`). Loopback by default; `DASH_BIND=0.0.0.0` opens it to your network behind a token (`cc-parallel dash url`). See [docs/DASH.md](docs/DASH.md). |
