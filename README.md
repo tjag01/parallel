@@ -51,7 +51,9 @@ Lanes run Claude Code by default. A lane can run **OpenAI Codex CLI** or **Googl
     fresh input + cache writes / cache reads / output.
   - Models per task: a task's `**Tags:**` line picks its model through `MODEL_TAGS`, `MODEL_FLOOR` keeps anything
     weaker than a floor from running, and `status` shows each tag's record by model, so a cheaper model earns its
-    tasks by its record ([docs/MODELS.md](docs/MODELS.md)).
+    tasks by its record ([docs/MODELS.md](docs/MODELS.md)). With `MODEL_AUTO="on"` Parallel reads each untagged
+    task (length, files, words like refactor or docs) and picks light, medium or heavy itself, moved up or down by how
+    each model has landed that kind before, never below `MODEL_FLOOR`; `cc-parallel model FILE` says why.
   - `cc-parallel doctor` checks the tools, the config and worktrees, each running lane's hooks (read from its Claude
     Code process: is the `cc-parallel` they call still there?), the relay (alive, same version, polling), the inbox
     (half-made files, stale markers, launches waiting over an hour), the hold file and the wake. It only reads,
@@ -309,6 +311,7 @@ change:
 | `MODELS`, `DEFAULT_MODEL` | `opus sonnet`, `opus` | What a launch may name. |
 | `MODEL_TAGS` | empty | `tag=model` pairs, e.g. `docs=sonnet tests=sonnet`. A task file's `**Tags:**` line then picks its model when the launch names `auto` (the default). `status` shows each tag's record by model. See [docs/MODELS.md](docs/MODELS.md). |
 | `MODEL_FLOOR`, `MODEL_FLOOR_ACTION` | empty, `raise` | e.g. `opus`: no model ranked below it in `MODEL_RANK` (`haiku sonnet opus fable`) runs, from a tag, by hand, in a plan or on restore. `raise` runs the floor instead; `refuse` launches nothing. |
+| `MODEL_AUTO` | `off` | `on`: an `auto` launch no tag maps reads the task and picks `MODEL_AUTO_LIGHT`, `_MEDIUM` or `_HEAVY` (default the weakest of `MODELS`, `DEFAULT_MODEL`, the strongest), then follows `sprints.log`'s record for that kind (`MODEL_AUTO_LEARN`, `MODEL_AUTO_MIN_RUNS` 3, `MODEL_AUTO_MIN_RATE` 80). Never below `MODEL_FLOOR`. See [docs/MODELS.md](docs/MODELS.md#auto-parallel-picks-the-model). |
 | `CLAUDE_FLAGS` | empty | Extra flags for every launch. See "Permissions" below. |
 | `REMOTE_CONTROL` | `off` | `on` connects each lane's Claude Code session to Remote Control as `<SESSION>-<lane>` (e.g. `parallel-A`), so a lane can list and message a supervisor on claude.ai, the Claude app, a cloud session or another computer. Without it a lane sees only sessions on this machine. Needs a claude.ai sign-in; see [docs/SUPERVISOR.md](docs/SUPERVISOR.md#8-reaching-a-supervisor-on-another-device). |
 | `LAUNCH_SETTINGS_EXTRA` | empty | JSON object members, without the braces, put first in the `--settings` each launch passes, e.g. `'"enabledPlugins":{"some-plugin@marketplace":false}'` to turn a plugin off for lanes only. Empty: the settings are only the hooks. |
