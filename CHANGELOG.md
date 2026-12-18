@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.36 (18 Dec 2026)
+## 0.2.39 (18 Dec 2026)
 
 - **Lessons: lanes learn from each other's tasks** (`LESSONS=on`, off by default; docs/LESSONS.md). Every kickoff
   tells the agent how to record, in one sentence, what a later task should know (`cc-parallel lesson --code C
