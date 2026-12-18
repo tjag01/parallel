@@ -27,7 +27,10 @@ DASH_CONTROLS="on"
 
 Restart the relay. Each lane's card then has a **Pause** (or **Resume**) button, and **Lift caps** when the lane is
 capped by its own budget (a lane capped by its plan's budget is lifted with `cc-parallel budget lift --plan CODE`).
-The machine box has **Hold all launches** (or **Release launches**).
+The machine box has **Hold all launches** (or **Release launches**). The **Needs you** box at the top repeats the
+button that fits each item, and has **Let next task start** for a lane whose next launch waits on its review or the
+merge queue (what `cc-parallel review release LANE` does). The same controls can be buttons on a phone notification:
+see [PHONE.md](PHONE.md).
 
 How a click is kept safe:
 
@@ -36,12 +39,13 @@ How a click is kept safe:
   `SameSite=Strict`, one name per port) and moves you to `/`. Without it, the page still shows on loopback, but with
   no buttons, only a line saying how to sign in. Off loopback, nothing shows without the token, as before.
 - **Through the relay.** The server does not change anything itself. A click writes one request file,
-  `ACTION [LANE]`, into `$RELAY/control/`; the relay checks it again (the action is one of five, the lane is one of
+  `ACTION [LANE]`, into `$RELAY/control/`; the relay checks it again (the action is one of six, the lane is one of
   `LANES`) and applies it on its next poll, before it looks at the inbox. More than 20 waiting requests are refused.
 - **No forged clicks.** Every button carries a form key derived from the token, which only a signed-in page holds; a
   request whose `Origin` is not the dash's own is refused; the cookie is never sent by another site. The page still
   has no script (its Content-Security-Policy allows none), and forms may post only to the dash itself.
-- **Only these five.** pause, resume, hold, release, and lift a lane's caps. There is no button that launches, sends,
+- **Only these six.** pause, resume, hold, release, lift a lane's caps, and let a lane's next task start (`ungate`).
+  There is no button that launches, sends,
   types, deletes, or edits a file.
 
 Scripts can use it too, with the token as a bearer (no form key needed, since browsers cannot send that header for
