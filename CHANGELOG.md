@@ -2,6 +2,28 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.39 (18 Dec 2026)
+
+- **Cross-lane review.** `REVIEW="on"`: when a lane runs `cc-parallel done` with commits ahead of the target branch,
+  someone else reviews them before you do: a headless Claude Code round (`REVIEW_BY=round`, `REVIEW_MODEL` opus, under
+  `MODEL_FLOOR`, allowed to read and to write only its verdict) or another free lane as a read-only task
+  (`REVIEW_BY=lane`; any agent, so Codex can review Claude Code). The reviewer gets the task file, the commits and the
+  diff, and writes `VERDICT: approve` or `VERDICT: changes` with findings at `file:line`. "Changes" are typed into the
+  author lane (`REVIEW_SEND_BACK`), which fixes them and runs `done` again, for up to `REVIEW_MAX_ROUNDS` (3) rounds.
+  `cc-parallel review [LANE | release LANE]`.
+- **Merge queue.** `MERGE_QUEUE="on"`: approved branches (or, without `REVIEW`, finished ones) land on `MERGE_TARGET`
+  one at a time, in order: the reviewed commit is rebased in `$STATE_DIR/merge/work`, tested with `MERGE_TEST`, then
+  fast-forwarded (`MERGE_LAND=local`, compare-and-swap; a checked-out target moves only while clean and its lane is not
+  working) or pushed (`push`, never forced). A conflict or failing test goes back to the lane (`MERGE_SEND_BACK`).
+  After a landing the conflict radar rescans and `relay.log` names the lanes changing files that just landed.
+  Waits on `HOLD_FILE` and machine pressure like a launch. `cc-parallel merge [add LANE | remove LANE | run]`.
+- **Land gate.** `LAND_GATE="on"`: a lane's `--after-done` launch waits while its work is in review, being fixed, or
+  in the queue, so findings reach the session that wrote the code.
+- Wake events `REVIEW`, `MERGED`, `MERGE_FAILED`; `ON_CHANGE` with `EVENT=review-*`, `merged`, `merge-*`; `status` and
+  `doctor` lines. Both features are off by default. See [docs/REVIEW.md](docs/REVIEW.md).
+- `launch` records the task file in `status/<lane>.file`, for the reviewer.
+- Tests: `tests/review-merge-smoke.sh` (41 checks); CI runs it on Linux and macOS.
+
 ## 0.2.38 (18 Dec 2026)
 
 - **`cc-parallel report`: what got done and what it cost.** Over the last `REPORT_DAYS` (7) days, or `--days N`,
