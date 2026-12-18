@@ -2,6 +2,24 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.36 (18 Dec 2026)
+
+- **Fix: a lane `up` resumed said "starting" for good.** `restore` resumes a session with no prompt, and none of the
+  lane hooks (UserPromptSubmit, PreToolUse, Notification, Stop, SessionEnd) fires until someone gives it work, so after
+  a reboot its state stayed `starting ... restore` for as long as it sat there (CloudOS lanes G, H and I showed it for
+  21 hours), `doctor` said its hooks might not be firing, and the adaptive wake never counted it. Lanes now also get a
+  `SessionStart` hook: on a resumed session it writes the new state `resumed` (amber, up and waiting with no work). It
+  is not an `idle` event, so it wakes nobody, and a queued launch still replaces the session. A fresh launch's
+  `SessionStart` leaves `starting` for its first prompt. Sessions resumed by an older version, which lack the hook, are
+  shown as `resumed` by `status`, the bars, the dashboard and `doctor` once they have said `starting ... restore` for
+  two minutes. Five smoke checks added.
+- **Fix: stale inbox markers lingered.** A launch file that left the inbox other than through the relay (removed by
+  hand, or by a relay older than the reject fix) left its `.exit-sent-*` / `.armed-*` markers behind for good; a stale
+  `.armed-*` holds that lane's follow-ons. The relay now sweeps such markers into `rejected/` every 12 polls (logged
+  `STALE`, a consumed done marker goes back), and `doctor` says whether a stale marker blocks anything.
+- **`doctor` says why ssh cannot reach a host.** It used to blame keys for every failure. It now tells a host that is
+  off the network (no route, timed out), refuses ssh, does not resolve, has a changed host key, or refuses the key.
+
 ## 0.2.35 (16 Dec 2026)
 
 - **Fix: reports written on a remote host were never copied back.** `REMOTE_PULL_GLOBS` (`*.md` by default) was

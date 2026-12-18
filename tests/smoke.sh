@@ -145,6 +145,11 @@ check "the done marker it consumed is restored" wait_for "[ -e '$XDG_STATE_HOME/
 rm -f "$HOME/stuck-A"
 "$CCP" queue A t7.md opus task --after-done >/dev/null
 check "the re-queued follow-on starts without a second done" wait_for "grep -q 'T7 · lane A' '$HOME/claude-args-A' 2>/dev/null" 80
+# Markers whose launch file left the inbox some other way are swept out by the relay (every 12 polls).
+IB="$XDG_STATE_HOME/cc-parallel/relay/inbox"
+: >"$IB/.exit-sent-A-20261115T180921-launch.txt"; : >"$IB/.armed-B-20261115T180922-launch.txt"
+check "the relay sweeps markers whose launch file is gone" wait_for "[ ! -e '$IB/.exit-sent-A-20261115T180921-launch.txt' ] && [ ! -e '$IB/.armed-B-20261115T180922-launch.txt' ] && [ -e '$XDG_STATE_HOME/cc-parallel/relay/rejected/.armed-B-20261115T180922-launch.txt' ]" 40
+check "the sweep is logged" grep -q 'STALE .exit-sent-A-20261115T180921-launch.txt: its launch file A-20261115T180921-launch.txt is gone' "$RL"
 
 # A relay line whose file is gone says so, and names the send command.
 printf 'gone\n' >"$HOME/Downloads/r2.md"; s2="$(sha256 "$HOME/Downloads/r2.md" | cut -c1-8)"; rm -f "$HOME/Downloads/r2.md"
@@ -445,6 +450,17 @@ check "the resumed session keeps the status hooks" grep -q '"Stop"' "$HOME/claud
 check "the resumed session gets no prompt: it waits as it was" bash -c "! grep -q 'lane B' '$HOME/claude-args-B'"
 check "a lane launched before 0.2.12 resumes with the model its status line names" wait_for "grep -A1 -x -- '--model' '$HOME/claude-args-F' 2>/dev/null | grep -qx sonnet"
 check "the restored lane's state says so" grep -q '^starting [0-9]* restore sess-B' "$SD/B"
+check "the resumed session gets a SessionStart hook" grep -q '"SessionStart".*hook started' "$HOME/claude-args-B"
+cp "$SD/B" "$WORK/B.state-before"
+check "SessionStart on a resumed session says resumed, not starting for good" bash -c "printf '{\"session_id\":\"sess-B\",\"hook_event_name\":\"SessionStart\",\"source\":\"resume\"}' | CC_PARALLEL_LANE=B CC_PARALLEL_STATUS='$SD' '$CCP' hook started && grep -q '^resumed [0-9]* hook' '$SD/B'"
+check "status shows the resumed lane as resumed" bash -c "'$CCP' status | grep -Eq '^B +resumed '"
+printf 'starting %s restore sess-B\n' "$(( $(date +%s) - 300 ))" >"$SD/B"
+check "a lane resumed before the SessionStart hook shows resumed after two minutes" bash -c "'$CCP' status | grep -Eq '^B +resumed '"
+cp "$WORK/B.state-before" "$SD/B"
+cp -p "$SD/E" "$WORK/E.state-before" 2>/dev/null || : >"$WORK/E.state-before"
+printf 'starting %s launch T9 task\n' "$(date +%s)" >"$SD/E"
+check "SessionStart on a fresh launch leaves starting for its first prompt" bash -c "echo '{}' | CC_PARALLEL_LANE=E CC_PARALLEL_STATUS='$SD' '$CCP' hook started && grep -q '^starting [0-9]* launch T9' '$SD/E'"
+if [ -s "$WORK/E.state-before" ]; then cp -p "$WORK/E.state-before" "$SD/E"; else rm -f "$SD/E"; fi
 check "up says which lanes it resumed and why others are at a shell" bash -c "grep -q 'created window B, resuming its session sess-B' '$WORK/up-restore.out' && grep -q 'created window C (at a shell: session sess-C has no transcript on disk)' '$WORK/up-restore.out' && grep -q 'created window D (at a shell: its session was exited)' '$WORK/up-restore.out'"
 check "lanes with no transcript, or exited with /exit, are left at a shell" bash -c "[ ! -e '$HOME/claude-args-C' ] && [ ! -e '$HOME/claude-args-D' ]"
 wait_for "[ \"\$(tmux display-message -p -t parallel:B '#{pane_current_command}')\" = claude ]"

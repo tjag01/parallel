@@ -89,7 +89,7 @@ check "and logged once, not every round" test "$(grep -c 'LOCK build held by' "$
 mv "$LK" "$LK.released-B-Q1-20260101T000000Z"
 check "a released copy is moved into locks-archive" wait_for "[ -d '$WORK/locks/locks-archive/build.lock.released-B-Q1-20260101T000000Z' ]" 120
 check "with its owner file (nothing deleted)" grep -q 'lane B' "$WORK/locks/locks-archive/build.lock.released-B-Q1-20260101T000000Z/owner"
-check "the archiving is logged" grep -q 'LOCK build: archived build.lock.released-B-Q1-20260101T000000Z' "$RL"
+check "the archiving is logged" wait_for "grep -q 'LOCK build: archived build.lock.released-B-Q1-20260101T000000Z' '$RL'" 10   # logged just after the move
 
 # Off means off.
 sed 's/^API_RESUME_AFTER=2$/API_RESUME="off"/' "$CONF" >"$CONF.n" && cat "$CONF.n" >"$CONF"
