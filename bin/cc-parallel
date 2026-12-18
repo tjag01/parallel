@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.39"
+VERSION="0.2.40"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -140,7 +140,7 @@ THERMAL_GLOB="/sys/class/thermal/thermal_zone*/temp"
 WAKE_CMD=""                        # a command (run with sh -c) given WAKE_EVENTS_FILE; empty: no wake
 WAKE_LANE_GLOBS=""                 # NAME=glob pairs under each lane dir; a new or changed match is an event, e.g. "STOP=target/*-scratch/drafts/STOP_QUESTIONS.md"
 WAKE_GLOBAL_GLOBS=""               # NAME=glob pairs, absolute, e.g. "REPORT=$HOME/Downloads/*_REPORT_*.md"
-WAKE_QUIET_NAMES="PAUSED"          # event names that are recorded but never start a wake on their own
+WAKE_QUIET_NAMES="PAUSED LESSON"   # event names that are recorded but never start a wake on their own
 WAKE_TRUSTED_QUIET=""              # event names that are quiet only for a trusted lane, e.g. "DONE REPORT": fewer check-ins
                                    # for lanes that keep landing; a STOP still wakes. Empty: every lane is treated alike
 TRUST_STREAK=3                     # a lane is trusted after this many tasks in a row ran done (a stop resets it)
@@ -169,6 +169,16 @@ PLAN_REPORT="on"                   # on: when every sprint of a plan has landed,
 PLAN_TIMEOUT=1800                  # a planner or closing round is stopped after this many seconds
 METRICS_DAYS=30                    # status's sprint metrics count the sprints that ended in the last N days
 REPORT_DAYS=7                      # cc-parallel report's window without --days
+# Lessons (docs/LESSONS.md): what lanes learn, fed to later launches. Off unless LESSONS=on.
+LESSONS="off"                      # on: a lane may record a lesson (cc-parallel lesson), and every launch's kickoff gets the
+                                   # active lessons that match its lane, tags, mode and agent
+LESSONS_REVIEW="you"               # you: a lane's lesson (or a wake run's) waits in proposed.md until you approve it;
+                                   # supervisor: a wake run may also add and approve; off: a lane's lesson is active at once
+LESSONS_MAX=6                      # at most this many lessons in one kickoff ...
+LESSONS_CHARS=1500                 # ... and at most this many characters of them (most specific scope first, then newest)
+LESSONS_PER_TASK=3                 # a lane may record at most this many lessons per task
+LESSON_LEN=280                     # a longer lesson is cut to this many characters
+LESSONS_DIR=""                     # empty: $STATE_DIR/lessons (lessons.md, proposed.md, retired.md, stats)
 # Lanes on other machines (docs/REMOTE.md). Off unless a lane has LANE_HOST_<lane>="user@host"; its LANE_DIR_<lane> is
 # then a path on that host. One relay, one wall and one inbox stay here.
 SSH_BIN="ssh"                      # the ssh command
@@ -544,13 +554,13 @@ remote_pull() { # LANE: bring its hook state and the files its STOP and wake glo
 if cd $(shq "$d") 2>/dev/null; then
   for f in $g; do
     [ -f \"\$f\" ] && [ ! -h \"\$f\" ] || continue
-    case \"\$f\" in -*|$l|$l.session|$l.sessions|$l.exited|$l.done) continue ;; esac
+    case \"\$f\" in -*|$l|$l.session|$l.sessions|$l.exited|$l.done|$l.lesson) continue ;; esac
     [ \"\$(wc -c <\"\$f\")\" -le 1048576 ] || continue
     set -- \"\$@\" \"\$f\"
   done
 fi
 c=
-for n in $l $l.session $l.sessions $l.exited $l.done; do
+for n in $l $l.session $l.sessions $l.exited $l.done $l.lesson; do
   [ -f $(shq "$r/status")/\"\$n\" ] || continue
   [ -n \"\$c\" ] || { set -- \"\$@\" -C $(shq "$r/status"); c=1; }
   set -- \"\$@\" \"\$n\"
@@ -574,6 +584,9 @@ exec tar -cf - \"\$@\""
       printf '%s\n' "$dn" >"$STATUS/$l.done.pulled"; mv -f -- "$t/x/$l.done" "$STATUS/$l.done"
     fi
     rm -f -- "$t/x/$l.done"
+  fi
+  if [ -f "$t/x/$l.lesson" ]; then   # the host's lesson log, kept whole (the relay harvests what is new); mtime kept when unchanged
+    cmp -s "$t/x/$l.lesson" "$STATUS/$l.lesson" || mv -f -- "$t/x/$l.lesson" "$STATUS/$l.lesson"; rm -f -- "$t/x/$l.lesson"
   fi
   rm -rf -- "$REMOTE/lanes/.$l.old"; [ -d "$REMOTE/lanes/$l" ] && mv -- "$REMOTE/lanes/$l" "$REMOTE/lanes/.$l.old"
   mv -- "$t/x" "$REMOTE/lanes/$l"; rm -rf -- "$REMOTE/lanes/.$l.old" "$t"
@@ -1283,6 +1296,11 @@ cmd_launch() {
   prompt="${prompt//\{path\}/$tpath}"; prompt="${prompt//\{file\}/$file}"
   prompt="${prompt//\{lane\}/$lane}"; prompt="${prompt//\{code\}/$code}"
   prompt="${prompt//\{done\}/$bin done $code}"
+  local lb="" picked=""
+  if lessons_on; then   # the lessons that match this launch, and how to record one: at {lessons}, else after the kickoff
+    lessons_harvest; lessons_block "$lane" "$mode" "$(task_tags "$path")" "$agent" "$bin" "$code"; lb="$LESSONS_TEXT"; picked="$LESSONS_PICKED"
+    if [[ $prompt == *"{lessons}"* ]]; then prompt="${prompt//\{lessons\}/$lb}"; else prompt="$prompt"$'\n\n'"$lb"; fi
+  else prompt="${prompt//\{lessons\}/}"; fi
   local start; start="$(date +%s)"
   if [ -n "$h" ]; then remote_state "$lane" "starting $start launch $code $mode" || die "launch: could not write lane $lane's state on $h"; fi
   mkdir -p "$STATUS"
@@ -1297,6 +1315,7 @@ cmd_launch() {
   if budget_capped "$lane"; then echo "lane $lane was capped ($(capped_why "$lane")); the new task starts uncapped, and the relay checks again" >&2; fi
   rm -f -- "$STATUS/$lane.capped" "$STATUS/$lane.lift" "$STATUS/$lane.spend"                 # caps count from this task
   printf '%s %s %s %s %s\n' "$(date +%s)" "$code" "$model" "$mode" "$tag" >"$STATUS/$lane.sprint"  # what sprint_close reads
+  if lessons_on; then printf '%s\n' "$picked" >"$STATUS/$lane.lessons-used"; else rm -f -- "$STATUS/$lane.lessons-used"; fi
   local lab; if [ "$agent" != claude ] && [ "$model" = default ]; then lab="$(agent_label "$agent")"; else lab="$(label_model "$model")"; fi
   printf '%s · %s\n' "$lab" "$(sprint_name "$path")" >"$STATUS/$lane.label"  # the status line's
   { local w; w="$(win "$lane")"; [ -n "$w" ] && tmux set-option -w -t "$w" @cc_label "$(<"$STATUS/$lane.label")"; } >/dev/null 2>&1
@@ -1576,15 +1595,225 @@ sprint_outcome() { # lane -> sets SP_OUT and SP_END for its current task (as it 
 }
 sprint_close() { # lane: append its task's line to sprints.log (launch runs it before it starts the next task)
   sprint_open "$1" || return 0
-  local tk; sprint_outcome "$1"; tk="$(sprint_transcripts "$1" | { mapfile -t ts; lane_tokens "$1" ${ts[@]+"${ts[@]}"}; })"
-  printf '%s %s %s %s %s %s %s %s %s\n' "$SP_END" "$1" "$SP_CODE" "${SP_MODEL:--}" "${SP_MODE:--}" "$SP_OUT" "$SP_START" "$tk" "${SP_TAG:--}" >>"$STATUS/sprints.log"
-  rm -f -- "$STATUS/$1.sprint"
+  local tk ln="" ids=""; sprint_outcome "$1"; tk="$(sprint_transcripts "$1" | { mapfile -t ts; lane_tokens "$1" ${ts[@]+"${ts[@]}"}; })"
+  if [ -f "$STATUS/$1.lessons-used" ]; then   # the lessons its kickoff carried: field 13 counts them, and each is scored
+    ids="$(tr -s '[:space:]' ' ' <"$STATUS/$1.lessons-used")"; ids="${ids# }"; ids="${ids% }"
+    local x c=0; for x in $ids; do c=$((c + 1)); done; ln=" $c"
+    lessons_score "$ids" "$SP_OUT"
+  fi
+  printf '%s %s %s %s %s %s %s %s %s%s\n' "$SP_END" "$1" "$SP_CODE" "${SP_MODEL:--}" "${SP_MODE:--}" "$SP_OUT" "$SP_START" "$tk" "${SP_TAG:--}" "$ln" >>"$STATUS/sprints.log"
+  rm -f -- "$STATUS/$1.sprint" "$STATUS/$1.lessons-used"
 }
 lane_streak() { # lane -> how many of its tasks in a row, newest first, ran done (left ones are skipped; a stop ends it)
   [ -f "$STATUS/sprints.log" ] || { echo 0; return 0; }
   awk -v l="$1" '$2 == l { o[++n] = $6 } END { s = 0; for (i = n; i >= 1; i--) { if (o[i] == "stop") break; if (o[i] == "done") s++ } print s }' "$STATUS/sprints.log"
 }
 lane_trusted() { [ "$(lane_streak "$1")" -ge "$TRUST_STREAK" ] && ! lane_stopped "$1"; }
+
+# ---------------------------------------------------------------------------------------------------------------
+# Lessons (docs/LESSONS.md). With LESSONS=on a lane records what a later task here should know (`cc-parallel lesson`,
+# one line in $STATUS/<lane>.lesson: "<epoch> <code> <scope> <text>"). The relay copies new ones into proposed.md;
+# once approved they live in lessons.md, one per line: "- L<n> [scope] text  <!-- where it came from -->". Each launch
+# appends the active lessons that match its lane, tags, mode and agent to its kickoff (LESSONS_MAX of them, at most
+# LESSONS_CHARS, most specific first, newest first), notes which in $STATUS/<lane>.lessons-used, and sprint_close
+# scores them by the task's outcome ($LESSONS_DIR/stats: "<id> <used> <done> <stop> <left>"), so a lesson that keeps
+# going out before stops shows it. Every file is plain text: edit lessons.md by hand whenever you like.
+# ---------------------------------------------------------------------------------------------------------------
+lessons_on() { case "${LESSONS,,}" in on|1|true|yes) true ;; *) false ;; esac; }
+lessons_dir() { printf '%s' "${LESSONS_DIR:-$STATE_DIR/lessons}"; }
+lesson_actor() { # who is asking: lane (an agent in a lane), wake (a WAKE_CMD run) or you
+  if [ -n "${CC_PARALLEL_LANE:-}" ]; then echo lane; elif [ -n "${CC_PARALLEL_WAKE_RUN:-}" ]; then echo wake; else echo you; fi
+}
+lesson_scope_ok() { local t='(all|(lane|tag|mode|agent):[A-Za-z0-9_.-]+)'; [[ $1 =~ ^$t(,$t)*$ ]]; }
+lesson_clean() { # text -> one line without control characters or comment marks, spaces squeezed, cut to LESSON_LEN
+  local t; t="$(printf '%s' "$1" | tr '\n\r\t' '   ' | tr -d '\000-\037\177' | tr -s ' ')"
+  t="${t//<!--/<!-}"; t="${t//-->/->}"; t="${t# }"; t="${t% }"
+  [ "${#t}" -le "$LESSON_LEN" ] || t="${t:0:$((LESSON_LEN - 3))}..."
+  printf '%s' "$t"
+}
+lessons_lock() { # a mkdir lock, as the wake's; one older than a minute was left by a killed holder
+  local d i m; d="$(lessons_dir)"; mkdir -p "$d" || return 1
+  for i in 1 2; do
+    for _ in $(seq 1 40); do mkdir "$d/.lock" 2>/dev/null && return 0; sleep 0.05; done
+    m="$(mtime "$d/.lock")" || continue; [ $(( $(date +%s) - m )) -gt 60 ] && rmdir "$d/.lock" 2>/dev/null
+  done
+  return 1
+}
+lessons_unlock() { rmdir "$(lessons_dir)/.lock" 2>/dev/null; return 0; }
+lessons_init() { # the files, with a header that says how to edit them (the caller holds the lock)
+  local d; d="$(lessons_dir)"
+  [ -f "$d/lessons.md" ] || printf '# Lessons (active)\n\nEvery launch gets the lines below that match it, most specific first. One per line:\n"- L<n> [scope] text". scope: all, or a comma list of lane:<L>, tag:<t>, mode:<m>, agent:<a>. Edit freely.\n\n' >"$d/lessons.md"
+  [ -f "$d/proposed.md" ] || printf '# Lessons proposed (waiting for review: cc-parallel lessons approve|reject ID)\n\n' >"$d/proposed.md"
+  [ -f "$d/retired.md" ] || printf '# Lessons rejected or dropped (kept so the same text is not proposed again)\n\n' >"$d/retired.md"
+}
+lesson_lines() { # FILE... -> "<id>\t<scope>\t<text>\t<from>" per lesson line (id "-" for a hand-written line without one)
+  awk 'substr($0, 1, 2) == "- " {
+    r = substr($0, 3); id = "-"
+    if (r ~ /^L[0-9]+ /) { id = substr(r, 1, index(r, " ") - 1); r = substr(r, index(r, " ") + 1) }
+    if (substr(r, 1, 1) != "[" || (e = index(r, "]")) == 0) next
+    sc = substr(r, 2, e - 2); t = substr(r, e + 1); from = ""
+    if ((c = index(t, "<!--")) > 0) { from = substr(t, c + 4); sub(/-->.*$/, "", from); t = substr(t, 1, c - 1) }
+    gsub(/^ +| +$/, "", t); gsub(/^ +| +$/, "", from); gsub(/\t/, " ", t)
+    if (t != "") printf "%s\t%s\t%s\t%s\n", id, sc, t, from }' "$@" 2>/dev/null
+}
+lesson_known() { # text -> 0 when an active, proposed or retired lesson already says it (case and spaces ignored)
+  local d; d="$(lessons_dir)"
+  lesson_lines "$d/lessons.md" "$d/proposed.md" "$d/retired.md" | awk -F '\t' -v t="$1" '
+    function norm(s) { s = tolower(s); gsub(/[^a-z0-9]+/, " ", s); gsub(/^ +| +$/, "", s); return s }
+    BEGIN { n = norm(t) } norm($3) == n { f = 1; exit } END { exit !f }'
+}
+lesson_put() { # FILE SCOPE TEXT FROM -> append a new lesson with the next id; prints the id (the caller holds the lock)
+  local d n=0; d="$(lessons_dir)"
+  [ -f "$d/next" ] && read -r n <"$d/next"; [[ $n =~ ^[0-9]+$ ]] || n=0
+  n=$((n + 1)); echo "$n" >"$d/next"
+  printf -- '- L%s [%s] %s  <!-- %s -->\n' "$n" "$2" "$3" "$4" >>"$1"
+  printf 'L%s' "$n"
+}
+lessons_harvest() { # the relay (and lessons, launch): new lane lessons -> proposed.md (lessons.md when LESSONS_REVIEW=off)
+  lessons_on || return 0
+  local d l f seen n e c s t to id; d="$(lessons_dir)"
+  for l in $LANES; do   # quick when nothing is new: one line count per lane that has a log
+    f="$STATUS/$l.lesson"; [ -s "$f" ] || continue
+    seen=0; [ -f "$d/seen.$l" ] && read -r seen <"$d/seen.$l"; [[ $seen =~ ^[0-9]+$ ]] || seen=0
+    n="$(grep -c '' "$f")"; [ "$n" -gt "$seen" ] || { [ "$n" -lt "$seen" ] && echo "$n" >"$d/seen.$l"; continue; }
+    lessons_lock || return 0; lessons_init
+    to="$d/proposed.md"; [ "${LESSONS_REVIEW,,}" = off ] && to="$d/lessons.md"
+    while read -r e c s t; do
+      t="$(lesson_clean "$t")"; [ -n "$t" ] || continue
+      lesson_scope_ok "$s" || s=all
+      lesson_known "$t" && continue
+      id="$(lesson_put "$to" "$s" "$t" "lane $l · $c · $(date -u -d "@$e" +%F 2>/dev/null || date -u -r "$e" +%F 2>/dev/null)")"
+      blog "LESSON $l $c $id $(basename -- "$to" .md): $t"
+    done < <(tail -n "+$((seen + 1))" "$f")
+    echo "$n" >"$d/seen.$l"; lessons_unlock
+  done
+  return 0
+}
+lessons_pick() { # LANE MODE TAGS AGENT -> "<id>\t<text>" of the active lessons a launch gets, in order, within the limits
+  local d; d="$(lessons_dir)"; [ -f "$d/lessons.md" ] || return 0
+  lesson_lines "$d/lessons.md" | awk -F '\t' -v lane="$1" -v mode="$2" -v tags=" $3 " -v agent="$4" '
+    { best = -1; k = split($2, s, ",")
+      for (i = 1; i <= k; i++) { x = tolower(s[i]); r = -1   # scopes are kept in lower case, lane names may not be
+        if (x == "all") r = 0
+        else if (x == "lane:" tolower(lane) && lane != "") r = 2
+        else if (substr(x, 1, 4) == "tag:" && index(tags, " " tolower(substr(x, 5)) " ") > 0) r = 3
+        else if (x == "mode:" mode || x == "agent:" agent) r = 1
+        if (r > best) best = r }
+      if (best >= 0) printf "%d\t%d\t%s\t%s\n", best, NR, $1, $3 }' |
+    sort -t "$(printf '\t')" -k1,1nr -k2,2nr |
+    awk -F '\t' -v max="$LESSONS_MAX" -v chars="$LESSONS_CHARS" '
+      n < max + 0 && used + length($4) <= chars + 0 { printf "%s\t%s\n", $3, $4; n++; used += length($4) }'
+}
+lessons_block() { # LANE MODE TAGS AGENT BIN CODE -> sets LESSONS_TEXT, what a kickoff gets, and LESSONS_PICKED, the ids
+  local id t list="" how=""; LESSONS_PICKED=""; LESSONS_TEXT=""
+  while IFS="$(printf '\t')" read -r id t; do list="$list"$'\n'"- $t"; LESSONS_PICKED="$LESSONS_PICKED $id"; done < <(lessons_pick "$1" "$2" "$3" "$4")
+  LESSONS_PICKED="${LESSONS_PICKED# }"
+  [ -z "$list" ] || LESSONS_TEXT="Lessons from earlier tasks in this project (follow them unless the task file says otherwise):$list"
+  [ -z "$5" ] || printf -v how 'If you learn something a later task here should know (a trap, a command that fails, a rule the repository enforces), or you stop, record it first in one sentence: %s lesson --code %s "<lesson>" (add --scope tag:<t> when it holds only for such tasks; at most %s per task; it is reviewed before later tasks see it).' "$5" "$6" "$LESSONS_PER_TASK"
+  if [ -n "$LESSONS_TEXT" ] && [ -n "$how" ]; then LESSONS_TEXT="$LESSONS_TEXT"$'\n\n'"$how"; else LESSONS_TEXT="$LESSONS_TEXT$how"; fi
+}
+lessons_score() { # IDS OUTCOME: count a closed task against each lesson it was given
+  [ -n "$1" ] || return 0
+  local d; d="$(lessons_dir)"; lessons_lock || return 0
+  touch "$d/stats"
+  awk -v ids=" $1 " -v o="$2" '
+    { u[$1] = $2; dn[$1] = $3; st[$1] = $4; lf[$1] = $5; ord[++n] = $1 }
+    END { k = split(ids, a, " ")
+      for (i = 1; i <= k; i++) { x = a[i]; if (x == "-" || x == "") continue
+        if (!(x in u)) { ord[++n] = x; u[x] = 0; dn[x] = 0; st[x] = 0; lf[x] = 0 }
+        u[x]++; if (o == "done") dn[x]++; else if (o == "stop") st[x]++; else lf[x]++ }
+      for (i = 1; i <= n; i++) { x = ord[i]; printf "%s %d %d %d %d\n", x, u[x], dn[x], st[x], lf[x] } }' "$d/stats" >"$d/stats.new" && mv -f "$d/stats.new" "$d/stats"
+  lessons_unlock
+}
+lesson_stat_str() { # ID -> "used 5: 4 done, 1 stop" (and a warning when it often went out before a stop), or "not used yet"
+  local u=0 dn=0 st=0 lf=0 s; [ -f "$(lessons_dir)/stats" ] && read -r _ u dn st lf < <(awk -v i="$1" '$1 == i' "$(lessons_dir)/stats")
+  [ "${u:-0}" -gt 0 ] 2>/dev/null || { printf 'not used yet'; return 0; }
+  s="used $u: $dn done"; [ "$st" -gt 0 ] && s="$s, $st stop"; [ "$lf" -gt 0 ] && s="$s, $lf left"
+  [ "$u" -ge 3 ] && [ $((st * 2)) -ge "$u" ] && s="$s  ! stopped after it $st of $u times: check it"
+  printf '%s' "$s"
+}
+lessons_counts() { # -> sets LS_ACTIVE LS_PROPOSED
+  local d; d="$(lessons_dir)"
+  LS_ACTIVE="$(lesson_lines "$d/lessons.md" | grep -c '')"; LS_PROPOSED="$(lesson_lines "$d/proposed.md" | grep -c '')"
+}
+lessons_effect() { # how tasks given lessons landed against tasks given none, from sprints.log (field 13: lessons given)
+  [ -f "$STATUS/sprints.log" ] || return 0
+  awk -v c="$(( $(date +%s) - METRICS_DAYS * 86400 ))" -v days="$METRICS_DAYS" '$1 >= c && $13 ~ /^[0-9]+$/ {
+      k = ($13 > 0) ? "w" : "o"; n[k]++; if ($6 == "done") d[k]++; if ($6 == "stop") s[k]++ }
+    function p(k) { return n[k] ? sprintf("%d, %d done (%.0f%%), %d stop", n[k], d[k], 100 * d[k] / n[k], s[k]) : "none" }
+    END { if (n["w"] + n["o"] > 0) printf "effect (tasks closed in the last %d days): given lessons %s; given none %s\n", days, p("w"), p("o") }' "$STATUS/sprints.log"
+}
+lessons_move() { # FROM TO ID...: move those lessons (all: every one in FROM); prints what moved (the caller holds the lock)
+  local from="$1" to="$2" ids=" ${*:3} " moved
+  moved="$(awk -v ids="$ids" 'substr($0, 1, 2) == "- " { split(substr($0, 3), w, " "); if (index(ids, " " w[1] " ") || ids == " all ") print }' "$from")"
+  [ -n "$moved" ] || return 1
+  printf '%s\n' "$moved" >>"$to"
+  awk -v ids="$ids" '!(substr($0, 1, 2) == "- " && (split(substr($0, 3), w, " ") > 0) && (index(ids, " " w[1] " ") || ids == " all "))' "$from" >"$from.new" && mv -f "$from.new" "$from"
+  printf '%s\n' "$moved"
+}
+cmd_lesson() { # run by a lane's agent: [--code C] [--scope S] [--lane L] TEXT... -> one line in its lesson log
+  local lane="${CC_PARALLEL_LANE:-}" dir="${CC_PARALLEL_STATUS:-$STATUS}" code="" scope="all" t n
+  while [ $# -gt 0 ]; do case "$1" in --lane) lane="$2"; shift 2 ;; --code) code="$2"; shift 2 ;; --scope) scope="$2"; shift 2 ;; --) shift; break ;; *) break ;; esac; done
+  [ -n "$lane" ] || die "lesson: run it from inside a lane launched by cc-parallel (or use: cc-parallel lessons add)"
+  if [ -n "${CC_PARALLEL_REMOTE:-}" ]; then [[ $lane =~ ^[A-Za-z0-9]+$ ]] || die "lesson: bad lane $lane"
+  else is_lane "$lane" || die "lesson: no lane $lane"; lessons_on || die "lesson: lessons are off here (LESSONS=on turns them on)"; fi
+  [ -n "$code" ] || { [ -f "$dir/$lane.code" ] && code="$(tr -d '[:space:]' <"$dir/$lane.code")"; }
+  [[ ${code:--} =~ ^[A-Za-z0-9_.-]+$ ]] || code=-
+  scope="${scope,,}"; lesson_scope_ok "$scope" || die "lesson: scope must be all, or a comma list of lane:<L>, tag:<t>, mode:<m>, agent:<a>"
+  t="$(lesson_clean "$*")"; [ -n "$t" ] || die "lesson: usage: cc-parallel lesson [--code C] [--scope S] \"one sentence\""
+  mkdir -p "$dir"; n=0; [ -f "$dir/$lane.lesson" ] && n="$(awk -v c="${code:--}" '$2 == c' "$dir/$lane.lesson" | grep -c '')"
+  [ "$n" -lt "${LESSONS_PER_TASK:-3}" ] || die "lesson: task ${code:--} has recorded $n lessons already (LESSONS_PER_TASK)"
+  printf '%s %s %s %s\n' "$(date +%s)" "${code:--}" "$scope" "$t" >>"$dir/$lane.lesson"
+  echo "lesson recorded for review (lane $lane${code:+, $code})"
+}
+cmd_lessons() {
+  local sub="${1:-list}"; shift || true
+  local d who; d="$(lessons_dir)"; who="$(lesson_actor)"
+  case "$sub" in
+    list|"")
+      lessons_harvest; lessons_counts
+      echo "lessons: $(lessons_on && echo on || echo "off (LESSONS=on)") · review: ${LESSONS_REVIEW} · $LS_ACTIVE active, $LS_PROPOSED proposed · $d"
+      echo "active (a launch gets those that match, at most $LESSONS_MAX and $LESSONS_CHARS characters, most specific first):"
+      local id sc t from any=""
+      while IFS="$(printf '\t')" read -r id sc t from; do any=1; printf '  %-5s [%s] %s\n        %s%s\n' "$id" "$sc" "$t" "$(lesson_stat_str "$id")" "${from:+ · from $from}"; done < <(lesson_lines "$d/lessons.md")
+      [ -n "$any" ] || echo "  none"
+      if [ "$LS_PROPOSED" -gt 0 ]; then
+        echo "proposed (cc-parallel lessons approve ID... | reject ID... | approve all):"
+        while IFS="$(printf '\t')" read -r id sc t from; do printf '  %-5s [%s] %s%s\n' "$id" "$sc" "$t" "${from:+  (from $from)}"; done < <(lesson_lines "$d/proposed.md")
+      fi
+      lessons_effect ;;
+    add)
+      local scope="all" t to id
+      while [ $# -gt 0 ]; do case "$1" in --scope) scope="${2,,}"; shift 2 ;; --) shift; break ;; *) break ;; esac; done
+      [ "$who" != lane ] || die "lessons add: a lane records its lessons with: cc-parallel lesson \"...\" (they are reviewed)"
+      lesson_scope_ok "$scope" || die "lessons add: scope must be all, or a comma list of lane:<L>, tag:<t>, mode:<m>, agent:<a>"
+      t="$(lesson_clean "$*")"; [ -n "$t" ] || die "lessons add: usage: cc-parallel lessons add [--scope S] \"one sentence\""
+      lessons_lock || die "lessons: $d/.lock is held"; lessons_init
+      if lesson_known "$t"; then lessons_unlock; echo "lessons: already known (active, proposed or retired): $t"; return 0; fi
+      to="$d/lessons.md"; [ "$who" = wake ] && [ "${LESSONS_REVIEW,,}" != supervisor ] && to="$d/proposed.md"
+      id="$(lesson_put "$to" "$scope" "$t" "$who · $(date -u +%F)")"; lessons_unlock
+      blog "LESSON $who $id $(basename -- "$to" .md): $t"
+      echo "lesson $id $( [ "$to" = "$d/lessons.md" ] && echo "is active" || echo "is proposed (cc-parallel lessons approve $id)"): [$scope] $t" ;;
+    approve|reject|drop)
+      [ $# -gt 0 ] || die "lessons $sub: usage: cc-parallel lessons $sub ID... (or all)"
+      case "$who" in lane) die "lessons $sub: not from a lane" ;; wake) [ "${LESSONS_REVIEW,,}" = supervisor ] || die "lessons $sub: a wake run may not ($sub needs LESSONS_REVIEW=supervisor)" ;; esac
+      local from to out
+      case "$sub" in approve) from=proposed; to=lessons ;; reject) from=proposed; to=retired ;; drop) from=lessons; to=retired ;; esac
+      lessons_harvest; lessons_lock || die "lessons: $d/.lock is held"; lessons_init
+      out="$(lessons_move "$d/$from.md" "$d/$to.md" "$@")"; lessons_unlock
+      [ -n "$out" ] || die "lessons $sub: no such lesson in $from.md: $*"
+      local done_w; case "$sub" in approve) done_w=approved ;; reject) done_w=rejected ;; drop) done_w=dropped ;; esac
+      while IFS= read -r t; do t="${t#- }"; t="${t%%  <!--*}"; blog "LESSON $done_w by $who: $t"; echo "$done_w: $t"; done <<<"$out" ;;
+    for)
+      local lane="${1:-}" file="${2:-}" mode="${3:-$DEFAULT_MODE}" tags="" b
+      is_lane "$lane" || die "lessons for: usage: cc-parallel lessons for LANE [FILE in $PROMPT_DIR] [MODE]"
+      [ -z "$file" ] || { [ -f "$PROMPT_DIR/$file" ] || die "lessons for: not found: $PROMPT_DIR/$file"; tags="$(task_tags "$PROMPT_DIR/$file")"; }
+      lessons_harvest; lessons_block "$lane" "$mode" "$tags" "$(lane_agent "$lane")" "" ""; b="$LESSONS_TEXT"
+      if [ -n "$b" ]; then printf '%s\n' "$b"; else echo "(no active lesson matches lane $lane, mode $mode${tags:+, tags $tags})"; fi ;;
+    path) echo "$d" ;;
+    *) die "lessons: usage: cc-parallel lessons [list | add [--scope S] TEXT | approve ID... | reject ID... | drop ID... | for LANE [FILE] [MODE] | path]" ;;
+  esac
+}
 num_str() { awk -v n="$1" 'BEGIN { if (n >= 1e9) printf "%.1fG", n / 1e9; else if (n >= 1e6) printf "%.1fM", n / 1e6; else if (n >= 1e3) printf "%.0fk", n / 1e3; else printf "%d", n }'; }
 dur_str() { local s="${1:-0}"; [ "$s" -ge 0 ] 2>/dev/null || s=0; printf '%dh%02dm' $(( s / 3600 )) $(( s % 3600 / 60 )); }
 status_metrics() { # the sprints section of status
@@ -2137,6 +2366,9 @@ plan_new() { # GOAL file in PROMPT_DIR -> a planner round writes $PLANS/<code>/ 
   prompt="${prompt//\{models\}/$(plan_models)}"; prompt="${prompt//\{max\}/$PLAN_MAX_LANES}"
   prompt="${prompt//\{template\}/$(dirname -- "$(dirname -- "$SELF")")/examples/sprint-template.md}"
   prompt="${prompt//\{supervisor\}/$(dirname -- "$(dirname -- "$SELF")")/docs/SUPERVISOR.md}"
+  if lessons_on; then   # what earlier tasks taught, for the split (lessons for every task, or for mode:plan)
+    lessons_harvest; local lb; lessons_block "" plan "" "" "" ""; lb="$LESSONS_TEXT"; [ -z "$lb" ] || prompt="$prompt"$'\n\n'"$lb"
+  fi
   printf '%s\n' "$prompt" >"$d/planner-prompt.txt"
   echo "plan $code: planner round ($PLAN_MODEL) in $REPO, writing only to $d"
   # Headless, and allowed nothing that would ask: it reads the repository and writes only into the plan's directory.
@@ -2429,6 +2661,7 @@ cmd_status() {
   echo
   status_metrics "$now_s"
   status_budget
+  if lessons_on; then lessons_counts; echo "lessons: $LS_ACTIVE active, $LS_PROPOSED proposed$([ "$LS_PROPOSED" -gt 0 ] && echo ", waiting for review") (cc-parallel lessons)"; fi
   local pg; for pg in "$PLANS"/*/go; do [ -e "$pg" ] || continue; pg="$(basename -- "$(dirname -- "$pg")")"; echo "plan $pg: $(plan_summary "$pg")"; done
   conflict_status
   review_status
@@ -2728,6 +2961,18 @@ cmd_doctor() {
     local r; r="$(grep ' WAKE ran ' "$RELAY/log/wake.log" 2>/dev/null | tail -n 1)"
     case "$r" in "") ;; *" rc=0 "*) d_ok "the last wake run succeeded (${r%% *})" ;; *) d_warn "the last wake run failed: ${r#* }" ;; esac
     if [ -f "$WAKE/retry" ]; then read -r r _ <"$WAKE/retry"; [ "$r" = gaveup ] && d_warn "the wake gave up retrying a failed batch; the next new event starts a fresh one"; fi
+  fi
+  # Lessons.
+  if ! lessons_on; then d_ok "lessons are off (LESSONS)"
+  else
+    local lv bad=""; for lv in LESSONS_MAX LESSONS_CHARS LESSONS_PER_TASK LESSON_LEN; do [[ ${!lv} =~ ^[0-9]+$ ]] || { d_fail "$lv (${!lv}) is not a whole number"; bad=1; }; done
+    case "${LESSONS_REVIEW,,}" in you|supervisor|off) ;; *) d_fail "LESSONS_REVIEW $LESSONS_REVIEW is not you, supervisor or off"; bad=1 ;; esac
+    if [ -z "$bad" ]; then
+      lessons_counts; d_ok "lessons on (review: $LESSONS_REVIEW): $LS_ACTIVE active, $LS_PROPOSED proposed in $(lessons_dir)"
+      [ "$LS_PROPOSED" -eq 0 ] || d_warn "$LS_PROPOSED lessons wait for review: cc-parallel lessons"
+      local badsc; badsc="$(lesson_lines "$(lessons_dir)/lessons.md" | while IFS="$(printf '\t')" read -r i sc _; do lesson_scope_ok "$sc" || printf '%s ' "$i"; done)"
+      [ -z "$badsc" ] || d_warn "lessons with a scope no launch can match (lessons.md): $badsc"
+    fi
   fi
   # The conflict radar.
   if ! conflict_on; then d_ok "the conflict radar is off (CONFLICT_RADAR)"
@@ -4051,6 +4296,7 @@ cmd_relay() {
     for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] || continue; handle "$(basename -- "$p")"; done
     [[ $MERGE_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % MERGE_EVERY)) -eq 2 ] && merge_tick
     [ $((n % 6)) -eq 3 ] && plan_watch
+    [ $((n % 3)) -eq 2 ] && lessons_harvest
     [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % CONFLICT_EVERY)) -eq 1 ] && conflict_scan
     [ $((t - BT)) -ge "$BUDGET_CHECK" ] && { budget_watch; BT="$t"; }
     if dash_on; then mkdir -p "$DASH_DIR"; dash_tick; fi
@@ -4114,11 +4360,13 @@ wake_files() { # LANE ONLY-BASELINE: check every glob of the lane (and the globa
   local -a fs
   mkdir -p "$WAKE/mark"
   [ -z "$l" ] || d="$(lane_evdir "$l")"
-  for pair in $WAKE_LANE_GLOBS DONE=; do
+  local lp=""; lessons_on && lp=LESSON=
+  for pair in $WAKE_LANE_GLOBS DONE= $lp; do
     [ -n "$l" ] || break
     n="${pair%%=*}"; g="${pair#*=}"
     [[ "$n" =~ ^[A-Za-z0-9_]+$ ]] || continue
     if [ "$pair" = DONE= ]; then fs=("$STATUS/$l.done" "$STATUS/$l.done.used")   # the relay renames .done when it arms a follow-on
+    elif [ "$pair" = LESSON= ]; then fs=("$STATUS/$l.lesson")   # a lane recorded a lesson (quiet by default: WAKE_QUIET_NAMES)
     else fs=(); for p in "$d"/$g; do fs+=("$p"); done; fi
     [ -z "$base" ] || [ ! -e "$WAKE/mark/$l.$n" ] && wake_check "$WAKE/mark/$l.$n" "$l" "$n" "${fs[@]}"
   done
@@ -4274,7 +4522,9 @@ cmd_wake_batch() { # the caller holds $WAKE/batch.d
     date +%s >>"$WAKE/fires"
     wlog "WAKE run starts: events=$n log=$WAKE/runs/$ts.log"
     ( unset CC_PARALLEL_LANE CC_PARALLEL_STATUS CC_PARALLEL_BIN   # a run is not a lane: its hooks must not write lane state
-      cd "$HOME" 2>/dev/null || true; WAKE_EVENTS_FILE="$ev" WAKE_ATTEMPT=$((RETRY_N + 1)) run_timeout "$WAKE_TIMEOUT" sh -c "$WAKE_CMD" ) </dev/null >"$WAKE/runs/$ts.log" 2>&1
+      cd "$HOME" 2>/dev/null || true; export CC_PARALLEL_WAKE_RUN=1   # lessons it adds are proposed (LESSONS_REVIEW)
+      if lessons_on; then WAKE_LESSONS="$(lessons_dir)/lessons.md"; WAKE_LESSONS_PROPOSED="$(lessons_dir)/proposed.md"; export WAKE_LESSONS WAKE_LESSONS_PROPOSED; fi
+      WAKE_EVENTS_FILE="$ev" WAKE_ATTEMPT=$((RETRY_N + 1)) run_timeout "$WAKE_TIMEOUT" sh -c "$WAKE_CMD" ) </dev/null >"$WAKE/runs/$ts.log" 2>&1
     rc=$?
     wlog "WAKE ran rc=$rc events=$n log=$WAKE/runs/$ts.log"
     printf '%s %s\n' "$(now)" "WAKE ran rc=$rc events=$n log=$WAKE/runs/$ts.log" >>"$RELAY/log/relay.log"
@@ -4610,6 +4860,10 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
   cc-parallel queue LANE FILE [MODEL] [MODE] [--exit|--after-done]   relay: launch FILE in a lane once it is free
                                          (--after-done: once the lane's current task runs "cc-parallel done")
   cc-parallel done [CODE] [--lane L]     run by a lane's agent when its task has fully landed
+  cc-parallel lesson [--code C] [--scope S] TEXT   run by a lane's agent: a lesson for later tasks (reviewed first)
+  cc-parallel lessons [add TEXT | approve ID | reject ID | drop ID | for LANE [FILE] | path]   what lanes have
+                                         learnt: active, proposed and how tasks given them landed (LESSONS=on;
+                                         docs/LESSONS.md)
   cc-parallel relay                      the watcher (cc-parallel up runs it in the relay window)
   cc-parallel gc [--dry-run]             remove old build caches named by GC_GLOBS (the relay also runs it when disk is low)
   cc-parallel install-app                a desktop launcher that opens the wall
@@ -4651,6 +4905,8 @@ case "$sub" in
   doctor) cmd_doctor "$@" ;;
   dash) cmd_dash "$@" ;;
   done) cmd_done "$@" ;;
+  lesson) cmd_lesson "$@" ;;
+  lessons) cmd_lessons "$@" ;;
   gc) cmd_gc "$@" ;;
   send) cmd_send "$@" ;;
   queue) cmd_queue "$@" ;;

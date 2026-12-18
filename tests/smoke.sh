@@ -585,6 +585,51 @@ check "metrics: a real-format transcript closes with exact counts" grep -Eq " A 
 rm -rf -- "$FX/0b9c7f1e-1111-4a2b-9c3d-000000000001"; printf '%s F2 opus task\n' "$n0" >"$FS/status/A.sprint" && printf 's1 %s\n' "$FX1" >"$FS/status/A.sessions"
 CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-fx" "$CCP" launch A t1.md opus task >/dev/null 2>&1
 check "metrics: a transcript without subagents counts its own messages" grep -Eq " A F2 opus task left $n0 4 1600 31200 407 -\$" "$FS/status/sprints.log"
+# Lessons (LESSONS=on): a lane records one, it waits for review, an approved one goes into the kickoffs it matches
+# (most specific first, within LESSONS_MAX), and each closed task scores the lessons it was given.
+LC="$XDG_CONFIG_HOME/cc-parallel/config-lessons"; LSD="$WORK/les-state"; mkdir -p "$LSD/status"
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"$HOME/les-args"\n' >"$WORK/bin/claude-les"; chmod +x "$WORK/bin/claude-les"
+cp "$XDG_CONFIG_HOME/cc-parallel/config" "$LC"; printf 'STATE_DIR=%q\nCLAUDE_BIN=claude-les\nLESSONS=on\n' "$LSD" >>"$LC"
+lccp() { CC_PARALLEL_CONF="$LC" "$CCP" "$@"; }
+llane() { CC_PARALLEL_CONF="$LC" CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$LSD/status" "$CCP" "$@"; }
+LD="$LSD/lessons"
+printf '# L1 · plain task\nDo it.\n' >"$HOME/Downloads/l1.md"; printf '# L2 · docs task\n**Tags:** docs\nWrite it.\n' >"$HOME/Downloads/l2.md"
+lccp launch A l1.md opus task >/dev/null 2>&1
+check "lessons: a kickoff says how to record a lesson, and gives none while none is active" bash -c "grep -q 'lesson --code L1 ' '$HOME/les-args' && ! grep -q 'Lessons from earlier' '$HOME/les-args'"
+llane lesson --code L1 "Run make fmt before you commit;   CI rejects unformatted code." >/dev/null
+llane lesson --code L1 --scope tag:docs "Docs pages need a front-matter title." >/dev/null
+llane lesson --code L1 "run MAKE fmt before you commit, CI rejects unformatted code" >/dev/null
+check "lessons: a lane records them in its log" test "$(grep -c ' L1 ' "$LSD/status/A.lesson")" -eq 3
+check "lessons: at most LESSONS_PER_TASK per task" bash -c "! CC_PARALLEL_CONF='$LC' CC_PARALLEL_LANE=A CC_PARALLEL_STATUS='$LSD/status' '$CCP' lesson --code L1 'one more' 2>/dev/null"
+check "lessons: a bad scope is refused" bash -c "! CC_PARALLEL_CONF='$LC' CC_PARALLEL_LANE=A CC_PARALLEL_STATUS='$LSD/status' '$CCP' lesson --code L9 --scope 'rm -rf' 'x' 2>/dev/null"
+lccp lessons >"$WORK/lessons1.out" 2>&1
+check "lessons: list moves new ones into proposed, a repeat (case and punctuation aside) once" bash -c "[ \"\$(grep -c '^- L' '$LD/proposed.md')\" -eq 2 ] && grep -q '^- L1 \[all\] Run make fmt before you commit; CI rejects unformatted code.  <!-- lane A · L1 · ' '$LD/proposed.md' && grep -q '^- L2 \[tag:docs\] ' '$LD/proposed.md'"
+check "lessons: a proposed one is not active" bash -c "! grep -q '^- L' '$LD/lessons.md' && grep -q '0 active, 2 proposed' '$WORK/lessons1.out'"
+check "lessons: a lane may not approve" bash -c "! CC_PARALLEL_CONF='$LC' CC_PARALLEL_LANE=A '$CCP' lessons approve L1 2>/dev/null"
+check "lessons: nor may a wake run (LESSONS_REVIEW=you)" bash -c "! CC_PARALLEL_CONF='$LC' CC_PARALLEL_WAKE_RUN=1 '$CCP' lessons approve L1 2>/dev/null"
+CC_PARALLEL_CONF="$LC" CC_PARALLEL_WAKE_RUN=1 "$CCP" lessons add "Ask before deleting a branch." >"$WORK/lessons-w.out" 2>&1
+check "lessons: one a wake run adds is proposed" bash -c "grep -q '^- L3 \[all\] Ask before deleting' '$LD/proposed.md' && grep -q 'is proposed' '$WORK/lessons-w.out'"
+lccp lessons approve L1 L2 >/dev/null && lccp lessons reject L3 >/dev/null
+lccp lessons add --scope lane:B "Lane B builds with --release." >/dev/null
+check "lessons: approve, reject and your own add" bash -c "grep -q '^- L1 ' '$LD/lessons.md' && grep -q '^- L2 ' '$LD/lessons.md' && grep -q '^- L4 \[lane:b\] ' '$LD/lessons.md' && grep -q '^- L3 ' '$LD/retired.md' && ! grep -q '^- L' '$LD/proposed.md'"
+lccp launch A l1.md opus task >/dev/null 2>&1
+check "lessons: a launch gets the ones that match it, and no other" bash -c "grep -q '^- Run make fmt before you commit' '$HOME/les-args' && ! grep -q 'front-matter' '$HOME/les-args' && ! grep -q 'release' '$HOME/les-args'"
+check "lessons: the closed task counts the lessons it got (none), field 13" grep -Eq " A L1 opus task left [0-9]+ 0 0 0 0 - 0\$" "$LSD/status/sprints.log"
+check "lessons: the launch notes which it gave" grep -qx L1 "$LSD/status/A.lessons-used"
+sleep 1; llane "done" L1 >/dev/null; sleep 1
+lccp launch A l2.md opus task >/dev/null 2>&1
+check "lessons: a tagged task gets its tag's lesson first" bash -c "awk '/^- /' '$HOME/les-args' | head -n 1 | grep -q front-matter && grep -q '^- Run make fmt' '$HOME/les-args'"
+check "lessons: a task that ran done scores its lessons" bash -c "grep -Eq ' A L1 opus task done [0-9]+ 0 0 0 0 - 1\$' '$LSD/status/sprints.log' && grep -qx 'L1 1 1 0 0' '$LD/stats'"
+printf 'LESSONS_MAX=1\n' >>"$LC"; lccp launch A l2.md opus task >/dev/null 2>&1
+check "lessons: LESSONS_MAX bounds a kickoff" test "$(grep -c '^- ' "$HOME/les-args")" -eq 1
+lccp lessons >"$WORK/lessons2.out" 2>&1
+check "lessons: list shows each one's record and the effect" bash -c "grep -q 'used 2: 1 done, 1 left' '$WORK/lessons2.out' && grep -q 'given lessons 2, 1 done (50%), 0 stop; given none 1, 0 done' '$WORK/lessons2.out'"
+check "lessons: for shows what a launch would get" bash -c "CC_PARALLEL_CONF='$LC' '$CCP' lessons for B | grep -q 'release'"
+lccp lessons drop L1 >/dev/null
+llane lesson --code L5 "Run make fmt before you commit; CI rejects unformatted code." >/dev/null; lccp lessons >/dev/null 2>&1
+check "lessons: a dropped one is retired and not proposed again" bash -c "grep -q '^- L1 ' '$LD/retired.md' && ! grep -q '^- L1 ' '$LD/lessons.md' && ! grep -q '^- L' '$LD/proposed.md'"
+lccp status >"$WORK/lessons-status.out" 2>&1; lccp doctor >"$WORK/lessons-doctor.out" 2>&1
+check "lessons: status and doctor show them" bash -c "grep -q '^lessons: 2 active, 0 proposed' '$WORK/lessons-status.out' && grep -q 'lessons on (review: you): 2 active' '$WORK/lessons-doctor.out'"
 # Models per task: a task's "**Tags:**" line picks its model through MODEL_TAGS; MODEL_FLOOR raises or refuses what
 # ranks below it. Its own state and prompt dir, and a claude that records its arguments.
 MC="$XDG_CONFIG_HOME/cc-parallel/config-models"; MSD="$WORK/models-state"; MP="$WORK/models-prompts"; mkdir -p "$MSD/status" "$MP"
