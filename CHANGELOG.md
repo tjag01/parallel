@@ -2,6 +2,34 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.37 (18 Dec 2026)
+
+- **`cc-parallel report`: what got done and what it cost.** Over the last `REPORT_DAYS` (7) days, or `--days N`,
+  optionally `--lane L`: a totals line (tasks done, stopped, left and running; the share that landed; lane time;
+  tokens; estimated dollars and dollars per landed task), then tables by lane, by model and by day, and every task.
+  `report CODE` does one plan: when it went, its budget against its spend, and each sprint's state, tries, time and
+  cost. `--md` prints Markdown tables. It reuses the sprint metrics (`sprints.log`, each lane's current task) and the
+  spend caps' prices and counts, and writes nothing. The dash gains a "Spend · last 24 h" line from the same numbers.
+  See [docs/BUDGETS.md](docs/BUDGETS.md#the-report).
+- Tests: 10 new smoke checks.
+
+## 0.2.36 (18 Dec 2026)
+
+- **Hold and pause by hand.** `cc-parallel hold [WHY]` holds every launch, as `HOLD_FILE` does, until
+  `cc-parallel release`; it is a file of its own and never touches `HOLD_FILE`. `cc-parallel pause LANE [WHY]` makes
+  the relay send that lane no launch and no relay until `cc-parallel resume LANE`. Neither types into a lane: a
+  running session finishes its turn. `status`, the lane's status line and the dash show both; `relay.log` has a
+  `CONTROL` line for each change.
+- **Controls on the dash (`DASH_CONTROLS=on`, off by default).** Pause/Resume on each lane's card, Lift caps on a
+  capped lane, Hold all launches / Release in the machine box. They need the token even on loopback (open the
+  `cc-parallel dash url` address once), carry a form key derived from the token, and refuse another origin; the page
+  still has no script. A click only writes a request (`ACTION [LANE]`) into `$RELAY/control/`, which the relay checks
+  again and applies on its next poll. Scripts can post with `Authorization: Bearer`. See
+  [docs/CONTROLS.md](docs/CONTROLS.md).
+- The dash cookie is now named per port (`ccp_dash_<port>`), so two sessions' dashes on one machine no longer sign
+  each other out; the old name is still accepted.
+- Tests: 21 new smoke checks.
+
 ## 0.2.35 (16 Dec 2026)
 
 - **Fix: reports written on a remote host were never copied back.** `REMOTE_PULL_GLOBS` (`*.md` by default) was

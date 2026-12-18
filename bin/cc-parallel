@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.35"
+VERSION="0.2.37"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -168,6 +168,7 @@ PLAN_MODEL="opus"                  # the model of the planner round (plan new) a
 PLAN_REPORT="on"                   # on: when every sprint of a plan has landed, the relay starts its closing round (plan close)
 PLAN_TIMEOUT=1800                  # a planner or closing round is stopped after this many seconds
 METRICS_DAYS=30                    # status's sprint metrics count the sprints that ended in the last N days
+REPORT_DAYS=7                      # cc-parallel report's window without --days
 # Lanes on other machines (docs/REMOTE.md). Off unless a lane has LANE_HOST_<lane>="user@host"; its LANE_DIR_<lane> is
 # then a path on that host. One relay, one wall and one inbox stay here.
 SSH_BIN="ssh"                      # the ssh command
@@ -217,6 +218,8 @@ DASH_PORT=8765                     # its port (a second session on the same mach
 DASH_TOKEN_FILE=""                 # the token's file; empty: $CONF_DIR/dash.token
 DASH_EVERY=30                      # the relay rewrites the page every N seconds
 DASH_REFRESH=15                    # the page reloads itself every N seconds
+DASH_CONTROLS="off"                # on: the page gets buttons (pause/resume a lane, hold/release launches, lift a lane's
+                                   # caps). They need the token even on loopback, and go to the relay as requests
 # Agents (docs/AGENTS.md). A lane runs Claude Code unless AGENT, or AGENT_<lane> for one lane, names another adapter.
 AGENT="claude"                     # claude | codex | gemini | one you define in this config
 AGENT_IDLE_SECS=45                 # an agent whose state is read from its pane is idle once the pane is still this long
@@ -937,6 +940,7 @@ cmd_bar() {
   printf '#[bg=%s,fg=%s,bold] %s #[bg=%s,fg=%s%s] %s %s#[fg=%s,nobold]%s%s #[fg=%s]%s ' \
     "$look_col" "$INK" "$l" "$BAR_BG" "$look_col" "$bold" "$look_mark" "$look_word" "$BAR_FG" "$sep" "$look_lab" "$BAR_DIM" "$look_time"
   [ -n "$ov" ] && printf '#[fg=colour214,bold]%s %s#[nobold] ' "$arrow" "$ov"
+  lane_paused "$l" && printf '#[fg=colour214,bold]paused#[nobold] '
   printf '#[default]'
 }
 # wall_look SOCKET-ARGS... LANES: style one wall's tmux server (cmd_wall and cmd_statusbar run it).
@@ -1024,7 +1028,8 @@ lock_line() { # NAME DIR: "free", or "held by <owner> for <N>m" (a lock dir with
 relay_running() { # a relay that died but was never reaped (a zombie: kill -0 still answers) is not running
   local p; [ -f "$RELAY/log/relay.pid" ] && p="$(cat "$RELAY/log/relay.pid")" && kill -0 "$p" 2>/dev/null || return 1
   case "$(ps -o stat= -p "$p" 2>/dev/null)" in *Z*) return 1 ;; esac; return 0; }
-machine_hold() { # 0 = held (why in HOLD_WHY): HOLD_FILE holds or the machine is busy; 1 = free. Gates every launch.
+machine_hold() { # 0 = held (why in HOLD_WHY): a hand hold, HOLD_FILE holds or the machine is busy; 1 = free. Gates every launch.
+  hand_hold && return 0
   file_hold && return 0
   machine_busy && { HOLD_WHY="$BUSY_WHY"; return 0; }
   HOLD_WHY=""; return 1
@@ -1039,6 +1044,74 @@ file_hold() { # 0 = held (why in HOLD_WHY); 1 = free. No HOLD_FILE: always free.
     *) HOLD_WHY="machine hold ($HOLD_FILE line 1 is neither HOLD nor FREE)" ;;
   esac
   return 0
+}
+
+# Controls (docs/CONTROLS.md). Two holds a person sets and lifts by hand, from the command line or the dash's buttons:
+#   hold [WHY] / release      every launch of this session waits, as under HOLD_FILE ($STATE_DIR/hold.hand). It is a
+#                             file of its own: release never touches HOLD_FILE, and HOLD_FILE's HOLD still holds.
+#   pause LANE [WHY] / resume LANE   the relay sends that lane no launch and no relay ($STATUS/<lane>.paused)
+# Neither types into a lane: a session that is running finishes its turn; it is only sent nothing new. The dash's
+# buttons write a request into $RELAY/control/, and the relay checks it and applies it on its next poll.
+HAND_HOLD="$STATE_DIR/hold.hand"
+ctl_why() { local w="${1//[^A-Za-z0-9 .,:;()\/+_-]/}"; printf '%s' "${w:0:120}"; }   # a reason, kept to a short plain line
+hand_hold() { # 0 = held by hand (why in HOLD_WHY)
+  [ -f "$HAND_HOLD" ] || return 1
+  local e="" src="" w=""; read -r e src w <"$HAND_HOLD" 2>/dev/null
+  [[ $e =~ ^[0-9]+$ ]] || e="$(date +%s)"
+  HOLD_WHY="held by hand from the ${src:-cli} $(age_str $(( $(date +%s) - e ))) ago${w:+: $w} (cc-parallel release)"; return 0
+}
+lane_paused() { [ -f "$STATUS/$1.paused" ]; }
+paused_why() { # lane -> "from the dash 5m ago: why"
+  local e="" src="" w=""; read -r e src w <"$STATUS/$1.paused" 2>/dev/null; [[ $e =~ ^[0-9]+$ ]] || e="$(date +%s)"
+  printf 'from the %s %s ago%s' "${src:-cli}" "$(age_str $(( $(date +%s) - e )))" "${w:+: $w}"
+}
+ctl_apply() { # ACTION LANE SOURCE [WHY]: do one control and log it; prints what it did. 1 (and why) when it cannot.
+  local a="$1" l="$2" src="$3" w; w="$(ctl_why "${4:-}")"
+  case "$a" in
+    pause|resume|lift) is_lane "$l" || { echo "no lane '$l'"; return 1; } ;;
+    hold|release) [ -z "$l" ] || { echo "$a takes no lane"; return 1; } ;;
+    *) echo "no control '$a'"; return 1 ;;
+  esac
+  mkdir -p "$STATUS" "$RELAY/log" || return 1
+  case "$a" in
+    pause) if lane_paused "$l"; then echo "lane $l: already paused"; return 0; fi
+      printf '%s %s %s\n' "$(date +%s)" "$src" "$w" >"$STATUS/.$l.paused.$$" && mv -f -- "$STATUS/.$l.paused.$$" "$STATUS/$l.paused"
+      blog "CONTROL pause $l (from the $src${w:+: $w}): no launch or relay goes to it until cc-parallel resume $l"
+      echo "lane $l: paused; its running session goes on, but it is sent nothing new until: cc-parallel resume $l" ;;
+    resume) if ! lane_paused "$l"; then echo "lane $l: not paused"; return 0; fi
+      rm -f -- "${STATUS:?}/$l.paused"; blog "CONTROL resume $l (from the $src)"; echo "lane $l: resumed" ;;
+    hold) if [ -f "$HAND_HOLD" ]; then echo "launches: already held by hand"; return 0; fi
+      printf '%s %s %s\n' "$(date +%s)" "$src" "$w" >"$HAND_HOLD.$$" && mv -f -- "$HAND_HOLD.$$" "$HAND_HOLD"
+      blog "CONTROL hold (from the $src${w:+: $w}): every launch waits until cc-parallel release"
+      echo "launches: held by hand; every launch waits until: cc-parallel release" ;;
+    release) if [ ! -f "$HAND_HOLD" ]; then echo "launches: not held by hand"; else rm -f -- "$HAND_HOLD"; blog "CONTROL release (from the $src)"; echo "launches: hand hold released"; fi
+      HOLD_WHY=""; file_hold && echo "  (HOLD_FILE still holds: $HOLD_WHY)"; return 0 ;;
+    lift) ( cmd_budget lift "$l" ) >/dev/null 2>&1 || { echo "lane $l: lift failed"; return 1; }
+      blog "CONTROL lift $l (from the $src)"; echo "lane $l: caps lifted until its next launch" ;;
+  esac
+}
+cmd_ctl() { # pause|resume|hold|release from the command line
+  local a="$1" l="" out; shift
+  case "$a" in
+    pause|resume) l="${1:-}"; [ -n "$l" ] || die "$a: usage: cc-parallel $a LANE$([ "$a" = pause ] && echo " [WHY]")"; shift ;;
+  esac
+  out="$(ctl_apply "$a" "$l" cli "$*")" || die "$a: $out"
+  printf '%s\n' "$out"
+}
+CTL_DIR="$RELAY/control"
+ctl_take() { # the relay, each poll: apply the dash's requests in $RELAY/control/, oldest first; 0 when it applied one
+  local p f line a l extra out n=0 did=1
+  for p in "$CTL_DIR"/*.req; do
+    [ -e "$p" ] || continue; f="$(basename -- "$p")"; n=$((n + 1))
+    if [ "$n" -gt 20 ]; then rm -f -- "$p"; blog "CONTROL dropped $f: more than 20 at once"; continue; fi
+    line=""
+    if [ -f "$p" ] && [ ! -L "$p" ] && [ "$(fsize "$p")" -lt 128 ] && [ "$(grep -c '' -- "$p")" -eq 1 ]; then line="$(head -n1 -- "$p" | tr -d '\r')"; fi
+    rm -f -- "$p"
+    if ! [[ $line =~ ^[a-z]+(\ [A-Za-z0-9]+)?$ ]]; then blog "CONTROL rejected $f: not one line of ACTION [LANE]"; continue; fi
+    read -r a l extra <<<"$line"
+    if out="$(ctl_apply "$a" "$l" dash)"; then did=0; else blog "CONTROL rejected $f: $out"; fi
+  done
+  return "$did"
 }
 
 # Machine pressure. machine_read sets M_FREE_MB (available RAM), M_LOAD (1-minute load per core, two decimals) and
@@ -1738,6 +1811,148 @@ cmd_budget() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
+# report: what the lanes got done and what it cost, from the same numbers as status's sprints and budget (sprints.log,
+# each lane's current task, PRICE_<model>). Read-only: it counts transcripts afresh where the relay keeps no count,
+# and writes nothing.
+#   report [--days N] [--lane L] [--md]   the last N days (REPORT_DAYS): totals, by lane, by model, by day, each task
+#   report CODE [--md]                    one plan: its budget and spend, and each of its sprints' state and cost
+# --md prints Markdown tables, ready to paste into a PR, a chat or the plan's report.
+# ---------------------------------------------------------------------------------------------------------------
+rep_fmt() { # TSV on stdin, the first line its header -> an aligned table, or a Markdown one when REP_MD is set
+  awk -F'\t' -v md="${REP_MD:-}" '{ for (i = 1; i <= NF; i++) { c[NR, i] = $i; if (length($i) > w[i]) w[i] = length($i) }; if (NF > nf) nf = NF; n = NR }
+    END { for (r = 1; r <= n; r++) { line = ""
+            for (i = 1; i <= nf; i++) { if (md) line = line "| " c[r, i] " "; else if (i < nf) line = line sprintf("%-" w[i] "s  ", c[r, i]); else line = line c[r, i] }
+            if (md) { print line "|"; if (r == 1) { s = ""; for (i = 1; i <= nf; i++) s = s "|---"; print s "|" } } else print "  " line } }'
+}
+rep_h() { if [ -n "${REP_MD:-}" ]; then printf '\n### %s\n\n' "$1"; else printf '\n%s\n' "$1"; fi; }
+ep_day() { date -u -d "@$1" +%F 2>/dev/null || date -u -r "$1" +%F; }                 # epoch -> its UTC date (GNU, then BSD)
+ep_min() { date -u -d "@$1" '+%F %H:%M' 2>/dev/null || date -u -r "$1" '+%F %H:%M'; }
+rep_rows() { # CUT LANE CODES START -> one row per task, closed (sprints.log) and running (each lane's current one):
+  # end lane code model outcome start tokens cache-reads usd tag. CODES: "lane:code ..." ("" any); START: started at or after
+  local now_s l i cw cr o; now_s="$(date +%s)"
+  if [ -f "$STATUS/sprints.log" ]; then
+    # shellcheck disable=SC2046  # one model per word
+    awk -v pt="$(price_table $(awk '{ print $4 }' "$STATUS/sprints.log"))" -v c="$1" -v lane="$2" -v codes="$3" -v start="$4" '
+      BEGIN { n = split(pt, e, ";"); for (i = 1; i <= n; i++) { if (e[i] == "") continue; k = index(e[i], "="); P[substr(e[i], 1, k - 1)] = substr(e[i], k + 1) } }
+      $1 >= c && (lane == "" || $2 == lane) && (codes == "" || index(codes " ", " " $2 ":" $3 " ") > 0) && $7 >= start {
+        split(P[$4], x, " "); printf "%s %s %s %s %s %s %.0f %.0f %.4f %s\n", $1, $2, $3, $4, $6, $7, $8 + $9 + $11, $10,
+          ($8 * x[1] + $9 * x[2] + $10 * x[3] + $11 * x[4]) / 1e6, (NF >= 12 ? $12 : "-") }' "$STATUS/sprints.log"
+  fi
+  for l in $LANES; do
+    [ -z "$2" ] || [ "$2" = "$l" ] || continue
+    sprint_open "$l" && [ "$SP_START" -ge "$4" ] || continue
+    [ -z "$3" ] || case "$3 " in *" $l:$SP_CODE "*) ;; *) continue ;; esac
+    sprint_outcome "$l"   # done or stopped, it reaches sprints.log only at the lane's next launch: counted here till then
+    [ "$SP_OUT" = left ] && SP_OUT=running SP_END="$now_s"
+    [ "$SP_END" -ge "$1" ] 2>/dev/null || continue
+    read -r i cw cr o <<<"$(task_spend "$l")"
+    printf '%s %s %s %s %s %s %s %s %s %s\n' "$SP_END" "$l" "$SP_CODE" "${SP_MODEL:--}" "$SP_OUT" "$SP_START" $(( ${i:-0} + ${cw:-0} + ${o:-0} )) "${cr:-0}" \
+      "$(usd_of "${SP_MODEL:--}" "${i:-0}" "${cw:-0}" "${cr:-0}" "${o:-0}")" "${SP_TAG:--}"
+  done
+}
+rep_group() { # FIELD-NUMBER HEADER: rows on stdin grouped by that field -> TSV with tasks, outcomes, time, tokens, $
+  awk -v f="$1" -v hd="$2" '{ k = $f; n[k]++; o[k, $5]++; t[k] += $1 - $6; tk[k] += $7; u[k] += $9; if ($5 == "done") d[k]++ }
+    END { print hd "\tTASKS\tDONE\tSTOP\tLEFT\tRUNNING\tLANDED\tTIME\tTOKENS\tEST $\t$ PER DONE"
+      for (k in n) { dn = d[k] + 0; ended = n[k] - o[k, "running"]
+        printf "%s\t%d\t%d\t%d\t%d\t%d\t%s\t%dh%02dm\t%s\t$%.2f\t%s\n", k, n[k], dn, o[k, "stop"], o[k, "left"], o[k, "running"],
+          (ended > 0 ? int(100 * dn / ended + 0.5) "%" : "-"), t[k] / 3600, (t[k] % 3600) / 60, tk[k], u[k], (dn > 0 ? sprintf("$%.2f", u[k] / dn) : "-") } }' |
+    { IFS= read -r hdr; printf '%s\n' "$hdr"; sort; } | rep_tok 9
+}
+rep_tok() { # COLUMN: write that TSV column's token counts short (2.4M), as tok_str does; a header is left as it is
+  awk -F'\t' -v c="$1" 'BEGIN { OFS = "\t" } $c ~ /^[0-9]+$/ { n = $c + 0
+    if (n >= 1e9) $c = sprintf("%.2fG", n / 1e9); else if (n >= 1e6) $c = sprintf("%.2fM", n / 1e6)
+    else if (n >= 1e4) $c = sprintf("%.0fk", n / 1e3); else if (n >= 1e3) $c = sprintf("%.1fk", n / 1e3); else $c = sprintf("%d", n) } { print }'
+}
+rep_totals() { # rows on stdin -> one line: tasks, outcomes, landing rate, time, tokens, $
+  awk '{ n++; o[$5]++; t += $1 - $6; tk += $7; u += $9 }
+    END { ended = n - o["running"]
+      printf "%d task(s): %d done, %d stop, %d left, %d running", n, o["done"], o["stop"], o["left"], o["running"]
+      if (ended > 0) printf "; %d%% of those that ended landed", int(100 * o["done"] / ended + 0.5)
+      printf "\n%dh%02dm of lane time, %s tokens (fresh input + cache writes + output), about $%.2f", t / 3600, (t % 3600) / 60,
+        (tk >= 1e6 ? sprintf("%.2fM", tk / 1e6) : (tk >= 1e4 ? sprintf("%.0fk", tk / 1e3) : sprintf("%d", tk))), u
+      if (o["done"] > 0) printf ", $%.2f per task done", u / o["done"]
+      print "" }'
+}
+rep_tasks() { # rows on stdin -> TSV of each task, newest first
+  local e l c m o s tk cr u tg
+  printf 'ENDED\tLANE\tTASK\tMODEL\tOUTCOME\tTIME\tTOKENS\tEST $\n'
+  sort -k1,1nr | while read -r e l c m o s tk cr u tg; do
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$([ "$o" = running ] && echo now || ep_min "$e")" "$l" "$c" "$m" "$o" "$(dur_str $(( e - s )))" "$tk" "$(usd_str "$u")"
+  done | rep_tok 7
+}
+rep_window() { # DAYS LANE: the report over a window
+  local days="$1" lane="$2" now_s cut rows d code
+  now_s="$(date +%s)"; cut=$(( now_s - days * 86400 ))
+  rows="$(rep_rows "$cut" "$lane" "" 0)"
+  if [ -n "${REP_MD:-}" ]; then printf '## Parallel report: %s, last %s day(s)%s\n\n' "$SESSION" "$days" "${lane:+, lane $lane}"
+  else printf 'report: %s, the last %s day(s)%s, to %s UTC\n' "$SESSION" "$days" "${lane:+, lane $lane}" "$(ep_min "$now_s")"; fi
+  if [ -z "$rows" ]; then echo "no task ended in that time and none is running"; return 0; fi
+  rep_totals <<<"$rows"
+  echo "(\$ is an estimate at PRICE_<model>; LANDED: done out of those that ended; a running task counts what it has used so far)"
+  [ -n "$lane" ] || { rep_h "By lane"; rep_group 2 LANE <<<"$rows" | rep_fmt; }
+  rep_h "By model"; rep_group 4 MODEL <<<"$rows" | rep_fmt
+  rep_h "By day (UTC, as tasks ended)"
+  { printf 'DAY\tTASKS\tDONE\tTOKENS\tEST $\n'
+    awk '{ k = int($1 / 86400); n[k]++; if ($5 == "done") d[k]++; tk[k] += $7; u[k] += $9 }
+      END { for (k in n) printf "%d %d %d %.0f %.2f\n", k, n[k], d[k] + 0, tk[k], u[k] }' <<<"$rows" | sort -n |
+      while read -r d n dn tk u; do printf '%s\t%s\t%s\t%s\t%s\n' "$(ep_day $(( d * 86400 )))" "$n" "$dn" "$tk" "$(usd_str "$u")"; done | rep_tok 4
+  } | rep_fmt
+  rep_h "Tasks"; rep_tasks <<<"$rows" | rep_fmt
+  local first=1
+  for d in "$PLANS"/*/go; do
+    [ -e "$d" ] || continue; d="$(dirname -- "$d")"; code="$(basename -- "$d")"
+    local since=""; read -r since _ <"$d/go"
+    { [ "${since:-0}" -ge "$cut" ] 2>/dev/null || [ ! -f "$d/finished" ]; } || continue   # plans that went in the window, or still run
+    [ "$first" = 1 ] && { rep_h "Plans"; first=0; }
+    plan_budget "$code"; plan_spend "$code"
+    printf '%s%s: %s; %s tokens%s, about %s%s (cc-parallel report %s)\n' "$([ -n "${REP_MD:-}" ] && echo '- ' || echo '  ')" "$code" "$(plan_summary "$code")" \
+      "$(tok_str "$PS_TOK")" "${PB_T:+ of $(tok_str "${PB_T%.*}")}" "$(usd_str "$PS_USD")" "${PB_U:+ of $(usd_str "$PB_U")}" "$code"
+  done
+  return 0
+}
+rep_plan() { # CODE: one plan's report
+  local code="$1" d since l f m mo t c st rows codes="" state
+  d="$(plan_dir "$code")"; [ -f "$d/plan.md" ] || die "report: no plan $code ($d/plan.md)"
+  [ -f "$d/go" ] || { echo "plan $code has not gone yet (cc-parallel plan go $code); nothing to report"; return 0; }
+  read -r since _ <"$d/go"
+  while read -r l f m mo t; do codes="$codes $l:$(task_code "$d/$f")"; done < <(plan_lines "$d/plan.md")
+  rows="$(rep_rows 0 "" "$codes" "$since")"
+  plan_budget "$code"; plan_spend "$code"
+  state="running"; [ -f "$d/finished" ] && state="finished"; [ -f "$d/capped" ] && state="CAPPED ($(cut -d' ' -f2- <"$d/capped"))"
+  [ -f "$d/budget-lifted" ] && state="$state, its cap lifted"
+  if [ -n "${REP_MD:-}" ]; then printf '## Plan %s\n\n' "$code"; else printf 'report: plan %s\n' "$code"; fi
+  printf 'went %s UTC; %s; %s\n' "$(ep_min "$since")" "$state" "$(plan_summary "$code")"
+  printf 'spend: %s tokens%s, about %s%s\n' "$(tok_str "$PS_TOK")" "${PB_T:+ of a cap of $(tok_str "${PB_T%.*}") ($(awk -v a="$PS_TOK" -v b="$PB_T" 'BEGIN { printf "%d%%", 100 * a / b + 0.5 }'))}" \
+    "$(usd_str "$PS_USD")" "${PB_U:+ of a cap of $(usd_str "$PB_U") ($(awk -v a="$PS_USD" -v b="$PB_U" 'BEGIN { printf "%d%%", 100 * a / b + 0.5 }'))}"
+  [ -n "$rows" ] && rep_totals <<<"$rows"
+  rep_h "Sprints"
+  { printf 'LANE\tSPRINT\tTASK\tMODEL\tSTATE\tTRIES\tTIME\tTOKENS\tEST $\n'
+    while read -r l f m mo t; do
+      c="$(task_code "$d/$f")"; st="$(plan_sprint_state "$l" "$c" "$since")"
+      awk -v l="$l" -v c="$c" -v f="$f" -v m="$m" -v st="$st" '$2 == l && $3 == c { n++; t += $1 - $6; tk += $7; u += $9; mo = $4 }
+        END { printf "%s\t%s\t%s\t%s\t%s\t%d\t%dh%02dm\t%.0f\t$%.2f\n", l, f, c, (mo != "" ? mo : m), st, n, t / 3600, (t % 3600) / 60, tk, u }' <<<"$rows"
+    done < <(plan_lines "$d/plan.md") | rep_tok 8
+  } | rep_fmt
+  [ -z "$rows" ] || { rep_h "By model"; rep_group 4 MODEL <<<"$rows" | rep_fmt; }
+  [ -f "$d/${code}_REPORT.md" ] && printf '\nclosing report: %s\n' "$d/${code}_REPORT.md"
+  return 0
+}
+cmd_report() {
+  local days="$REPORT_DAYS" lane="" code=""; REP_MD=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --days) [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "report: --days takes a whole number of days"; days="$2"; shift 2 ;;
+      --lane) is_lane "${2:-}" || die "report: no lane '${2:-}'"; lane="$2"; shift 2 ;;
+      --md) REP_MD=1; shift ;;
+      -*) die "report: usage: cc-parallel report [CODE] [--days N] [--lane L] [--md]" ;;
+      *) [ -z "$code" ] || die "report: one plan at a time"; code="$1"; shift ;;
+    esac
+  done
+  [[ $days =~ ^[1-9][0-9]*$ ]] || die "report: REPORT_DAYS must be a whole number of days"
+  if [ -n "$code" ]; then rep_plan "$code"; else rep_window "$days" "$lane"; fi
+}
+
+# ---------------------------------------------------------------------------------------------------------------
 # plan: one goal split across lanes (docs/PLANS.md). A plan is a directory $PLANS/<code>/ holding plan.md and its
 # sprint files. Lines of plan.md that start with "lane" are the plan; everything else is for people:
 #   lane <LANE> <sprint file> <model> <mode> touch=<glob>[,<glob>...]
@@ -2155,6 +2370,7 @@ cmd_status() {
     cmd="$(lane_cmd "$l")"
     [ -f "$STATUS/$l.done" ] && st="$st+done"
     lane_stopped "$l" && st="$st+STOP"
+    lane_paused "$l" && st="$st+PAUSED"
     is_remote "$l" && host_is_down "$(lane_host "$l")" && st="$st+OFFLINE"
     [ -f "$STATUS/$l.label" ] && IFS= read -r note <"$STATUS/$l.label"
     note="${note:0:33}"   # padded by characters, not bytes: a label holds "·"
@@ -2185,6 +2401,8 @@ cmd_status() {
       *) echo "host:   $rh not reached yet (the relay pulls each poll)" ;;
     esac
   done < <(remote_hosts)
+  hand_hold && echo "hold:   HAND HOLD, launches wait: $HOLD_WHY"
+  for l in $LANES; do lane_paused "$l" && echo "pause:  lane $l paused $(paused_why "$l"); it is sent nothing new (cc-parallel resume $l)"; done
   if [ -z "$HOLD_FILE" ]; then echo "hold:   no HOLD_FILE set (launches are never held for the machine)"
   elif file_hold; then echo "hold:   HOLD, launches wait: $HOLD_WHY"
   else echo "hold:   FREE ($HOLD_FILE)"; fi
@@ -2213,7 +2431,8 @@ cmd_status() {
     printf 'dash:   on, %s' "$(dash_url)"
     if [ -n "$dp" ] && kill -0 "$dp" 2>/dev/null; then printf ' (server pid %s%s)' "$dp" "$(dash_local || echo ', token needed: cc-parallel dash url')"
     else printf ' (no server running; the relay starts it)'; fi
-    [ -n "$pa" ] && printf ', page written %s ago' "$(age_str $(( now_s - pa )))"; echo
+    [ -n "$pa" ] && printf ', page written %s ago' "$(age_str $(( now_s - pa )))"
+    dash_ctl_on && printf '; controls on (token needed to use them)'; echo
   else echo "dash:   off (DASH=on shows the wall as a read-only web page)"; fi
   if [ -z "$WAKE_CMD" ]; then echo "wake:   off (WAKE_CMD is empty)"; return 0; fi
   local pend=0 quiet=0 _t _l nm _p bp
@@ -2503,13 +2722,14 @@ cmd_doctor() {
   if dash_on; then
     command -v python3 >/dev/null 2>&1 && d_ok "python3 is there to serve the dash" || d_fail "DASH is on but python3 is not installed"
     [[ $DASH_PORT =~ ^[0-9]+$ ]] || d_fail "DASH_PORT is not a port number"
-    if dash_local; then d_ok "the dash listens on loopback only ($(dash_url))"
+    if dash_local && ! dash_ctl_on; then d_ok "the dash listens on loopback only ($(dash_url))"
     else
       local tf; tf="$(dash_token_file)"
       if [ ! -s "$tf" ]; then d_warn "the dash listens on $DASH_BIND with no token yet in $tf (the relay makes one)"
       elif [ -n "$(find "$tf" -perm -004 -o -perm -040 2>/dev/null)" ]; then d_warn "the dash token file $tf can be read by others (chmod 600 it)"
-      else d_ok "the dash listens on $DASH_BIND, with a token only you can read"; fi
+      else d_ok "the dash listens on $DASH_BIND, with a token only you can read$(dash_ctl_on && echo "; its controls need it too")"; fi
     fi
+    case "${DASH_CONTROLS,,}" in on|1|true|yes|off|0|false|no|"") ;; *) d_warn "DASH_CONTROLS is \"$DASH_CONTROLS\": on or off (off is used)" ;; esac
     local pa; pa="$(mtime "$DASH_DIR/index.html")"
     if [ -z "$pa" ]; then d_warn "the dash page is not written yet (the relay writes it)"
     elif [ $(( now_s - pa )) -gt $(( DASH_EVERY * 4 + 60 )) ]; then d_warn "the dash page is $(age_str $(( now_s - pa ))) old"
@@ -2557,15 +2777,29 @@ dash_host() { # an address of this machine for the url: DASH_BIND itself, or for
 dash_url() { # the address without the token
   printf 'http://%s:%s/' "$(dash_host)" "$DASH_PORT"; }
 
+dash_ctl_on() { dash_on && case "${DASH_CONTROLS,,}" in on|1|true|yes) true ;; *) false ;; esac; }
+dash_btn() { # ACTION LANE LABEL [class]: one button of the controls. The server fills in __CSRF__ for a signed-in
+  # browser, and takes every <!--CTL-->...<!--/CTL--> out of the page for anyone else
+  printf '<!--CTL--><form method="post" action="/control"><input type="hidden" name="csrf" value="__CSRF__">'
+  printf '<input type="hidden" name="lane" value="%s"><button name="action" value="%s" class="%s">%s</button></form><!--/CTL-->' \
+    "$(h "$2")" "$(h "$1")" "${4:-}" "$(h "$3")"
+}
 dash_card() { # lane now -> one lane's card in $card (and lane_look's look_* for the counts)
-  local l="$1" st="" ts="" age="" now_s="$2"
+  local l="$1" st="" ts="" age="" now_s="$2" tags="" ctl=""
   lane_look "$l"
   [ -f "$STATUS/$l" ] && read -r st ts _ <"$STATUS/$l"
   [ -n "$ts" ] && age="$(age_str $(( now_s - ts )))"
   local mark; case "$look_key" in done) mark="✓" ;; stop) mark="■" ;; ended) mark="○" ;; *) mark="●" ;; esac
-  printf -v card '<li class="lane %s"><span class="chip">%s</span><div><p class="st"><b>%s %s</b>%s</p><p class="task">%s</p><p class="dim">%s</p></div></li>\n' \
+  lane_paused "$l" && tags+="<p class=\"flag\">paused $(h "$(paused_why "$l")"): sent nothing new</p>"
+  budget_capped "$l" && tags+="<p class=\"flag\">capped: $(h "$(capped_why "$l")")</p>"
+  if dash_ctl_on; then
+    if lane_paused "$l"; then ctl+="$(dash_btn resume "$l" Resume)"; else ctl+="$(dash_btn pause "$l" Pause)"; fi
+    budget_capped "$l" && case "$(capped_scope "$l")" in plan:*) ;; *) ctl+="$(dash_btn lift "$l" "Lift caps" warn)" ;; esac
+    ctl="<div class=\"ctl\">$ctl</div>"
+  fi
+  printf -v card '<li class="lane %s"><span class="chip">%s</span><div><p class="st"><b>%s %s</b>%s</p><p class="task">%s</p><p class="dim">%s</p>%s%s</div></li>\n' \
     "$look_key" "$(h "$l")" "$mark" "$(h "$look_word")" "${age:+ <span class=\"dim\">for $(h "$age")</span>}" \
-    "$([ "$look_lab" = - ] || h "$look_lab")" "$([ "$look_time" = - ] && echo "no task yet" || echo "on this task $(h "$look_time")")"
+    "$([ "$look_lab" = - ] || h "$look_lab")" "$([ "$look_time" = - ] && echo "no task yet" || echo "on this task $(h "$look_time")")" "$tags" "$ctl"
 }
 dash_page() { # the page, on stdout
   local now_s l n=0 working=0 waiting=0 stop=0 dn=0 cards="" card=""; now_s="$(date +%s)"
@@ -2611,10 +2845,13 @@ footer { margin-top: 22px; margin-bottom: 40px; font-size: 12px; }
 .badge { position: fixed; left: 0; bottom: 0; margin: 0; padding: 4px 10px; font-size: 13px; background: #2a2a28; color: #e6e6e1; border-top-right-radius: 8px; }
 .badge b { background: var(--done); color: #fff; padding: 1px 6px; border-radius: 4px; margin-right: 4px; }
 .badge.old { color: #ffb3b0; } .badge.old b { background: var(--stop); }
+.flag { color: var(--waiting); font-weight: 600; } .ctl { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; } form { margin: 0; display: inline; }
+button { font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); cursor: pointer; }
+button.warn { border-color: var(--waiting); color: var(--waiting); } .note { border-left: 4px solid var(--done); padding-left: 8px; margin-top: 10px; }
 </style></head><body>
 <header><h1>PARALLEL <span>$(h "$SESSION")</span></h1>
 <p class="sum">$sum</p></header>
-<!--STALE-->
+<!--STALE--><!--CTLNOTE-->
 <h2>Lanes</h2>
 <ul class="lanes">
 ${cards}</ul>
@@ -2627,9 +2864,13 @@ EOF
     [ -n "$hb" ] && [ "$hb" -gt $(( POLL * 3 + 60 )) ] && printf ' <span class="bad">(stalled?)</span>'
     echo '</li>'
   else echo '<li>relay <span class="bad">not running</span></li>'; fi
-  if [ -z "$HOLD_FILE" ]; then echo '<li>hold: none set</li>'
-  elif machine_hold; then printf '<li>hold: <span class="bad">HOLD</span>, launches wait (%s)</li>\n' "$(h "$HOLD_WHY")"
-  else echo '<li>hold: <span class="good">FREE</span></li>'; fi
+  if hand_hold; then printf '<li>hold: <span class="bad">HELD BY HAND</span>, launches wait (%s) %s</li>\n' "$(h "$HOLD_WHY")" "$(dash_ctl_on && dash_btn release "" "Release launches")"
+  else
+    if [ -z "$HOLD_FILE" ] && ! pressure_on; then echo '<li>hold: none set</li>'
+    elif machine_hold; then printf '<li>hold: <span class="bad">HOLD</span>, launches wait (%s)</li>\n' "$(h "$HOLD_WHY")"
+    else echo '<li>hold: <span class="good">FREE</span></li>'; fi
+    dash_ctl_on && printf '<li>%s <span class="dim">every launch waits until you release; running sessions go on</span></li>\n' "$(dash_btn hold "" "Hold all launches" warn)"
+  fi
   echo '</ul>'
   local p f cnt=0 why t r
   for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] && cnt=$((cnt + 1)); done
@@ -2670,13 +2911,15 @@ EOF
     pg="$(basename -- "$(dirname -- "$pg")")"; printf '<li><b>%s</b> %s</li>\n' "$(h "$pg")" "$(h "$(plan_summary "$pg")")"
   done
   [ "$first" = 0 ] && echo '</ul>'
+  local sp; sp="$(rep_rows $(( now_s - 86400 )) "" "" 0 2>/dev/null)"   # what cc-parallel report --days 1 counts
+  if [ -n "$sp" ]; then printf '<h2>Spend · last 24 h</h2><div class="box"><p>%s</p><p class="dim">cc-parallel report for the detail</p></div>\n' "$(h "$(rep_totals <<<"$sp" | awk 'NR > 1 { printf "; " } { printf "%s", $0 }')")"; fi
   printf '<h2>Sprints</h2><div class="box"><pre>%s</pre></div>\n' "$(h "$(status_metrics "$now_s" 2>/dev/null)")"
   local bv=""; relay_running && bv="$rv"   # the badge, as ver_badge: the running relay's version; red when not the installed one
   if [ -n "$bv" ] && [ "$bv" != "$VERSION" ]; then
     printf '<p class="badge old"><b>PARALLEL v%s</b> installed v%s: restart relay</p>\n' "$(h "$bv")" "$(h "$VERSION")"
   else printf '<p class="badge"><b>PARALLEL v%s</b></p>\n' "$(h "${bv:-$VERSION}")"; fi
-  printf '<footer class="dim">updated %s · cc-parallel %s · read-only · refreshes every %ss</footer>\n</body></html>\n' \
-    "$(date '+%H:%M:%S %Z, %d %b')" "$(h "$VERSION")" "$DASH_REFRESH"
+  printf '<footer class="dim">updated %s · cc-parallel %s · %s · refreshes every %ss</footer>\n</body></html>\n' \
+    "$(date '+%H:%M:%S %Z, %d %b')" "$(h "$VERSION")" "$(dash_ctl_on && echo "controls on" || echo read-only)" "$DASH_REFRESH"
 }
 dash_render() { # write the page whole, then move it into place; one render at a time
   mkdir -p "$DASH_DIR" || return 1
@@ -2694,18 +2937,26 @@ dash_render() { # write the page whole, then move it into place; one render at a
 # too (a page elsewhere cannot read it through DNS rebinding). Logs nothing per request (a url may hold the token).
 # Exits when the process that started it (the relay) is gone.
 DASH_PY='
-import hmac, http.server, os, socket, sys, threading, time, urllib.parse
+import hmac, hashlib, http.server, os, re, socket, sys, threading, time, urllib.parse
 d, bind, port, tokf, stale = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
+ctl_on = len(sys.argv) > 7 and sys.argv[6] == "on"
+lanes = set(sys.argv[7].split()) if ctl_on else set()
+cdir = sys.argv[8] if ctl_on else ""
 local = bind.startswith("127.") or bind in ("localhost", "::1")
+CK = "ccp_dash_%d" % port   # a cookie is not kept per port: two sessions on one machine would share one name
+ACTIONS = {"pause": True, "resume": True, "lift": True, "hold": False, "release": False}   # does it take a lane?
 def token():
     try:
         with open(tokf) as f: t = f.readline().strip()
     except OSError: return ""
     return t if len(t) >= 16 else ""
-if not local and not token():
-    sys.exit("cc-parallel dash: a bind off loopback needs a token of 16+ characters in " + tokf + " (cc-parallel dash token)")
-SEC = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
-       "X-Frame-Options": "DENY", "Content-Security-Policy": "default-src \x27none\x27; style-src \x27unsafe-inline\x27; base-uri \x27none\x27; form-action \x27none\x27; frame-ancestors \x27none\x27"}
+if (ctl_on or not local) and not token():
+    sys.exit("cc-parallel dash: " + ("controls" if ctl_on else "a bind off loopback") + " need a token of 16+ characters in " + tokf + " (cc-parallel dash token)")
+def csrf(t): return hmac.new(t.encode(), b"cc-parallel dash controls", hashlib.sha256).hexdigest()[:32]
+FA = "\x27self\x27" if ctl_on else "\x27none\x27"
+SEC = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin" if ctl_on else "no-referrer",
+       "X-Frame-Options": "DENY", "Content-Security-Policy": "default-src \x27none\x27; style-src \x27unsafe-inline\x27; base-uri \x27none\x27; form-action " + FA + "; frame-ancestors \x27none\x27"}
+CTL_RE = re.compile(rb"<!--CTL-->.*?<!--/CTL-->", re.S)
 class H(http.server.BaseHTTPRequestHandler):
     server_version = "cc-parallel-dash"; sys_version = ""
     def log_message(self, *a): pass
@@ -2714,23 +2965,28 @@ class H(http.server.BaseHTTPRequestHandler):
         for k, v in list(SEC.items()) + list(extra): self.send_header(k, v)
         self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body))); self.end_headers()
         if self.command != "HEAD": self.wfile.write(body)
+    def host_ok(self):
+        if not local: return True
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
+        return host.startswith("127.") or host in ("localhost", "::1")
+    def signed_in(self, t):   # the cookie, or "Authorization: Bearer"; "cookie" or "bearer", or ""
+        ok = lambda s: bool(t) and bool(s) and hmac.compare_digest(s.encode(), t.encode())
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k in (CK, "ccp_dash") and ok(v): return "cookie"
+        auth = self.headers.get("Authorization") or ""
+        return "bearer" if auth.startswith("Bearer ") and ok(auth[7:]) else ""
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
-        if local:
-            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
-            if not (host.startswith("127.") or host in ("localhost", "::1")): return self.send(403, b"forbidden\n")
+        if not self.host_ok(): return self.send(403, b"forbidden\n")
         if u.path not in ("/", "/index.html"): return self.send(404, b"not found\n")
-        if not local:
-            t = token(); q = urllib.parse.parse_qs(u.query).get("t", [""])[0]
-            ck = ""
-            for part in (self.headers.get("Cookie") or "").split(";"):
-                k, _, v = part.strip().partition("=")
-                if k == "ccp_dash": ck = v
-            auth = self.headers.get("Authorization") or ""
-            bearer = auth[7:] if auth.startswith("Bearer ") else ""
-            ok = lambda s: bool(t) and bool(s) and hmac.compare_digest(s.encode(), t.encode())
-            if ok(q): return self.send(303, extra=[("Location", "/"), ("Set-Cookie", "ccp_dash=" + t + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000")])
-            if not (ok(ck) or ok(bearer)): return self.send(401, b"cc-parallel dash: open the url from `cc-parallel dash url` once\n")
+        t = token(); signed = ""
+        if t and (ctl_on or not local):
+            q = urllib.parse.parse_qs(u.query).get("t", [""])[0]
+            if q and hmac.compare_digest(q.encode(), t.encode()):
+                return self.send(303, extra=[("Location", "/"), ("Set-Cookie", CK + "=" + t + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000")])
+            signed = self.signed_in(t)
+        if not local and not signed: return self.send(401, b"cc-parallel dash: open the url from `cc-parallel dash url` once\n")
         p = os.path.join(d, "index.html")
         try:
             with open(p, "rb") as f: body = f.read(); age = time.time() - os.fstat(f.fileno()).st_mtime
@@ -2738,10 +2994,46 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(503, b"cc-parallel dash: no page yet (the relay writes it)\n")
         if age > stale:
             body = body.replace(b"<!--STALE-->", ("<p class=\"stale\">This page is %d min old: the relay may have stopped.</p>" % (age // 60)).encode(), 1)
+        if ctl_on and signed:
+            body = body.replace(b"value=\"__CSRF__\"", b"value=\"" + csrf(t).encode() + b"\"")
+            n = pending()
+            if n: body = body.replace(b"<!--CTLNOTE-->", ("<p class=\"note\">%d request(s) sent to the relay; it acts on its next poll.</p>" % n).encode(), 1)
+        else:
+            body = CTL_RE.sub(b"", body)
+            if ctl_on: body = body.replace(b"<!--CTLNOTE-->", b"<p class=\"note dim\">Controls are on: open the address that <code>cc-parallel dash url</code> prints, once, to use them here.</p>", 1)
         self.send(200, body, "text/html; charset=utf-8")
     do_HEAD = do_GET
-    def do_POST(self): self.send(405, b"read-only\n", extra=[("Allow", "GET, HEAD")])
-    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_POST
+    def do_POST(self):
+        u = urllib.parse.urlsplit(self.path)
+        if not ctl_on or u.path != "/control": return self.send(405, b"read-only\n", extra=[("Allow", "GET, HEAD")])
+        if not self.host_ok(): return self.send(403, b"forbidden\n")
+        origin = self.headers.get("Origin")
+        if origin is not None and origin != "http://" + (self.headers.get("Host") or ""): return self.send(403, b"cc-parallel dash: wrong origin\n")
+        t = token(); how = self.signed_in(t)
+        if not how: return self.send(401, b"cc-parallel dash: open the url from `cc-parallel dash url` once\n")
+        try: n = int(self.headers.get("Content-Length") or "0")
+        except ValueError: n = -1
+        if n < 0 or n > 512: return self.send(413, b"too large\n")
+        f = urllib.parse.parse_qs(self.rfile.read(n).decode("ascii", "replace"))
+        one = lambda k: (f.get(k) or [""])[0]
+        if how == "cookie" and not hmac.compare_digest(one("csrf").encode(), csrf(t).encode()): return self.send(403, b"cc-parallel dash: stale page, reload it\n")
+        a, lane = one("action"), one("lane")
+        if a not in ACTIONS: return self.send(400, b"no such control\n")
+        if ACTIONS[a] != bool(lane) or (lane and lane not in lanes): return self.send(400, b"bad lane\n")
+        if pending() >= 20: return self.send(429, b"too many requests waiting for the relay\n")
+        try:
+            os.makedirs(cdir, exist_ok=True)
+            name = "%d-%d-%s" % (time.time_ns(), os.getpid(), os.urandom(4).hex())
+            tmp = os.path.join(cdir, "." + name)
+            with open(tmp, "w") as w: w.write((a + " " + lane).strip() + "\n")
+            os.rename(tmp, os.path.join(cdir, name + ".req"))
+        except OSError: return self.send(500, b"cc-parallel dash: could not write the request\n")
+        if how == "bearer": return self.send(202, b"sent to the relay\n")
+        self.send(303, extra=[("Location", "/")])
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = lambda self: self.send(405, b"no\n", extra=[("Allow", "GET, HEAD" + (", POST" if ctl_on else ""))])
+def pending():
+    try: return sum(1 for x in os.listdir(cdir) if x.endswith(".req"))
+    except OSError: return 0
 class S(http.server.ThreadingHTTPServer):
     address_family = socket.AF_INET6 if ":" in bind else socket.AF_INET
     daemon_threads = True
@@ -2756,16 +3048,17 @@ def watch():
         time.sleep(2)
         if os.getppid() != ppid: os._exit(0)
 threading.Thread(target=watch, daemon=True).start()
-print("cc-parallel dash: serving %s on %s:%d (%s)" % (d, bind, port, "loopback" if local else "token needed"), flush=True)
+print("cc-parallel dash: serving %s on %s:%d (%s%s)" % (d, bind, port, "loopback" if local else "token needed", ", controls on" if ctl_on else ""), flush=True)
 srv.serve_forever()
 '
 dash_serve() {
   command -v python3 >/dev/null 2>&1 || die "dash: python3 is needed to serve the page"
   [[ $DASH_PORT =~ ^[0-9]+$ ]] && [ "$DASH_PORT" -ge 1 ] && [ "$DASH_PORT" -le 65535 ] || die "dash: DASH_PORT must be a port number"
-  dash_local || dash_token_make || die "dash: could not write $(dash_token_file)"
+  { dash_local && ! dash_ctl_on; } || dash_token_make || die "dash: could not write $(dash_token_file)"
   mkdir -p "$DASH_DIR"; [ -f "$DASH_DIR/index.html" ] || dash_render
   local stale=$(( DASH_EVERY * 4 )); [ "$stale" -ge 180 ] || stale=180
-  exec python3 -I -c "$DASH_PY" "$DASH_DIR" "$DASH_BIND" "$DASH_PORT" "$(dash_token_file)" "$stale"
+  exec python3 -I -c "$DASH_PY" "$DASH_DIR" "$DASH_BIND" "$DASH_PORT" "$(dash_token_file)" "$stale" \
+    "$(dash_ctl_on && echo on || echo off)" "$LANES" "$CTL_DIR"
 }
 cmd_dash() {
   local sub="${1:-}"; shift || true
@@ -2773,7 +3066,7 @@ cmd_dash() {
     render) dash_render || die "dash: could not write $DASH_DIR/index.html"; echo "wrote $DASH_DIR/index.html" ;;
     serve) dash_serve ;;
     url)
-      if dash_local; then dash_url; echo
+      if dash_local && ! dash_ctl_on; then dash_url; echo
       else
         [ -s "$(dash_token_file)" ] || die "dash: no token yet (cc-parallel dash token, or let the relay start the server)"
         printf '%s?t=%s\n' "$(dash_url)" "$(first_line "$(dash_token_file)")"
@@ -2838,7 +3131,7 @@ cmd_queue() {
 # ---------------------------------------------------------------------------------------------------------------
 cmd_relay() {
   need_repo
-  mkdir -p "$RELAY"/{inbox,sent,rejected,panes,log} "$STATUS"
+  mkdir -p "$RELAY"/{inbox,sent,rejected,panes,log,control} "$STATUS"
   local LOG="$RELAY/log/relay.log"
   log() { printf '%s %s\n' "$(now)" "$*" >>"$LOG"; }
   local -a RELAY_ARGS=("$@")
@@ -3000,6 +3293,7 @@ cmd_relay() {
     line="$(head -n1 -- "$path" | tr -d '\r')"
     [[ "$line" =~ ^[A-Za-z0-9\ ._-]+$ ]] || { reject "$f" "disallowed characters"; return; }
     if is_remote "$lane" && host_is_down "$(lane_host "$lane")"; then hold "$f" "lane $lane's host $(lane_host "$lane") cannot be reached"; return; fi
+    lane_paused "$lane" && { hold "$f" "lane $lane is paused (cc-parallel resume $lane)"; return; }   # by hand: nothing new goes to it
     has_win "$lane" || { hold "$f" "no window $lane"; return; }
     budget_held "$lane" "$line" && { hold "$f" "$BUDGET_WHY"; return; }   # a capped lane gets no launch and no relay
 
@@ -3190,6 +3484,7 @@ cmd_relay() {
       log "GC start (free $(free_gb) GB)"; cmd_gc 2>&1 | while IFS= read -r line; do log "$line"; done; log "GC end (free $(free_gb) GB)"; GC_DUE=0
     fi
     case "$AUTO_UPDATE" in pull) update_pull; update_restart ;; restart) update_restart ;; esac   # before the inbox: a launch goes out on the new version
+    ctl_take && DASH_AT=0   # the dash's buttons, before the inbox, so a pause holds this poll's launches; the page then shows it
     for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] || continue; handle "$(basename -- "$p")"; done
     [ $((n % 6)) -eq 3 ] && plan_watch
     [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % CONFLICT_EVERY)) -eq 1 ] && conflict_scan
@@ -3736,8 +4031,13 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          $PLANS/CODE (docs/PLANS.md)
   cc-parallel budget [lift LANE | lift --plan CODE]   each lane's and plan's spend against its caps (read-only);
                                          lift a capped lane's caps until its next launch, or a plan's (docs/BUDGETS.md)
-  cc-parallel dash render|serve|url|token   the wall as a read-only web page (DASH=on: the relay keeps it up);
-                                         loopback by default, a LAN bind needs the token that "dash url" includes
+  cc-parallel report [CODE] [--days N] [--lane L] [--md]   what got done and what it cost: totals, by lane, model
+                                         and day, each task; or one plan's sprints against its budget (read-only)
+  cc-parallel hold [WHY] | release        hold every launch by hand, or lift that hold (HOLD_FILE is left alone)
+  cc-parallel pause LANE [WHY] | resume LANE   the relay sends that lane nothing new; its running session goes on
+  cc-parallel dash render|serve|url|token   the wall as a web page (DASH=on: the relay keeps it up); loopback by
+                                         default, a LAN bind needs the token that "dash url" includes;
+                                         DASH_CONTROLS=on adds pause/hold/lift buttons, token needed (docs/CONTROLS.md)
   cc-parallel send LANE FILE             relay: type "read FILE and follow it" into a lane's running session
   cc-parallel queue LANE FILE [MODEL] [MODE] [--exit|--after-done]   relay: launch FILE in a lane once it is free
                                          (--after-done: once the lane's current task runs "cc-parallel done")
@@ -3775,6 +4075,8 @@ case "$sub" in
   conflicts) cmd_conflicts "$@" ;;
   conflict-scan) conflict_scan ;;   # internal: what the relay runs every CONFLICT_EVERY polls
   budget) cmd_budget "$@" ;;
+  report) cmd_report "$@" ;;
+  pause|resume|hold|release) cmd_ctl "$sub" "$@" ;;
   doctor) cmd_doctor "$@" ;;
   dash) cmd_dash "$@" ;;
   done) cmd_done "$@" ;;
