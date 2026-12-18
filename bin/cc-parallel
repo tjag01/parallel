@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.43"
+VERSION="0.2.44"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -667,17 +667,157 @@ done" 2>/dev/null)
 
 # ---------------------------------------------------------------------------------------------------------------
 # init: write a config and default kickoff templates (never overwriting), and create the lanes' worktrees.
+# With no arguments in a terminal, or with --wizard, it asks: it checks the tools, then the repo, the lane count and
+# the model floor, and offers a read-only demo task. --yes takes every default without asking (for scripts and CI).
 # ---------------------------------------------------------------------------------------------------------------
+INIT_DEMO_FILE="parallel-demo.md"
+pkg_hint() { # TOOL -> the command that installs it on this machine
+  case "$1" in
+    claude) echo "curl -fsSL https://claude.ai/install.sh | bash   (or see https://code.claude.com/docs/en/setup)"; return 0 ;;
+    bash) [ "$OS" = Darwin ] && { echo "brew install bash"; return 0; } ;;
+  esac
+  if [ "$OS" = Darwin ]; then
+    if command -v brew >/dev/null 2>&1; then echo "brew install $1"
+    else echo "install Homebrew (https://brew.sh), then: brew install $1"; fi
+  elif command -v apt-get >/dev/null 2>&1; then echo "sudo apt-get install -y $1"
+  elif command -v dnf >/dev/null 2>&1; then echo "sudo dnf install -y $1"
+  elif command -v pacman >/dev/null 2>&1; then echo "sudo pacman -S $1"
+  elif command -v zypper >/dev/null 2>&1; then echo "sudo zypper install $1"
+  elif command -v apk >/dev/null 2>&1; then echo "sudo apk add $1"
+  else echo "install $1 with your package manager"; fi
+}
+tmux_major() { local v; v="$(tmux -V 2>/dev/null)" || return 1; v="${v#tmux }"; v="${v#next-}"; v="${v%%.*}"; [[ $v =~ ^[0-9]+$ ]] && printf '%s' "$v"; }
+init_check_tools() { # -> one line per tool; 1 when one that up needs is missing (claude only warns: CLAUDE_BIN may differ)
+  local bad=0 m
+  printf '  %-7s ok (%s)\n' bash "$BASH_VERSION"
+  if ! command -v git >/dev/null 2>&1; then printf '  %-7s MISSING: %s\n' git "$(pkg_hint git)"; bad=1
+  else printf '  %-7s ok (%s)\n' git "$(git --version 2>/dev/null | awk '{print $3}')"; fi
+  if ! command -v tmux >/dev/null 2>&1; then printf '  %-7s MISSING: %s\n' tmux "$(pkg_hint tmux)"; bad=1
+  elif m="$(tmux_major)" && [ "$m" -lt 3 ]; then printf '  %-7s too old (%s, needs 3+): %s\n' tmux "$(tmux -V)" "$(pkg_hint tmux)"; bad=1
+  else printf '  %-7s ok (%s)\n' tmux "$(tmux -V 2>/dev/null)"; fi
+  if command -v "$CLAUDE_BIN" >/dev/null 2>&1; then printf '  %-7s ok (%s)\n' claude "$(command -v "$CLAUDE_BIN")"
+  else printf '  %-7s not found: %s\n' claude "$(pkg_hint claude)"; fi
+  return "$bad"
+}
+ASK_REPLY=""
+ask() { # QUESTION DEFAULT -> ASK_REPLY (the default on an empty answer, with --yes, or when input has ended)
+  ASK_REPLY="$2"
+  [ -n "${INIT_YES:-}" ] && { printf '%s [%s] %s\n' "$1" "$2" "$2"; return 0; }
+  printf '%s [%s] ' "$1" "$2"
+  local a=""; if IFS= read -r a; then a="${a%$'\r'}"; a="${a#"${a%%[! ]*}"}"; a="${a%"${a##*[! ]}"}"; [ -n "$a" ] && ASK_REPLY="$a"
+  else echo; fi
+  return 0
+}
+ask_yes() { ask "$1 (y/n)" "$2"; case "${ASK_REPLY,,}" in y|yes) return 0 ;; *) return 1 ;; esac; }
+init_wizard() { # sets W_REPO W_N W_FLOOR W_DEMO W_REWRITE from answers
+  local d m
+  echo "Parallel $VERSION setup: several Claude Code agents side by side, one per git worktree."
+  echo "Press Enter to take the answer in [brackets]. Ctrl-C stops without changing anything."
+  echo; echo "1. Tools"
+  if ! init_check_tools; then
+    echo "Install what is missing, then run cc-parallel init again."
+    ask_yes "Go on anyway (up will not work until they are installed)?" n || exit 1
+  fi
+  echo; echo "2. The repo the lanes work on (lane ${LANES%% *} runs in it; the others get a git worktree beside it)"
+  d="${W_REPO:-${REPO:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}}"
+  while :; do
+    ask "Repo path" "$d"; d="${ASK_REPLY/#\~/$HOME}"
+    if [ ! -d "$d" ]; then
+      ask_yes "$d does not exist. Make it a new, empty git repo?" n || { [ -n "${INIT_YES:-}" ] && die "init: no git repo at $d (--repo PATH)"; continue; }
+      mkdir -p "$d" && git init -q "$d" || { echo "could not create $d" >&2; exit 1; }
+    elif ! git -C "$d" rev-parse --git-dir >/dev/null 2>&1; then
+      ask_yes "$d is not a git repo. Run git init there?" n || { [ -n "${INIT_YES:-}" ] && die "init: $d is not a git repo (--repo PATH)"; continue; }
+      git init -q "$d" || exit 1
+    fi
+    d="$(abs_dir "$d")" || continue
+    if ! git -C "$d" rev-parse -q --verify HEAD >/dev/null 2>&1; then   # a worktree needs a commit to start from
+      if ask_yes "$d has no commits yet, and worktrees need one. Make an empty first commit?" y; then
+        git -C "$d" -c user.name="${GIT_AUTHOR_NAME:-Parallel}" -c user.email="${GIT_AUTHOR_EMAIL:-parallel@localhost}" \
+          commit -q --allow-empty -m "first commit (cc-parallel init)" || { echo "the commit failed" >&2; exit 1; }
+      else [ -n "${INIT_YES:-}" ] && exit 1; continue; fi
+    fi
+    break
+  done
+  W_REPO="$d"
+  echo; echo "3. Lanes: how many agents run at once. Each is a full Claude Code session; 2 to 4 suit most laptops."
+  while :; do
+    ask "Number of lanes (1-26)" "${W_N:-2}"
+    [[ $ASK_REPLY =~ ^[0-9]+$ ]] && [ "$ASK_REPLY" -ge 1 ] && [ "$ASK_REPLY" -le 26 ] && break
+    echo "  a number from 1 to 26, please"; [ -n "${INIT_YES:-}" ] && exit 1
+  done
+  W_N="$ASK_REPLY"
+  echo; echo "4. Model floor: the weakest model any lane may run (a task asking for less runs the floor). Models: $MODEL_RANK"
+  while :; do
+    ask "Model floor (none, or one of: $MODEL_RANK)" "${W_FLOOR:-none}"; m="${ASK_REPLY,,}"
+    [ "$m" = none ] && { m=""; break; }
+    case " $MODEL_RANK " in *" $m "*) break ;; esac
+    echo "  none, or one of: $MODEL_RANK"; [ -n "${INIT_YES:-}" ] && exit 1
+  done
+  W_FLOOR="$m"
+  if [ -f "$CONF" ]; then
+    echo; echo "A config already exists: $CONF"
+    W_REWRITE=""; ask_yes "Replace it with these answers (the old one is kept as a .bak copy)?" n && W_REWRITE=1
+  fi
+  echo; echo "5. A first task: a read-only demo in lane ${LANES%% *} that looks around the repo and writes a short report."
+  W_DEMO=""; ask_yes "Start Parallel now and run the demo?" "${W_DEMO_DEFAULT:-y}" && W_DEMO=1
+  echo
+}
+write_demo_task() { # -> the demo task file in PROMPT_DIR (an existing one is left as it is)
+  local f="$PROMPT_DIR/$INIT_DEMO_FILE"
+  [ -f "$f" ] && return 0
+  cat >"$f" <<'EOF'
+# DEMO · a first look around
+**Tags:** demo
+
+This is Parallel's demo task. It is read-only: change no file but the report below, and commit nothing.
+
+1. Read this repository's README, or its top-level files if it has none, and note what the project is.
+2. Find how it is built and tested (scripts, CI files, package files), without running anything long.
+3. Write PARALLEL-DEMO-REPORT.md in this directory, at most 25 lines: what the project is, how to build and test
+   it, and three small, safe first tasks a lane could take on, each with the files it would touch.
+EOF
+}
 cmd_init() {
-  local n="" repo="" lanes_arg=""
+  local n="" repo="" lanes_arg="" wiz="" floor="" floor_set="" demo="" session="" cbin_set="" a
+  INIT_YES=""
+  [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ] && wiz=1   # a person at a terminal with no flags: ask
   while [ $# -gt 0 ]; do
+    case "$1" in --repo|--lanes|--names|--model-floor|--session|--claude-bin) [ $# -ge 2 ] || die "init: $1 needs a value" ;; esac
     case "$1" in
-      --repo) repo="$(abs_dir "$2")" || die "init: no directory $2"; shift 2 ;;
+      --repo) repo="$2"; shift 2 ;;
       --lanes) n="$2"; shift 2 ;;
       --names) lanes_arg="$2"; shift 2 ;;
-      *) die "init: unknown argument $1" ;;
+      --model-floor) floor="$2"; floor_set=1; shift 2 ;;
+      --session) session="$2"; shift 2 ;;
+      --claude-bin) CLAUDE_BIN="$2"; cbin_set=1; shift 2 ;;
+      --wizard|-i) wiz=1; shift ;;
+      --yes|-y) wiz=1; INIT_YES=1; shift ;;
+      --demo) demo=1; shift ;;
+      --no-demo) demo=0; shift ;;
+      -h|--help) echo "usage: cc-parallel init [--wizard | --yes] [--repo PATH] [--lanes N | --names \"a b c\"] [--model-floor M|none] [--session NAME] [--claude-bin PATH] [--demo | --no-demo]"; return 0 ;;
+      *) die "init: unknown argument $1 (cc-parallel init --help)" ;;
     esac
   done
+  if [ -n "$session" ]; then [[ $session =~ ^[A-Za-z0-9_-]+$ ]] || die "init: --session takes letters, digits, - and _"; SESSION="$session"; fi
+  [ "${floor,,}" = none ] && floor=""
+  floor="${floor,,}"
+  if [ -n "$floor" ]; then case " $MODEL_RANK " in *" $floor "*) ;; *) die "init: --model-floor takes none or one of: $MODEL_RANK" ;; esac; fi
+  local rewrite="" c
+  if [ -z "$cbin_set" ] && ! command -v "$CLAUDE_BIN" >/dev/null 2>&1; then   # installed, but its directory not on PATH
+    for c in "$HOME/.local/bin/claude" "$HOME/.claude/local/claude"; do
+      [ -x "$c" ] && { CLAUDE_BIN="$c"; cbin_set=1; echo "found Claude Code at $c (not on PATH): the config names it"; break; }
+    done
+  fi
+  if [ -n "$wiz" ]; then
+    W_REPO="$repo"; W_N="$n"; W_FLOOR="$floor"; [ -n "$floor_set" ] && [ -z "$floor" ] && W_FLOOR=none
+    W_DEMO_DEFAULT=y; [ "$demo" = 0 ] && W_DEMO_DEFAULT=n
+    [ -n "$INIT_YES" ] && [ -z "$demo" ] && W_DEMO_DEFAULT=n          # --yes starts nothing unless --demo says so
+    init_wizard
+    repo="$W_REPO"; floor="$W_FLOOR"; floor_set=1; rewrite="${W_REWRITE:-}"
+    [ -n "$lanes_arg" ] || n="$W_N"
+    demo=0; [ -n "$W_DEMO" ] && demo=1
+  fi
+  if [ -n "$repo" ]; then repo="$(abs_dir "${repo/#\~/$HOME}")" || die "init: no directory ${repo}"; fi
   [ -n "$repo" ] || repo="${REPO:-$(git rev-parse --show-toplevel 2>/dev/null || true)}"
   [ -n "$repo" ] && git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || die "init: --repo must be a git checkout"
   if [ -n "$lanes_arg" ]; then LANES="$lanes_arg"
@@ -686,15 +826,24 @@ cmd_init() {
     LANES="$(echo {A..Z} | cut -d' ' -f1-"$n")"
   fi
   REPO="$repo"
+  [ -n "$floor_set" ] && MODEL_FLOOR="$floor"
   mkdir -p "$CONF_DIR/kickoff"
   # shellcheck disable=SC2016  # $LANE and $STATE are for ON_CHANGE to expand when it runs
   local onchange='notify-send "lane $LANE is $STATE"'                         # a desktop notification, per system
   # shellcheck disable=SC2016
   [ "$OS" = Darwin ] && onchange='osascript -e "display notification \"lane $LANE is $STATE\" with title \"Parallel\""'
   [ "$IS_WSL" = 1 ] && onchange='powershell.exe -NoProfile -Command "[console]::beep(880,300)"'
+  if [ -f "$CONF" ] && [ -n "$rewrite" ]; then
+    a="$CONF.bak-$(date +%Y%m%d-%H%M%S)"; cp -p -- "$CONF" "$a" && echo "kept the old config as $a" || die "init: could not back up $CONF"
+    rm -f -- "$CONF"
+  fi
   if [ -f "$CONF" ]; then
     echo "config exists, left as it is: $CONF (edit LANES and REPO there to change lanes)"
+    # shellcheck disable=SC1090
+    [ -n "$wiz" ] && . "$CONF"   # the lanes, repo and prompt dir it names are the ones to set up
   else
+    local floorline="# MODEL_FLOOR=\"opus\"                      # never run a model ranked below this (MODEL_RANK); MODEL_FLOOR_ACTION raise|refuse"
+    [ -n "$MODEL_FLOOR" ] && floorline="MODEL_FLOOR=\"$MODEL_FLOOR\"                      # never run a model ranked below this (MODEL_RANK); MODEL_FLOOR_ACTION raise|refuse"
     cat >"$CONF" <<EOF
 # cc-parallel config (bash). Written by cc-parallel init on $(now).
 SESSION="$SESSION"
@@ -706,8 +855,9 @@ PROMPT_DIR="$PROMPT_DIR"
 MODELS="$MODELS"
 DEFAULT_MODEL="$DEFAULT_MODEL"
 # MODEL_TAGS="docs=sonnet tests=sonnet"   # a task's "**Tags:**" line picks its model (docs/MODELS.md)
-# MODEL_FLOOR="opus"                      # never run a model ranked below this (MODEL_RANK); MODEL_FLOOR_ACTION raise|refuse
+$floorline
 DEFAULT_MODE="$DEFAULT_MODE"
+$([ -n "$cbin_set" ] && printf 'CLAUDE_BIN=%q\n' "$CLAUDE_BIN")
 CLAUDE_FLAGS=""
 # ON_CHANGE='$onchange'
 # Hold launches while the machine is busy (docs/RELAY.md, "Machine pressure"); each is off while unset:
@@ -736,7 +886,24 @@ EOF
       echo "lane $l: could not create a worktree at $d; create it yourself or set LANE_DIR_$l" >&2
     fi
   done
+  if [ "$demo" = 1 ]; then
+    local first="${LANES%% *}"
+    write_demo_task && echo "demo task: $PROMPT_DIR/$INIT_DEMO_FILE"
+    if ! command -v tmux >/dev/null 2>&1; then echo "not starting the demo: tmux is not installed ($(pkg_hint tmux))" >&2
+    else
+      CC_PARALLEL_CONF="$CONF" "$SELF" up || { echo "up failed; fix what it says, then: cc-parallel up" >&2; return 1; }
+      CC_PARALLEL_CONF="$CONF" "$SELF" queue "$first" "$INIT_DEMO_FILE" auto ground || return 1
+      echo
+      echo "The demo is queued for lane $first: the relay starts it within a few seconds."
+      echo "Watch it:   cc-parallel wall      (Ctrl-b d leaves the wall; the lanes keep running)"
+      echo "Check it:   cc-parallel status    ·   its report: $(lane_dir "$first")/PARALLEL-DEMO-REPORT.md"
+      echo "Your own:   put a task file in $PROMPT_DIR, then: cc-parallel queue $first <file>"
+      return 0
+    fi
+  fi
   echo "next: cc-parallel up   (then: cc-parallel wall)"
+  [ -n "$wiz" ] && echo "then put a task file in $PROMPT_DIR and run: cc-parallel queue ${LANES%% *} <file>   (README: Quick start)"
+  return 0
 }
 
 init_remote_lane() { # LANE: say whether its directory is a git checkout on its host (cc-parallel clones nothing there)
@@ -5770,7 +5937,10 @@ cmd_help() {
   cat <<EOF
 cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktree, in tmux.
 
-  cc-parallel init --repo PATH [--lanes N | --names "a b c"]   config, kickoff templates, one worktree per lane
+  cc-parallel init                       set up step by step: checks tmux, git and claude, asks the repo, lanes and
+                                         model floor, writes the config and offers a read-only demo task
+  cc-parallel init --repo PATH [--lanes N | --names "a b c"] [--model-floor M] [--yes] [--demo]
+                                         the same without questions: config, kickoff templates, a worktree per lane
   cc-parallel up [--no-restore]          the tmux session ($SESSION) and the relay watcher; a lane window it has to
                                          recreate resumes that lane's last Claude Code session (RESTORE_SESSIONS)
   cc-parallel restore LANE               resume a lane's last Claude Code session (claude --resume) in this terminal

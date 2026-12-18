@@ -2,6 +2,28 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.44 (18 Dec 2026)
+
+Easy onboarding: from nothing to lanes running in about a minute.
+
+- **One-line installer.** `curl -fsSL https://raw.githubusercontent.com/tjag01/parallel/main/install.sh | sh` installs
+  `cc-parallel` into `~/.local/bin` from the release it pins (`PIN_VERSION`), and only after the download's SHA-256
+  matches `PIN_SHA256`. No sudo, no shell start-up file changed (it prints the PATH line if one is needed), and it
+  never replaces a `cc-parallel` it did not put there (a git checkout's link) without `--force`. Then it runs
+  `cc-parallel init` in your terminal. Options: `--no-init`, `--prefix`, `--version X --sha256 HEX`, `--force`,
+  `--uninstall`. POSIX sh, curl or wget, sha256sum, shasum or openssl. `tests/pin-installer.sh` repins it when a
+  release is cut.
+- **`cc-parallel init` asks.** With no arguments in a terminal (or `--wizard`) it checks bash, git, tmux 3+ and Claude
+  Code with this system's install command for anything missing, asks for the repo (offering `git init` and a first
+  commit, which worktrees need), the lane count and the model floor, asks before replacing an existing config (the old
+  one is kept as `config.bak-<time>`), and offers a read-only demo task: `parallel-demo.md` in `PROMPT_DIR`, started
+  with `up` and queued to the first lane in ground mode, which writes `PARALLEL-DEMO-REPORT.md`. New flags:
+  `--yes` (every default, no questions), `--model-floor M|none`, `--session NAME`, `--claude-bin PATH`, `--demo`,
+  `--no-demo`. A Claude Code installed in `~/.local/bin` or `~/.claude/local` but not on PATH is found and written
+  into the config. `init --repo PATH` without these flags works as before.
+- Tests: `tests/install-smoke.sh` (installer through `sh` from stdin, checksum refusal, other releases, foreign links,
+  uninstall; the wizard with typed answers, the demo launch), on Linux, macOS and WSL in CI.
+
 ## 0.2.43 (18 Dec 2026)
 
 Parallel from your phone. See [docs/PHONE.md](docs/PHONE.md).

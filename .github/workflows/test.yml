@@ -12,7 +12,9 @@ jobs:
       - name: Install tmux and shellcheck
         run: sudo apt-get update && sudo apt-get install -y tmux shellcheck
       - name: shellcheck
-        run: shellcheck -S warning bin/cc-parallel tests/*.sh
+        run: shellcheck -S warning bin/cc-parallel tests/*.sh install.sh
+      - name: the one-line installer and the init wizard
+        run: bash tests/install-smoke.sh
       - name: smoke test (stub claude)
         run: bash tests/smoke.sh
       - name: lanes on another machine (stand-in ssh)
@@ -44,6 +46,8 @@ jobs:
         run: brew install bash tmux
       - name: under macOS's own bash 3.2, cc-parallel hands over to Homebrew's bash
         run: /bin/bash bin/cc-parallel --version
+      - name: the one-line installer and the init wizard
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/install-smoke.sh
       - name: smoke test (stub claude)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/smoke.sh
       - name: lanes on another machine (stand-in ssh)
@@ -77,3 +81,6 @@ jobs:
       - name: agents smoke test inside WSL
         shell: wsl-bash {0}
         run: bash tests/agents-smoke.sh
+      - name: the one-line installer and the init wizard inside WSL
+        shell: wsl-bash {0}
+        run: bash tests/install-smoke.sh
