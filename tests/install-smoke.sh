@@ -79,8 +79,11 @@ check "--uninstall removes what it installed" bash -c "[ $rc = 0 ] && [ ! -e '$P
 ln -s "$CCP" "$P3/bin/cc-parallel"
 out="$(inst --prefix "$P3" --uninstall 2>&1)"; rc=$?
 check "--uninstall leaves a cc-parallel it did not install" bash -c "[ $rc != 0 ] && [ -L '$P3/bin/cc-parallel' ]"
-out="$(PATH="$P/bin:$PATH" inst --prefix "$P" --version 9.9.9 --sha256 "$mysum" 2>&1)"; rc=$?
+out="$(PATH="$P/bin:$PATH" inst --prefix "$P" --no-init --version 9.9.9 --sha256 "$mysum" 2>&1)"; rc=$?
 check "on PATH already: no PATH line" bash -c "[ $rc = 0 ] && ! grep -q 'not on your PATH' \"\$1\"" _ <(printf '%s' "$out")
+
+out="$(inst --prefix "$WORK/prefix4" --version 9.9.9 --sha256 "$mysum" 2>&1)"; rc=$?   # output captured: no one to ask
+check "without a terminal it does not start the wizard, and names the next step" bash -c "[ $rc = 0 ] && grep -q 'next: cc-parallel init' \"\$1\"" _ <(printf '%s' "$out")
 
 # --- The wizard. A stub claude records its arguments and stays up; tmux runs for real.
 cat >"$WORK/bin/claude" <<'EOF'

@@ -157,7 +157,7 @@ if [ -z "$onpath" ]; then
   say "  echo 'export PATH=\"$bindir:\$PATH\"' >> $rc"
 fi
 
-if [ -n "$no_init" ] || [ -n "$missing" ] || ! (exec </dev/tty) 2>/dev/null; then
+if [ -n "$no_init" ] || [ -n "$missing" ] || [ ! -t 1 ] || ! (exec </dev/tty) 2>/dev/null; then   # init asks: a person must be there
   say ""
   [ -n "$missing" ] && say "Install what is missing above, then set up your first repo:"
   say "next: cc-parallel init      (it asks a few questions and can start a demo task)"
