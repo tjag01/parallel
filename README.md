@@ -25,6 +25,19 @@ Lanes run Claude Code by default. A lane can run **OpenAI Codex CLI** or **Googl
 > Parallel is an independent project. It is not made, endorsed or supported by Anthropic. "Claude" and "Claude
 > Code" are Anthropic's trademarks.
 
+## Start in a minute
+
+```
+curl -fsSL https://raw.githubusercontent.com/tjag01/parallel/main/install.sh | sh
+```
+
+That installs `cc-parallel` into `~/.local/bin` (no sudo), from a pinned release whose SHA-256 it checks, and then
+runs `cc-parallel init`: it checks tmux, git and Claude Code and says how to install what is missing, asks for your
+repo, how many lanes and the weakest model any lane may run, writes the config, and offers a read-only demo task that
+looks around your repo and writes a short report. Then `cc-parallel wall` shows the lanes. Linux, macOS and Windows
+(inside WSL2). Want to read the script first? [install.sh](install.sh); the steps without it are under
+[Install](#install).
+
 ## What it does
 
 - **Lanes:** `cc-parallel init --lanes 8` creates one git worktree per lane. Use as many lanes as your machine and
@@ -72,6 +85,10 @@ Lanes run Claude Code by default. A lane can run **OpenAI Codex CLI** or **Googl
     on your own network. Lanes, hold, inbox, wake, plans and sprint metrics; never a prompt, a pane's screen or a
     token. With `DASH_CONTROLS=on` it gains token-gated buttons to pause a lane, hold all launches or lift a cap,
     which go to the relay as checked requests. See [docs/DASH.md](docs/DASH.md) and [docs/CONTROLS.md](docs/CONTROLS.md).
+  - Your phone (`NTFY_URL`): an [ntfy](https://ntfy.sh) notification when a lane stops, waits for you or hits its cap,
+    when launches are held, or when a review or a landing goes wrong; once each. With the dash's controls on, it has
+    buttons (pause, lift caps, release launches, let the next task start), each a one-use link through the relay. The
+    dash puts what needs you at the top, sized for a phone. See [docs/PHONE.md](docs/PHONE.md).
 - **Conflict radar:** once a minute the relay checks which files each lane has changed (its branch since `main`, plus
   uncommitted and untracked files). When two lanes have changed the same file, `status` lists the pair and the files,
   the wall shows `⇄ B` on each lane's title and counts the overlaps, `relay.log` records it, and the wake gets a
@@ -124,6 +141,13 @@ Lanes run Claude Code by default. A lane can run **OpenAI Codex CLI** or **Googl
 You need bash 4+, tmux 3+, git, and Claude Code installed and signed in (`claude` on your PATH). Parallel runs on
 Linux, on macOS and on Windows inside WSL2, and CI runs its tests on all three on every push.
 
+The quickest way is the one-line installer above. It downloads `bin/cc-parallel` from the release tag it pins,
+refuses it unless its SHA-256 matches, and links it into `~/.local/bin`. It changes no shell start-up file and never
+replaces a `cc-parallel` it did not install. Its options, after `| sh -s --`: `--no-init`, `--prefix DIR`,
+`--version X --sha256 HEX` (another release), `--force` and `--uninstall`.
+
+To follow `main` instead, or to hack on Parallel, use a git checkout as below.
+
 ### Linux
 
 Install tmux and git with your package manager (on Debian and Ubuntu, `sudo apt install tmux git`), then:
@@ -175,10 +199,14 @@ details, including reading task files from your Windows Downloads folder and a W
 
 ### Updating
 
-To update later: `git -C ~/parallel pull`. To pin a release instead of following `main`:
+Installed with the one-line installer: run it again (add `-s -- --no-init`), and it replaces the old version. A git
+checkout: `git -C ~/parallel pull`. To pin a release instead of following `main`:
 `git -C ~/parallel checkout v0.2.8`.
 
 ## Quick start
+
+`cc-parallel init` on its own walks you through the setup. To do it in one line instead (`--yes` takes every
+default without asking, `--model-floor opus` keeps every lane on Opus, `--demo` starts the demo task):
 
 ```
 cc-parallel init --repo ~/projects/myapp --lanes 6
@@ -335,6 +363,7 @@ change:
 | `BUDGET_TOKENS`, `BUDGET_USD`, `BUDGET_DAY_TOKENS`, `BUDGET_DAY_USD` | empty | Spend caps: a lane's current task, and the lane over any 24 h, in tokens (fresh input + cache writes + output) or estimated dollars (at `PRICE_<model>`). `NAME_<lane>` sets one lane's. A lane over a cap gets no launch or relay until `cc-parallel budget lift`, and the wake a `CAP` event. A plan's cap is a `budget tokens=... usd=...` line in its `plan.md`. See [docs/BUDGETS.md](docs/BUDGETS.md). |
 | `BUDGET_ACTION` | `hold` | `block`: a capped lane's hooks also refuse its tool calls, so its turn winds down. |
 | `DASH`, `DASH_BIND`, `DASH_PORT` | `off`, `127.0.0.1`, `8765` | `on`: the relay keeps a read-only web page of the wall and serves it (needs `python3`). Loopback by default; `DASH_BIND=0.0.0.0` opens it to your network behind a token (`cc-parallel dash url`). See [docs/DASH.md](docs/DASH.md). |
+| `NTFY_URL`, `NTFY_TOKEN_FILE`, `NTFY_EVENTS` | empty, empty, `stop waiting capped held hold review merge` | Notifications to your phone through ntfy, with one-use buttons when `DASH_CONTROLS=on` (needs `curl`). See [docs/PHONE.md](docs/PHONE.md). |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. A launch queued for a resumed session nobody has given work to replaces it with a fresh session. |
 | `AUTOSTART_POLL` | `30` | Seconds between two looks at `HOLD_FILE` while `autostart run` waits at boot ([docs/AUTOSTART.md](docs/AUTOSTART.md)). |
 | `HELD_WARN_MIN` | 15 | The relay logs one `WARN HELD` line for an inbox file it has held this many minutes. `0`: no warning. |
@@ -401,6 +430,15 @@ This runs an end-to-end check against a stub `claude` in a throwaway HOME and tm
 launch, send, the rejections, exit-then-launch, the hooks, `ON_CHANGE`, the hold file, the wake on lane events
 (with a stub `WAKE_CMD`), status, the walls and autostart (with stub `systemctl` and `launchctl`). Set `TMPDIR` to keep its files (and, when the path is short enough
 for a socket, its tmux sockets) out of `/tmp`.
+
+```
+bash tests/install-smoke.sh
+```
+
+This runs the one-line installer the way `curl | sh` does (the system's `sh`, from stdin) against a local stand-in
+for GitHub: the pinned release, the checksum refusal, another release, a `cc-parallel` it did not install, and
+uninstall. It also drives `cc-parallel init` with typed answers and runs its demo against a stub `claude`. It checks
+that `install.sh`'s pin matches `bin/cc-parallel` while their versions agree.
 
 ```
 bash tests/review-merge-smoke.sh

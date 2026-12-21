@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.45 (18 Dec 2026)
+## 0.2.45 (21 Dec 2026)
 
 Parallel picks each task's model. Off by default. See [docs/MODELS.md](docs/MODELS.md#auto-parallel-picks-the-model).
 
@@ -20,6 +20,50 @@ Parallel picks each task's model. Off by default. See [docs/MODELS.md](docs/MODE
 - `cc-parallel model FILE` shows the reading, the score and the record; launch lines, `doctor` and `plan new`'s prompt
   say it too; `queue` and issue tasks default to `auto` while it is on.
 - Tests: `tests/auto-model-smoke.sh` (22 checks); CI runs it on Linux and macOS.
+
+## 0.2.44 (18 Dec 2026)
+
+Easy onboarding: from nothing to lanes running in about a minute.
+
+- **One-line installer.** `curl -fsSL https://raw.githubusercontent.com/tjag01/parallel/main/install.sh | sh` installs
+  `cc-parallel` into `~/.local/bin` from the release it pins (`PIN_VERSION`), and only after the download's SHA-256
+  matches `PIN_SHA256`. No sudo, no shell start-up file changed (it prints the PATH line if one is needed), and it
+  never replaces a `cc-parallel` it did not put there (a git checkout's link) without `--force`. Then it runs
+  `cc-parallel init` in your terminal. Options: `--no-init`, `--prefix`, `--version X --sha256 HEX`, `--force`,
+  `--uninstall`. POSIX sh, curl or wget, sha256sum, shasum or openssl. `tests/pin-installer.sh` repins it when a
+  release is cut.
+- **`cc-parallel init` asks.** With no arguments in a terminal (or `--wizard`) it checks bash, git, tmux 3+ and Claude
+  Code with this system's install command for anything missing, asks for the repo (offering `git init` and a first
+  commit, which worktrees need), the lane count and the model floor, asks before replacing an existing config (the old
+  one is kept as `config.bak-<time>`), and offers a read-only demo task: `parallel-demo.md` in `PROMPT_DIR`, started
+  with `up` and queued to the first lane in ground mode, which writes `PARALLEL-DEMO-REPORT.md`. New flags:
+  `--yes` (every default, no questions), `--model-floor M|none`, `--session NAME`, `--claude-bin PATH`, `--demo`,
+  `--no-demo`. A Claude Code installed in `~/.local/bin` or `~/.claude/local` but not on PATH is found and written
+  into the config. `init --repo PATH` without these flags works as before.
+- Tests: `tests/install-smoke.sh` (installer through `sh` from stdin, checksum refusal, other releases, foreign links,
+  uninstall; the wizard with typed answers, the demo launch), on Linux, macOS and WSL in CI.
+
+## 0.2.43 (18 Dec 2026)
+
+Parallel from your phone. See [docs/PHONE.md](docs/PHONE.md).
+
+- **The dash on a phone.** A **Needs you** box at the top: lanes stopped, waiting for you, capped, paused or held at
+  their gate, and holds on launches, each with its button when `DASH_CONTROLS=on`. A sticky header, one column of
+  lanes, 44 px buttons on touch screens, room for the notch and the badge, a theme colour, add-to-home-screen.
+- **ntfy notifications.** `NTFY_URL` (and `NTFY_TOKEN_FILE`): the relay sends what needs you (`NTFY_EVENTS`: stop,
+  waiting for two minutes, capped, a launch held `NTFY_HELD_MIN`, a hand hold, review changes or errors, merge
+  conflicts or failures; also merged, approved, machine, paused, gate). Once each, kept across relay restarts, at most
+  four a poll. The token goes in a private header file, never on a command line or in the log; the log names the host,
+  never the topic. Needs `curl`.
+- **Buttons on a notification.** With `DASH_CONTROLS=on` and a dash the phone reaches (`DASH_BIND`, or
+  `NTFY_DASH_URL` for a tunnel): Pause, Lift caps, Release launches, Let next task start. Each is a one-use link,
+  `<dash>/act/<144 random bits>`, good for `NTFY_ACTION_TTL` (an hour); the dash's server claims it, checks it like a
+  dash button and writes the same request for the relay. The dash token never goes to ntfy. A second tap, a late one
+  or a made-up one gets `410`. `cc-parallel ntfy [test | revoke]`; `status` and `doctor` lines.
+- **A sixth control, `ungate`.** "Let next task start" on the dash and in notifications: what
+  `cc-parallel review release LANE` does.
+- A notification ntfy could not take is sent again once the server answers (after a minute), not dropped.
+- Tests: `tests/phone-smoke.sh` (40 checks); CI runs it on Linux and macOS.
 
 ## 0.2.42 (18 Dec 2026)
 

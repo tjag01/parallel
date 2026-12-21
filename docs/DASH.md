@@ -2,7 +2,11 @@
 
 `DASH="on"` in the config gives you the wall in a browser: every lane's state, task and time on it, then the relay,
 the machine hold, what waits in the inbox and why, recent rejects, the wake, running plans and the sprint metrics.
-It is the same picture as `cc-parallel status`, laid out for a phone, in light or dark as the phone is set.
+It is the same picture as `cc-parallel status`, laid out for a phone, in light or dark as the phone is set. At the
+top, **Needs you** lists every lane that is stopped, waiting for you, capped, paused or held at its gate, and any hold
+on launches, each with its button when the controls are on. On a phone the header stays in view, lanes are one
+column, buttons are thumb-sized and the page keeps clear of the notch. To have your phone told when something needs
+you, with buttons in the notification, see [PHONE.md](PHONE.md).
 Bottom-left it carries the status bar's `PARALLEL v<version>` badge: the running relay's version, red with
 `installed vX: restart relay` when that is not the installed one.
 
