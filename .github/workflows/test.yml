@@ -35,6 +35,8 @@ jobs:
         run: bash tests/phone-smoke.sh
       - name: the auto model pick
         run: bash tests/auto-model-smoke.sh
+      - name: disk cleanup never removes a cache in use
+        run: bash tests/gc-smoke.sh
       - name: smoke test with BSD-style tools (a GNU-only flag fails here before it reaches a Mac)
         run: bash tests/bsd-smoke.sh
 
@@ -70,6 +72,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/phone-smoke.sh
       - name: the auto model pick
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/auto-model-smoke.sh
+      - name: disk cleanup never removes a cache in use
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/gc-smoke.sh
 
   windows-wsl:
     runs-on: windows-latest

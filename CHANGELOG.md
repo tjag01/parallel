@@ -2,6 +2,22 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.46 (21 Dec 2026)
+
+Disk cleanup (`gc`) no longer removes a build cache that is in use. On 21 Dec it removed CloudOS lane J's 111 GB
+`target/debug` while J's tests ran from it: the "used in the last N minutes" check read file times only two folders
+deep, and a test run reads its binaries without changing any file.
+
+- **A working lane's caches stay.** While a lane is working (or starting), gc keeps every cache under it.
+- **A cache a process holds stays.** Any process with its working directory, an open file, its running program or a
+  mapped library inside the cache keeps it (`/proc` on Linux, `lsof` on macOS; when neither can tell, it is kept).
+- **Newest file at any depth.** The age check looks at every file, not the top two levels (cargo writes into
+  `deps/`, `build/<crate>/out/` and `incremental/<crate>/<session>/`).
+- **Checked again just before removing,** then renamed away in one step before the slow `rm`, so a build that starts
+  meanwhile begins beside it instead of losing files mid-run. A rename an earlier gc could not finish removing is
+  finished on the next run. `gc` logs why it kept each cache.
+- Tests: `tests/gc-smoke.sh` (14 checks; 8 fail on 0.2.45); CI runs it on Linux and macOS, and under BSD-style tools.
+
 ## 0.2.45 (21 Dec 2026)
 
 Parallel picks each task's model. Off by default. See [docs/MODELS.md](docs/MODELS.md#auto-parallel-picks-the-model).

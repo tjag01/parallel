@@ -69,4 +69,7 @@ exec "$R" "$@"'
 shim wc wc '"$R" "$@" | awk "{ printf \"%8d\", \$1; for (i = 2; i <= NF; i++) printf \" %s\", \$i; printf \"\\n\" }"'
 
 echo "bsd-smoke: tools in $SHIM"
-PATH="$SHIM" "$SHIM/bash" "$ROOT/tests/smoke.sh"
+rc=0
+PATH="$SHIM" "$SHIM/bash" "$ROOT/tests/smoke.sh" || rc=1
+PATH="$SHIM" "$SHIM/bash" "$ROOT/tests/gc-smoke.sh" || rc=1
+exit "$rc"

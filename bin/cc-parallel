@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.45"
+VERSION="0.2.46"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -111,7 +111,7 @@ ON_CHANGE=""                       # run when a lane turns idle or waiting; gets
 POLL=10                            # relay poll, seconds
 GC_GLOBS=""                        # build caches the relay may remove, as globs under each lane dir, e.g. "target/*-scratch/clone/target"
 GC_MIN_FREE_GB=100                 # the relay collects when the lanes' disk has less free than this (and after any lane says done)
-GC_MIN_AGE_MIN=60                  # never remove a cache touched in the last N minutes
+GC_MIN_AGE_MIN=60                  # never remove a cache with any file changed in the last N minutes (nor one a working lane or a process uses)
 AUTO_UPDATE="restart"              # restart: the relay restarts itself, between two polls, when the installed cc-parallel is a
                                    # newer version than the one it runs. pull: also fetch this checkout's upstream every
                                    # AUTO_UPDATE_EVERY s and fast-forward to a newer version first. off: neither (docs/UPDATE.md)
@@ -5788,8 +5788,13 @@ cmd_wake_test() { # one TEST event and one batch now, in the foreground
 # ---------------------------------------------------------------------------------------------------------------
 # gc: remove old build caches (GC_GLOBS under each lane) so disks do not fill. Only directories that match a glob,
 # sit inside their lane, are not the lane's own top-level target/, are not the lane's current task (its code from
-# status/<lane>.code appears nowhere in the path), and were not touched for GC_MIN_AGE_MIN minutes. Everything else is
-# left. Each removal is logged with its size. --dry-run lists, removes nothing.
+# status/<lane>.code appears nowhere in the path), whose lane is not working, that no file anywhere inside was changed
+# in for GC_MIN_AGE_MIN minutes, and that no process holds (a working directory, an open file, a running program or a
+# mapped library inside it). Everything else is left, and when gc cannot tell whether a process holds a cache it keeps
+# it. A cache is renamed away before it is removed, so a build started meanwhile begins afresh beside it instead of
+# losing files mid-run. Each removal is logged with its size. --dry-run lists, removes nothing.
+# (0.2.46: lane J's 111 GB target/debug went while its tests ran from it; the old check read only two levels of
+# mtimes, and a test run reads its binaries without changing a file.)
 # ---------------------------------------------------------------------------------------------------------------
 # is_task_path REL CODE: does a path under a lane name the task CODE as a whole name? Only the part below the lane dir is
 # read (a temp dir's random name must not match), and only whole names count (task Q2 must not keep q21-scratch).
@@ -5798,10 +5803,34 @@ is_task_path() {
   code="${code//./\\.}"
   [[ "$rel" =~ (^|[^a-z0-9])${code}([^a-z0-9]|$) ]]
 }
+gc_lane_busy() { # LANE -> 0 (and its state word on stdout) while the lane is on a turn: its caches are in use then
+  local st; st="$(lane_state "$1")"
+  case "$st" in working|starting) printf '%s' "$st"; return 0 ;; esac
+  return 1
+}
+gc_held() { # DIR -> 0 (and why on stdout) when a process holds something under DIR, or when that cannot be told
+  local dir="$1" pat hit pids
+  if [ -r /proc/self/maps ] && [ -L /proc/self/cwd ]; then
+    # Linux: every process's working and root directory, its program and its open files (links in /proc), then the
+    # files it maps (a running test binary's libraries). find -lname, not -printf, so BSD-style tools pass too.
+    pat="$dir"; pat="${pat//\\/\\\\}"; pat="${pat//\*/\\*}"; pat="${pat//\?/\\?}"; pat="${pat//\[/\\[}"
+    hit="$(find /proc/[0-9]*/cwd /proc/[0-9]*/root /proc/[0-9]*/exe /proc/[0-9]*/fd/ -maxdepth 1 \
+           \( -lname "$pat" -o -lname "$pat/*" \) -print -quit 2>/dev/null)"
+    [ -n "$hit" ] || hit="$(grep -s -l -F -- "$dir/" /proc/[0-9]*/maps | head -n 1)"
+    if [ -n "$hit" ]; then hit="${hit#/proc/}"; printf 'pid %s has %s' "${hit%%/*}" "$(readlink "/proc/$hit" 2>/dev/null || echo 'a file mapped')"; return 0; fi
+    return 1
+  fi
+  if command -v lsof >/dev/null 2>&1; then   # macOS and BSD: lsof walks the tree (slower, but gc is rare)
+    pids="$(lsof -t +D "$dir" 2>/dev/null | head -n 3 | tr '\n' ' ')"
+    [ -n "$pids" ] && { printf 'pid %sholds files in it' "$pids"; return 0; }
+    return 1
+  fi
+  printf 'cannot tell whether a process uses it (no /proc, no lsof)'; return 0
+}
 cmd_gc() {
   local dry=0; [ "${1:-}" = --dry-run ] && dry=1
   [ -n "$GC_GLOBS" ] || { echo "gc: GC_GLOBS is empty; nothing is collected (set it in $CONF)"; return 0; }
-  local l d g p real code sz n=0 freed=0
+  local l d g p real code sz why gone n=0 freed=0
   for l in $LANES; do
     is_remote "$l" && { echo "gc: skip lane $l (on $(lane_host "$l"): run gc there)"; continue; }
     d="$(lane_dir "$l")"; [ -d "$d" ] || continue
@@ -5813,11 +5842,26 @@ cmd_gc() {
         real="$(abs_dir "$p")" || continue
         case "$real" in "$d"/*) ;; *) echo "gc: skip $p (outside lane $l)"; continue ;; esac
         [ "$real" = "$d/target" ] && { echo "gc: skip $p (the lane's own target)"; continue; }
+        if [ "$dry" = 0 ]; then   # a cache an earlier gc renamed away but could not finish removing (relay restarted mid-rm)
+          for gone in "$(dirname -- "$real")"/.cc-parallel-gc.*; do
+            [ -d "$gone" ] && [ ! -L "$gone" ] || continue
+            rm -rf -- "$gone" && echo "gc: finished removing $gone (left by an earlier gc)"
+          done
+        fi
         if [ -n "$code" ] && is_task_path "${real#"$d"/}" "$code"; then echo "gc: keep $p (lane $l's current task $code)"; continue; fi
-        if [ -n "$(find "$p" -maxdepth 2 -mmin "-$GC_MIN_AGE_MIN" -print 2>/dev/null | head -n 1)" ]; then echo "gc: keep $p (used in the last $GC_MIN_AGE_MIN min)"; continue; fi
+        if why="$(gc_lane_busy "$l")"; then echo "gc: keep $p (lane $l is $why)"; continue; fi
+        # Any file at any depth: a build writes deep (target/debug/deps, incremental/...), not at the top.
+        if [ -n "$(find "$real" -mmin "-$GC_MIN_AGE_MIN" -print -quit 2>/dev/null)" ]; then echo "gc: keep $p (used in the last $GC_MIN_AGE_MIN min)"; continue; fi
+        if why="$(gc_held "$real")"; then echo "gc: keep $p (in use: $why)"; continue; fi
         sz="$(du -sk -- "$real" 2>/dev/null | cut -f1)"; sz="${sz:-0}"
         if [ "$dry" = 1 ]; then echo "gc: would remove $p ($((sz / 1048576)) GB)"; n=$((n + 1)); freed=$((freed + sz)); continue; fi
-        if rm -rf -- "$real"; then echo "gc: removed $p ($((sz / 1048576)) GB)"; n=$((n + 1)); freed=$((freed + sz)); fi
+        # du can take a while on a big cache: look again, then rename it away in one step before the slow rm.
+        if why="$(gc_lane_busy "$l")"; then echo "gc: keep $p (lane $l is $why)"; continue; fi
+        if why="$(gc_held "$real")"; then echo "gc: keep $p (in use: $why)"; continue; fi
+        gone="$(dirname -- "$real")/.cc-parallel-gc.$$.$(basename -- "$real")"
+        mv -- "$real" "$gone" 2>/dev/null || { echo "gc: keep $p (could not rename it away)"; continue; }
+        if rm -rf -- "$gone"; then echo "gc: removed $p ($((sz / 1048576)) GB)"; n=$((n + 1)); freed=$((freed + sz))
+        else echo "gc: could not remove all of $gone"; fi
       done
     done
   done
