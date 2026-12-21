@@ -75,3 +75,60 @@ by tag and model (MODEL_TAGS picks the model; tokens per done: fresh input + cac
 
 `best`, for a tag that two or more models ran, is the one with the highest landing rate, then the fewest output
 tokens per landed task. Untagged tasks are left out of this table; the `by model:` line above it counts every task.
+
+## Auto: Parallel picks the model
+
+```bash
+MODEL_AUTO="on"
+```
+
+With `MODEL_AUTO` on, a launch whose model is `auto` and whose task no `MODEL_TAGS` pair maps reads the task file and
+picks the model itself. A tag mapped to `auto` (`MODEL_TAGS="proof=auto"`) does the same even with `MODEL_AUTO` off. A
+named model, and a tag mapped to a model, still win. While `MODEL_AUTO` is on, `queue`'s default model is `auto`, and
+so is an issue task's.
+
+**The reading.** Each task gets a score from what it says:
+
+| What | Score |
+|---|---|
+| each word of `MODEL_AUTO_HEAVY_WORDS` it uses (refactor, migration, proof, kani, invariant, concurrency, race, security, unsafe, parser, kernel, performance...), at most two | +2 |
+| each word of `MODEL_AUTO_LIGHT_WORDS` (docs, readme, typo, changelog, wording, rename, lint, format, bump), at most two | -1 |
+| at least `MODEL_AUTO_BIG` (800) words long / at most `MODEL_AUTO_SMALL` (150) | +2 / -1 |
+| names at least `MODEL_AUTO_MANY_FILES` (6) files / one or two | +2 / -1 |
+
+Files are those of its `**Files:**` line and the paths it names (`src/api.rs`, `README.md`); a path's own words don't
+count as the task's. Words match with common endings (refactoring, proofs, races). A score of 2 or more is **heavy**,
+-2 or less **light**, anything else **medium**, and each kind has a model:
+
+```bash
+MODEL_AUTO_LIGHT=""    # empty: the weakest of MODELS (by MODEL_RANK)
+MODEL_AUTO_MEDIUM=""   # empty: DEFAULT_MODEL
+MODEL_AUTO_HEAVY=""    # empty: the strongest of MODELS
+```
+
+**The record.** The task is counted in `sprints.log` under its tag, or `auto.light`, `auto.medium` or `auto.heavy`
+when it has none, so `status`'s "by tag and model" table shows how each model did on each kind. Before it launches,
+auto looks at that record for the last `MODEL_AUTO_DAYS` (empty: `METRICS_DAYS`) days:
+
+- **Up.** When the kind's model has run at least `MODEL_AUTO_MIN_RUNS` (3) such tasks and landed (`done`) under
+  `MODEL_AUTO_MIN_RATE` (80%) of them, the next stronger model whose record isn't as poor runs instead.
+- **Down.** Otherwise, the cheapest model that has run at least 3 such tasks, landed at least 80% of them, and landed
+  them at least as well as the kind's model, runs instead. A model below `MODEL_FLOOR` is never a step down.
+
+`MODEL_AUTO_LEARN="up"` allows only the first, `off` neither.
+
+**The floor.** Auto never picks below `MODEL_FLOOR`: a kind whose model ranks below it runs the floor model, even with
+`MODEL_FLOOR_ACTION="refuse"` (refuse still applies to a model named by hand or by a tag). With an Opus floor, auto
+chooses between Opus and anything stronger in `MODELS`, and the record still builds under each kind.
+
+**Why.** `cc-parallel model FILE` shows the reading and the record:
+
+```
+$ cc-parallel model t2.md
+opus (auto heavy: refactor, prove, invariant, 23 words, 6 files; opus landed 3/3 of auto.heavy, down from fable) · tags: none · counted under: auto.heavy
+  read: 23 words, 6 file(s) named, heavy words: refactor prove invariant, light words: -, size: short many-files -> score 5: heavy -> fable
+  record (auto.heavy, last 30 days): fable 1/3 done, opus 3/3 done -> down to opus
+  (light at most -2 <= medium < 2 <= heavy; MODEL_AUTO_LEARN on: needs 3 runs, 80% landed)
+```
+
+The lane's launch line carries the first part, and `cc-parallel doctor` names each kind's model under the floor.

@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.44"
+VERSION="0.2.45"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -79,6 +79,24 @@ MODEL_RANK="haiku sonnet opus fable"   # models from weakest to strongest, for M
 MODEL_FLOOR=""                     # e.g. "opus": no lane, restore or plan round runs a model ranked below it (a model
                                    # MODEL_RANK does not name counts as below). Empty: no floor
 MODEL_FLOOR_ACTION="raise"         # raise: run MODEL_FLOOR instead, and say so; refuse: launch nothing (the relay rejects it)
+# Auto model (docs/MODELS.md). MODEL_AUTO=on: an auto launch that no tag maps reads the task (its length, the files
+# it names, its words), calls it light, medium or heavy, and runs that kind's model; then sprints.log's record for that
+# kind (its tag, or auto.<kind> when untagged) may move it down to a cheaper model that has kept landing such tasks, or
+# up from one that hasn't. A tag mapped to "auto" in MODEL_TAGS ("proof=auto") does the same even with MODEL_AUTO off.
+# MODEL_FLOOR still holds. `cc-parallel model FILE` shows the reading and the record.
+MODEL_AUTO="off"                   # on: untagged tasks (and tags MODEL_TAGS doesn't map) are picked by MODEL_AUTO
+MODEL_AUTO_LIGHT=""                # the light kind's model; empty: the weakest of MODELS (by MODEL_RANK)
+MODEL_AUTO_MEDIUM=""               # empty: DEFAULT_MODEL
+MODEL_AUTO_HEAVY=""                # empty: the strongest of MODELS
+MODEL_AUTO_HEAVY_WORDS="refactor rewrite redesign architecture migrate migration proof prove kani verify verified formal invariant invariants concurrency concurrent race deadlock security crypto unsafe parser compiler scheduler kernel performance"
+MODEL_AUTO_LIGHT_WORDS="docs doc readme typo typos changelog wording rename lint format bump"
+MODEL_AUTO_SMALL=150               # a task of at most this many words reads lighter
+MODEL_AUTO_BIG=800                 # ... of at least this many, heavier
+MODEL_AUTO_MANY_FILES=6            # a task naming this many files or more reads heavier; one or two, lighter
+MODEL_AUTO_LEARN="on"              # on: the record may move the pick down or up; up: only up; off: the reading alone
+MODEL_AUTO_MIN_RUNS=3              # tasks of a kind a model must have run before its record counts
+MODEL_AUTO_MIN_RATE=80             # % of them landed (done) for its record to count as good
+MODEL_AUTO_DAYS=""                 # how far back the record goes; empty: METRICS_DAYS
 DEFAULT_MODE="task"                # task | sprint | ground | resume (templates in $CONF_DIR/kickoff/)
 CLAUDE_BIN="claude"                # the Claude Code command
 CLAUDE_FLAGS=""                    # extra flags for every launch, e.g. "--dangerously-skip-permissions" (read the README first)
@@ -856,6 +874,7 @@ MODELS="$MODELS"
 DEFAULT_MODEL="$DEFAULT_MODEL"
 # MODEL_TAGS="docs=sonnet tests=sonnet"   # a task's "**Tags:**" line picks its model (docs/MODELS.md)
 $floorline
+# MODEL_AUTO="on"                         # untagged tasks: Parallel reads each one and picks its model (never below MODEL_FLOOR)
 DEFAULT_MODE="$DEFAULT_MODE"
 $([ -n "$cbin_set" ] && printf 'CLAUDE_BIN=%q\n' "$CLAUDE_BIN")
 CLAUDE_FLAGS=""
@@ -1067,11 +1086,107 @@ floor_refuses() { [ "${MODEL_FLOOR_ACTION,,}" = refuse ]; }
 floored() { # model -> the model to run under MODEL_FLOOR (stdout); 1 when the floor refuses it
   if below_floor "$1"; then floor_refuses && return 1; printf '%s' "$MODEL_FLOOR"; else printf '%s' "$1"; fi
 }
+# Auto model. auto_pick FILE KEY reads the task and sets AUTO_KIND (light|medium|heavy), AUTO_MODEL, AUTO_WHY (short,
+# for the launch line) and AUTO_DETAIL (the reading and the record, for `cc-parallel model`). KEY is what the record is
+# looked up under: the task's tag, or - for auto.<kind>. Only models MODEL_RANK names take part in the record.
+auto_on() { case "${MODEL_AUTO,,}" in on|1|true|yes) true ;; *) false ;; esac; }
+ranked_models() { # MODELS in MODEL_RANK order, weakest first (those MODEL_RANK does not name are left out)
+  local r m o=""; for r in $MODEL_RANK; do for m in $MODELS; do [ "$m" = "$r" ] && o="$o $m"; done; done; printf '%s' "${o# }"; }
+auto_kind_model() { # kind -> its model: MODEL_AUTO_<KIND>, else weakest / DEFAULT_MODEL / strongest of MODELS
+  local rm; rm="$(ranked_models)"
+  case "$1" in
+    light) printf '%s' "${MODEL_AUTO_LIGHT:-${rm%% *}}" ;;
+    heavy) printf '%s' "${MODEL_AUTO_HEAVY:-${rm##* }}" ;;
+    *) printf '%s' "${MODEL_AUTO_MEDIUM:-$DEFAULT_MODEL}" ;;
+  esac
+}
+auto_read() { # task file -> "<kind> <score> <words> <files> <heavy words,> <light words,> <notes,>"
+  local claims; claims="$(task_files "$1")"
+  head -c 65536 -- "$1" 2>/dev/null | awk -v hw="$MODEL_AUTO_HEAVY_WORDS" -v lw="$MODEL_AUTO_LIGHT_WORDS" -v claims="$claims" \
+      -v small="$MODEL_AUTO_SMALL" -v big="$MODEL_AUTO_BIG" -v many="$MODEL_AUTO_MANY_FILES" '
+    BEGIN { n = split(hw, a, /[ \t]+/); for (i = 1; i <= n; i++) if (a[i] != "") H[a[i]] = 1
+            n = split(lw, a, /[ \t]+/); for (i = 1; i <= n; i++) if (a[i] != "") L[a[i]] = 1
+            n = split(claims, a, ","); for (i = 1; i <= n; i++) if (a[i] != "") F[a[i]] = 1
+            ext = "^(md|sh|bash|py|rs|ts|tsx|js|jsx|go|c|h|cc|cpp|hpp|java|kt|swift|rb|php|toml|json|ya?ml|html|css|scss|sql|lua|zig|nix|txt)$" }
+    { sub(/\r$/, "")
+      nw = split($0, w, /[ \t]+/)
+      for (i = 1; i <= nw; i++) {
+        t = w[i]; if (t == "") continue; words++
+        p = t; sub(/^[[`*"(<]+/, "", p); sub(/[])`*",.:;!?>]+$/, "", p)
+        if (p !~ /:\/\// && p ~ /^[A-Za-z0-9_.\/*-]+$/ && p ~ /[A-Za-z]/ && (p ~ /[A-Za-z0-9_*-]\/[A-Za-z0-9_.*]/ || (match(p, /\.[A-Za-z0-9]+$/) && substr(p, RSTART + 1) ~ ext && RSTART > 1)))
+          { sub(/^\.\//, "", p); F[p] = 1; continue }   # a path names a file; its words are not the task'"'"'s
+        k = tolower(t); gsub(/[^a-z0-9]+/, " ", k); m = split(k, ks, " ")
+        for (j = 1; j <= m; j++) { x = ks[j]; if (x == "") continue
+          for (s = 0; s < 5; s++) {   # the word, or the word less a common ending: refactoring, proofs, races
+            y = x; if (s == 1) sub(/s$/, "", y); else if (s == 2) sub(/es$/, "", y); else if (s == 3) sub(/ing$/, "", y); else if (s == 4) sub(/ed$/, "", y)
+            if (s > 0 && y == x) continue
+            if (y in H) { if (!(y in hh)) { hh[y] = 1; nh++; hs = hs (hs == "" ? "" : ",") y }; break }
+            if (y in L) { if (!(y in ll)) { ll[y] = 1; nl++; ls = ls (ls == "" ? "" : ",") y }; break } } } } }
+    END { sc = 0
+          nf = 0; for (x in F) nf++
+          sc += 2 * (nh > 2 ? 2 : nh); sc -= (nl > 2 ? 2 : nl); nt = ""
+          if (words + 0 >= big + 0) { sc += 2; nt = nt ",long" } else if (words + 0 <= small + 0) { sc -= 1; nt = nt ",short" }
+          if (nf >= many + 0) { sc += 2; nt = nt ",many-files" } else if (nf >= 1 && nf <= 2) { sc -= 1; nt = nt ",few-files" }
+          kind = (sc >= 2) ? "heavy" : (sc <= -2) ? "light" : "medium"
+          printf "%s %d %d %d %s %s %s\n", kind, sc, words + 0, nf, (hs == "" ? "-" : hs), (ls == "" ? "-" : ls), (nt == "" ? "-" : substr(nt, 2)) }'
+}
+auto_record() { # key -> "model ran done" lines from sprints.log within MODEL_AUTO_DAYS (METRICS_DAYS)
+  [ -f "$STATUS/sprints.log" ] || return 0
+  local days="${MODEL_AUTO_DAYS:-$METRICS_DAYS}" cut; cut=$(( $(date +%s) - ${days:-30} * 86400 ))
+  awk -v k="$1" -v c="$cut" '$1 >= c && NF >= 12 && $12 == k { n[$4]++; if ($6 == "done") d[$4]++ }
+    END { for (m in n) print m, n[m], d[m] + 0 }' "$STATUS/sprints.log"
+}
+auto_pick() {
+  local kind sc words nf hs ls nt key base m rec r d bad x learn rm up="" down=""
+  read -r kind sc words nf hs ls nt <<<"$(auto_read "$1")"
+  key="$2"; [ "$key" = - ] && key="auto.$kind"
+  base="$(auto_kind_model "$kind")"; local fl=""
+  below_floor "$base" && { fl="$base"; base="$MODEL_FLOOR"; }   # auto never picks below the floor, raise or refuse
+  m="$base"; rec="$(auto_record "$key")"; learn="${MODEL_AUTO_LEARN,,}"
+  case "$learn" in up|off) ;; *) learn=on ;; esac
+  rm="$(ranked_models)"
+  _ar() { r=0; d=0; read -r _ r d < <(grep "^$1 " <<<"$rec") || true; r="${r:-0}"; d="${d:-0}"; }   # model -> r (ran) d (done)
+  _good() { _ar "$1"; [ "$r" -ge "$MODEL_AUTO_MIN_RUNS" ] && [ $(( 100 * d )) -ge $(( MODEL_AUTO_MIN_RATE * r )) ]; }
+  _poor() { _ar "$1"; [ "$r" -ge "$MODEL_AUTO_MIN_RUNS" ] && [ $(( 100 * d )) -lt $(( MODEL_AUTO_MIN_RATE * r )) ]; }
+  if [ "$learn" != off ] && [ -n "$rec" ]; then
+    if _poor "$base"; then   # the kind's model keeps missing: the next stronger one whose record isn't as poor
+      bad="$r $d"; local past=""
+      for x in $rm; do [ "$x" = "$base" ] && { past=1; continue; }; [ -n "$past" ] || continue; _poor "$x" && continue; m="$x"; break; done
+      [ "$m" = "$base" ] || up="${bad#* }/${bad% *}"
+    fi
+    if [ -z "$up" ] && [ "$learn" = on ]; then   # a cheaper model that keeps landing this kind (at least as well as the kind's model)
+      local br=0 bd=0; _ar "$base"; br="$r"; bd="$d"
+      for x in $rm; do [ "$x" = "$base" ] && break
+        below_floor "$x" && continue; _good "$x" || continue
+        [ "$br" -ge "$MODEL_AUTO_MIN_RUNS" ] && [ $(( d * br )) -lt $(( bd * r )) ] && continue
+        m="$x"; down="$d/$r"; break; done
+    fi
+  fi
+  AUTO_KIND="$kind"; AUTO_MODEL="$m"
+  local why="auto $kind" bits=""
+  [ "$hs" = - ] || bits="$bits, ${hs//,/, }"; [ "$ls" = - ] || bits="$bits, ${ls//,/, }"
+  bits="$bits, $(num_str "$words") words"; [ "$nf" -gt 0 ] && bits="$bits, $nf file$([ "$nf" = 1 ] || echo s)"
+  why="$why: ${bits#, }"
+  [ -n "$fl" ] && why="$why; $fl raised to MODEL_FLOOR"
+  [ -n "$up" ] && why="$why; $base landed $up of $key, up to $m"
+  [ -n "$down" ] && why="$why; $m landed $down of $key, down from $base"
+  AUTO_WHY="$why"
+  local recs="none yet"; [ -n "$rec" ] && recs="$(sort <<<"$rec" | awk '{ printf "%s%s %d/%d done", (NR > 1 ? ", " : ""), $1, $3, $2 }')"
+  AUTO_DETAIL="  read: $words words, $nf file(s) named, heavy words: ${hs//,/ }, light words: ${ls//,/ }, size: ${nt//,/ } -> score $sc: $kind -> ${fl:+$fl, raised to MODEL_FLOOR }$base
+  record ($key, last ${MODEL_AUTO_DAYS:-$METRICS_DAYS} days): $recs -> $(if [ -n "$up" ]; then echo "up to $m"; elif [ -n "$down" ]; then echo "down to $m"; elif [ "$learn" = off ]; then echo "not used (MODEL_AUTO_LEARN off)"; else echo "keeps $base"; fi)
+  (light at most -2 <= medium < 2 <= heavy; MODEL_AUTO_LEARN $learn: needs $MODEL_AUTO_MIN_RUNS runs, $MODEL_AUTO_MIN_RATE% landed)"
+}
 pick_model() {
   local want="${2:-auto}" tags t m=""
-  PICK_TAG="-"; PICK_WHY=""; tags="$(task_tags "$1")"
+  PICK_TAG="-"; PICK_WHY=""; AUTO_DETAIL=""; tags="$(task_tags "$1")"
   if [ "$want" = auto ]; then
     for t in $tags; do m="$(tag_model "$t")"; [ -n "$m" ] && { PICK_TAG="$t"; PICK_WHY="tag $t"; break; }; done
+    [ -n "$m" ] || { [ "$PICK_TAG" = - ] && [ -n "$tags" ] && PICK_TAG="${tags%% *}"; }
+    if [ "$m" = auto ] || { [ -z "$m" ] && auto_on; }; then
+      auto_pick "$1" "$PICK_TAG"; m="$AUTO_MODEL"
+      [ "$PICK_TAG" = - ] && PICK_TAG="auto.$AUTO_KIND"
+      PICK_WHY="${PICK_WHY:+$PICK_WHY; }$AUTO_WHY"
+    fi
     [ -n "$m" ] || { m="$DEFAULT_MODEL"; PICK_WHY="DEFAULT_MODEL"; }
   else m="$want"; PICK_WHY="named"; fi
   [ "$PICK_TAG" = - ] && [ -n "$tags" ] && PICK_TAG="${tags%% *}"
@@ -2070,7 +2185,7 @@ status_tags() { # cut epoch: each tag's tasks by the model that ran them, so a c
   # The best choice for a tag: the highest landing rate, then the fewest output tokens per landed task (two or more models).
   local best; best="$(awk '{ if (!($1 in br) || $6 > br[$1] || ($6 == br[$1] && $10 != "-" && (bo[$1] == "-" || $10 + 0 < bo[$1] + 0))) { br[$1] = $6; bo[$1] = $10; bm[$1] = $2 }; m[$1]++ }
     END { for (g in m) if (m[g] > 1) print g, bm[g] }' <<<"$rows")"
-  echo "by tag and model (MODEL_TAGS picks the model; tokens per done: fresh input + cache writes / cache reads / output)"
+  echo "by tag and model (MODEL_TAGS picks the model; auto.<kind>: untagged tasks MODEL_AUTO read; tokens per done: fresh input + cache writes / cache reads / output)"
   printf '  %-14s %-8s %4s %4s %4s %5s  %-9s %-20s\n' TAG MODEL RAN DONE STOP RATE "AVG DONE" "TOKENS PER DONE"
   local g m n d sp rt ti tin tr tu avg tok mark
   while read -r g m n d sp rt ti tin tr tu; do
@@ -2559,7 +2674,7 @@ plan_model_ok() { # PLAN_MODEL under MODEL_FLOOR: raised (and said) or refused
 }
 plan_models() { # the models a planner may give a sprint: MODELS less those below MODEL_FLOOR, and auto when MODEL_TAGS is set
   local m o=""; for m in $MODELS; do below_floor "$m" || o="$o $m"; done
-  [ -n "$MODEL_TAGS" ] && o="$o auto (picks by the sprint's \"**Tags:**\" line: $MODEL_TAGS)"
+  if [ -n "$MODEL_TAGS" ] || auto_on; then o="$o auto (picks by the sprint's \"**Tags:**\" line${MODEL_TAGS:+: $MODEL_TAGS}$(auto_on && echo ", else by reading the sprint: light, medium or heavy"))"; fi
   printf '%s' "${o# }"
 }
 plan_new() { # GOAL file in PROMPT_DIR -> a planner round writes $PLANS/<code>/ (plan.md and sprints); nothing launches
@@ -4093,7 +4208,7 @@ cmd_send() {
   echo "queued for lane $lane: $file"
 }
 cmd_queue() {
-  local dm="$DEFAULT_MODEL"; [ -n "$MODEL_TAGS" ] && dm=auto   # with tags, the relay's launch picks by the file's tag
+  local dm="$DEFAULT_MODEL"; { [ -n "$MODEL_TAGS" ] || auto_on; } && dm=auto   # with tags or MODEL_AUTO, the relay's launch picks
   is_lane "${1:-}" && [ "$(lane_agent "$1")" != claude ] && dm="$(lane_default_model "$1")"   # another agent: its own default
   local lane="${1:-}" file="${2:-}" model="${3:-$dm}" mode="${4:-$DEFAULT_MODE}" ex=""
   local a; for a in "$@"; do case "$a" in --exit) ex="exit" ;; --after-done) ex="next" ;; esac; done
@@ -4832,7 +4947,7 @@ issue_intake() { # N AUTHOR LANES TITLE TAGS FILES REPO ALLOWED -> queue it, whe
   lane="$(issue_pick_lane "$want")" || { WAITING="$WAITING #$n"; return 0; }
   issue_task_write "$n" "$repo" "$author" "$title" "$tags" "$files" || { ilog "$n" "could not write $PROMPT_DIR/GH$n.md"; return 1; }
   f="GH$n.md"; a="$(lane_agent "$lane")"; mode="${ISSUES_MODE:-task}"
-  model="$ISSUES_MODEL"; [ -n "$model" ] || { model="$DEFAULT_MODEL"; [ -n "$MODEL_TAGS" ] && model=auto; }
+  model="$ISSUES_MODEL"; [ -n "$model" ] || { model="$DEFAULT_MODEL"; { [ -n "$MODEL_TAGS" ] || auto_on; } && model=auto; }
   [ "$a" = claude ] || model="$(lane_default_model "$lane")"
   # shellcheck disable=SC2034  # saved by iss_save, which reads the I_ variables by name
   I_file="$f"
@@ -5908,6 +6023,7 @@ doctor_models() { # MODEL_TAGS, MODEL_FLOOR and the models that would run under 
   for p in $MODEL_TAGS; do
     t="${p%%=*}"; m="${p#*=}"
     if [ "$p" = "$m" ] || [ -z "$m" ] || ! [[ $t =~ ^[a-z0-9][a-z0-9_.-]*$ ]]; then d_fail "MODEL_TAGS: '$p' is not tag=model (tags are lower case)"; bad=1; continue; fi
+    [ "$m" = auto ] && continue   # read by MODEL_AUTO's rules (checked below)
     case " $MODELS " in *" $m "*) ;; *) d_fail "MODEL_TAGS: tag $t names $m, which is not one of MODELS ($MODELS)"; bad=1; continue ;; esac
     if below_floor "$m"; then
       if floor_refuses; then d_fail "MODEL_TAGS: tag $t names $m, below MODEL_FLOOR $MODEL_FLOOR: its tasks are refused"
@@ -5915,6 +6031,16 @@ doctor_models() { # MODEL_TAGS, MODEL_FLOOR and the models that would run under 
     fi
   done
   [ -n "$MODEL_TAGS" ] && [ -z "$bad" ] && d_ok "MODEL_TAGS: $MODEL_TAGS"
+  if auto_on || [[ " $MODEL_TAGS " == *"=auto "* ]]; then
+    local k o=""; bad=""
+    for k in light medium heavy; do
+      m="$(auto_kind_model "$k")"
+      case " $MODELS " in *" $m "*) ;; *) d_fail "MODEL_AUTO: the $k kind's model '$m' is not one of MODELS ($MODELS)"; bad=1; continue ;; esac
+      if below_floor "$m"; then o="$o $k=$MODEL_FLOOR (from $m, MODEL_FLOOR)"; else o="$o $k=$m"; fi
+    done
+    case "${MODEL_AUTO_LEARN,,}" in on|up|off) ;; *) d_warn "MODEL_AUTO_LEARN $MODEL_AUTO_LEARN is not on, up or off (read as on)" ;; esac
+    [ -n "$bad" ] || d_ok "MODEL_AUTO $(auto_on && echo on || echo "off (tags mapped to auto only)"):$o; learns from sprints.log: ${MODEL_AUTO_LEARN,,}"
+  fi
   [ -n "$MODEL_FLOOR" ] || return 0
   if [ "$(model_rank "$MODEL_FLOOR")" -eq 0 ]; then d_fail "MODEL_FLOOR $MODEL_FLOOR is not in MODEL_RANK ($MODEL_RANK): every other model counts as below it"
   else case " $MODELS " in *" $MODEL_FLOOR "*) d_ok "MODEL_FLOOR $MODEL_FLOOR ($MODEL_FLOOR_ACTION): nothing ranked below it in MODEL_RANK runs" ;; *) d_fail "MODEL_FLOOR $MODEL_FLOOR is not one of MODELS ($MODELS)" ;; esac; fi
@@ -5930,7 +6056,8 @@ cmd_model() {
   path="$PROMPT_DIR/$file"; [ -f "$path" ] || path="$file"; [ -f "$path" ] || die "model: not found: $PROMPT_DIR/$file"
   local tags; tags="$(task_tags "$path")"
   if pick_model "$path" "${2:-auto}"; then echo "$PICK_MODEL ($PICK_WHY) · tags: ${tags:-none} · counted under: $PICK_TAG"
-  else echo "not launched: $PICK_WHY"; return 1; fi
+    [ -z "$AUTO_DETAIL" ] || printf '%s\n' "$AUTO_DETAIL"
+  else echo "not launched: $PICK_WHY"; [ -z "$AUTO_DETAIL" ] || printf '%s\n' "$AUTO_DETAIL"; return 1; fi
 }
 
 cmd_help() {
