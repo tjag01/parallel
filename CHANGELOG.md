@@ -16,7 +16,7 @@ deep, and a test run reads its binaries without changing any file.
 - **Checked again just before removing,** then renamed away in one step before the slow `rm`, so a build that starts
   meanwhile begins beside it instead of losing files mid-run. A rename an earlier gc could not finish removing is
   finished on the next run. `gc` logs why it kept each cache.
-- Tests: `tests/gc-smoke.sh` (14 checks; 8 fail on 0.2.45); CI runs it on Linux and macOS, and under BSD-style tools.
+- Tests: `tests/gc-smoke.sh` (14 checks; 9 fail on 0.2.45); CI runs it on Linux and macOS, and under BSD-style tools.
 
 ## 0.2.45 (21 Dec 2026)
 

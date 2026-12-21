@@ -28,7 +28,7 @@ cache() { # LANE: a cargo-like target/debug, deep paths included, all of it thre
   local d; d="$L/$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')/target/debug"
   mkdir -p "$d/deps" "$d/build/foo-1a2b/out" "$d/incremental/crate-3c4d/s-5e6f"
   : >"$d/deps/libfoo.rlib"; : >"$d/build/foo-1a2b/out/gen.rs"; : >"$d/incremental/crate-3c4d/s-5e6f/dep-graph.bin"
-  cp "$(command -v sleep)" "$d/deps/tests_bin"
+  cp "$(command -v bash)" "$d/deps/tests_bin"   # bash, not sleep: a multicall coreutils (Ubuntu 26.04) runs by its name
   find "$d/.." -exec touch -t "$(ago 10800)" {} +
 }
 for l in B C D E F G; do cache "$l"; printf 'waiting %s hook\n' "$(date +%s)" >"$ST/$l"; done
@@ -39,11 +39,12 @@ touch "$L/c/target/debug/incremental/crate-3c4d/s-5e6f/dep-graph.bin"
 # D: its lane is working.
 printf 'working %s hook\n' "$(date +%s)" >"$ST/D"
 # E: a process runs in it (a shell whose working directory is inside, as a build's is).
-(cd "$L/e/target/debug/build/foo-1a2b/out" && exec sleep 300) & PIDS="$PIDS $!"
+(cd "$L/e/target/debug/build/foo-1a2b/out" && exec sleep 300) >/dev/null 2>&1 & PIDS="$PIDS $!"
 # F: a test binary built there is running, from elsewhere (J's case: make test-ignored runs target/debug/deps/<bin>).
-(cd "$WORK" && exec "$L/f/target/debug/deps/tests_bin" 300) & PIDS="$PIDS $!"
+# A loop of short sleeps, so killing the program leaves no long sleep behind holding the test's output open.
+(cd "$WORK" && exec "$L/f/target/debug/deps/tests_bin" -c 'for _ in $(seq 300); do sleep 1; done') >/dev/null 2>&1 & PIDS="$PIDS $!"
 # G: a process holds a file open inside it.
-(cd "$WORK" && exec 3<"$L/g/target/debug/deps/libfoo.rlib" && exec sleep 300) & PIDS="$PIDS $!"
+(cd "$WORK" && exec 3<"$L/g/target/debug/deps/libfoo.rlib" && exec sleep 300) >/dev/null 2>&1 & PIDS="$PIDS $!"
 sleep 1
 
 "$CCP" gc --dry-run >"$WORK/gc-dry.out" 2>&1
