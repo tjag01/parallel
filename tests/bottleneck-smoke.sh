@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/bottleneck-smoke.sh: cc-parallel bottleneck, on a made-up history of two lanes with known hours: tests and builds
+# tests/bottleneck-smoke.sh: cc-parallel bottleneck, on a made-up history of three lanes with known hours: tests and builds
 # read from transcripts, a pause for an answer, one ended by a background job, a usage limit, a launch held by the
 # machine hold and one by review, time with nothing queued, the relay off; and that it writes nothing.
 # Needs git and python3. Run from the repo root: bash tests/bottleneck-smoke.sh
@@ -19,7 +19,7 @@ if [ -n "${KEEP:-}" ]; then trap 'echo "kept $WORK"' EXIT; else trap 'rm -rf -- 
 
 R="$WORK/repo"; git init -q -b main "$R"; printf 'x\n' >"$R/f"
 git -C "$R" add -A && git -C "$R" -c user.email=t@example.com -c user.name=t commit -q -m init
-"$CCP" init --repo "$R" --lanes 2 >/dev/null
+"$CCP" init --repo "$R" --lanes 3 >/dev/null
 S="$WORK/state"; mkdir -p "$S/status" "$S/relay/log"
 printf 'STATE_DIR=%q\nSESSION=no-such-session\nWORKTREE_ROOT=%q\nHOLD_FILE=%q\n' "$S" "$WORK/lanes" "$WORK/machine-hold.txt" >>"$XDG_CONFIG_HOME/cc-parallel/config"
 "$CCP" bottleneck >"$WORK/empty" 2>&1
@@ -63,16 +63,36 @@ bash(b, 230, 210, "until grep -q FREE ~/machine-hold.txt; do sleep 60; done")
 say(b, 200)                                                   # 210-200 work, then done: 200-150 nothing queued
 rec(b, 100, "user", "do T3"); bash(b, 60, 20, "make release"); say(b, 20)   # 100-60 work, 60-20 build, 20-0 an answer
 write(B, "b.jsonl", b)
+# Lane C, a task still open: REPL and Poll, a loop on a commit's marker, a sleep inside a call, then a pause note.
+c = []
+def poll(m0, m1, code, k):
+    rec(c, m0, "assistant", [{"type": "tool_use", "id": "r%d" % k, "name": "REPL", "input": {"code": code}}])
+    rec(c, m0, "user", [{"type": "tool_result", "tool_use_id": "r%d" % k, "content": "(dispatched #%d)" % k}])
+    rec(c, m0, "assistant", [{"type": "tool_use", "id": "p%d" % k, "name": "Poll", "input": {}}])
+    rec(c, m1, "user", [{"type": "tool_result", "tool_use_id": "p%d" % k, "content": [{"type": "text", "text": '<event kind="repl-eval" eval="%d" ms="1" status="settled">' % k}]}])
+rec(c, 300, "user", "do T4")
+poll(290, 260, "await $`cargo nextest run`", 1); poll(260, 240, "await $`cargo clippy`", 2)   # 300-290 work, 30 tests, 20 build
+bash(c, 240, 220, "timeout 85 bash -c 'until grep -q COMMIT_RC= x.log; do sleep 5; done'")   # 20 landing
+bash(c, 220, 170, "cargo test")                               # asleep 210-190: 30 tests, 20 off
+say(c, 170); rec(c, 169, "user", "an automatic note"); say(c, 168)
+rec(c, 100, "user", "This session is being continued", isCompactSummary=True)
+rec(c, 90, "user", "wake up", turnOrigin="scheduled"); say(c, 80)
+write(sys.argv[4][:-1] + "c", "c.jsonl", c)
+review = []; rec(review, 70, "user", "review this", entrypoint="sdk-cli"); say(review, 30, entrypoint="sdk-cli"); write(sys.argv[4][:-1] + "c", "r.jsonl", review)
 s = os.path.join(S, "status")
 open(s + "/sprints.log", "w").write("%d A T1 opus sprint done %d 1 1 1 1 -\n%d B T2 opus sprint done %d 1 1 1 1 -\n" % (at(100), at(300), at(200), at(300)))
 open(s + "/A.sprint", "w").write("")
+open(s + "/C.sprint", "w").write("%d T4 opus sprint -\n" % at(300))
 open(s + "/B.sprint", "w").write("%d T3 opus sprint -\n" % at(100))
 qb, qa = "B-%s-launch.txt" % st(at(150)), "A-%s-launch.txt" % st(at(90))
 log = [(400, "START relay 0 (pid 1)"), (300, "STATE A starting -> working"), (150, "HOLD %s: machine hold (x says HOLD)" % qb), (150, "MACHINE HOLD: x"),
        (100, "REVIEW A: T1 0123abcd queued (round 1, 1 commit(s), by round)"), (100, "MACHINE FREE"), (100, "SENT %s: launched B T3.md opus sprint" % qb),
        (90, "HOLD %s: lane A's finished work (T1 0123abcd) is in review (running)" % qa), (60, "REVIEW A: T1 0123abcd approve (round 1, by round opus)"),
-       (60, "REJECT %s: bad" % qa), (50, "EXIT relay (pid 1)"), (30, "START relay 0 (pid 2)"), (1, "GC start")]
-open(S + "/relay/log/relay.log", "w").write("".join("%s %s\n" % (iso(at(m)), x) for m, x in log))
+       (60, "REJECT %s: bad" % qa), (50, "EXIT relay (pid 1)"), (30, "START relay 0 (pid 2)"),
+       (299, "HOLD C-%s-launch.txt: lane C has not run cc-parallel done" % st(at(299))), (95, "HOLD A-%s-launch.txt: lane A still running Claude Code" % st(at(95))),
+       (190, "RESUME after 1200s without a poll"), (171, "SENT C-%s-relay.txt: typed into C (ALL_FINISH_THEN_STOP.md 01234567)" % st(at(171))),
+       (169, "SENT C-%s-relay.txt: typed into C (T4_REBASE_1-C.md 01234567)" % st(at(169))), (1, "GC start")]
+open(S + "/relay/log/relay.log", "w").write("".join("%s %s\n" % (iso(at(m)), x) for m, x in sorted(log, key=lambda x: -x[0])))
 PY
 sum0="$(find "$S" "$HOME" -type f -exec cksum {} + | sort)"
 "$CCP" bottleneck --json >"$WORK/j" 2>"$WORK/err" || cat "$WORK/err"
@@ -82,16 +102,23 @@ if abs(v - int(sys.argv[4])) > 1: sys.exit("got %.1f min of %s" % (v, sys.argv[3
 }
 check "a foreground cargo test is tests" mins A test 40
 check "a pause a background build ended is building" mins A build 30
-check "a pause a prompt ended is waiting for an answer" mins A answer 60
-check "the lane's own work" mins A work 70
+check "a pause a prompt ended is waiting for an answer" mins A answer 50
+check "the lane's own work" mins A work 60
 check "a launch held by the review gate is review" mins A review 30
-check "the relay off is set apart" mins A off 20
+check "the relay off is set apart" mins A off 40
 check "after done with nothing queued is no task (and a session no launch began is not the lane's)" mins A task 50
 check "a usage limit" mins B limit 30
 check "a loop on the hold file, and a launch held by it, are the machine" mins B machine 70
-check "a build" mins B build 40
-check "B: nothing queued" mins B task 50
+check "a build, less the machine down and up within it" mins B build 20
+check "B: nothing queued" mins B task 40
 check "B: still stopped now" mins B answer 20
+check "REPL and Poll: the time is the eval's, and a sleep inside a call is taken out" mins C test 60
+check "Poll on a build" mins C build 20
+check "a loop on a commit's marker is landing" mins C land 20
+check "asleep, and the relay off" mins C off 40
+check "a pause its own timer ended (a compaction meanwhile ends nothing)" mins C job 78
+check "after a note that says stop, a pause is the note's; the relay's own notes and a review round change nothing" mins C note 60
+check "a launch taken out of the inbox by hand holds nothing" mins A start 0
 check "every minute of a lane is counted once" python3 -I -c 'import json, sys; j = json.load(open(sys.argv[1]))
 sys.exit(any(abs(sum(v.values()) - 18000) > 90 for v in j["lanes"].values()))' "$WORK/j"
 "$CCP" bottleneck >"$WORK/t" 2>&1; "$CCP" bottleneck --md --lane B >"$WORK/m" 2>&1

@@ -2581,7 +2581,7 @@ KINDS = [
     ("work", "working (thinking, reading, editing)", ""),
     ("test", "running tests", "run fewer or narrower tests per step, or share a build cache between lanes"),
     ("build", "building", "share a build cache between lanes"),
-    ("land", "pushing, rebasing, watching CI", "land finished work through one queue, several changes at a time"),
+    ("land", "committing, pushing, rebasing, with their checks", "land finished work through one queue, several changes at a time"),
     ("job", "its own timer or other background job", "check what its waits are for; a sleep loop often waits longer than the job"),
     ("lock", "a lock another lane holds", "hold the lock for less time"),
     ("machine", "machine hold (memory, load, HOLD_FILE)", "smaller builds, fewer lanes at once, or another machine"),
@@ -2676,6 +2676,9 @@ for line in lines(os.path.join(relay, "log", "relay.log")):
             elif key in mq: pipe["merge"].append((t, t - mq.pop(key), m.group(4)))
     last = t
 if hold_from: hold_on.append((hold_from, now))
+for v in queued.values():                              # taken out of the inbox by hand: nothing logs that, so it waited till its last HOLD
+    for f, q in v.items():
+        if q[1] is None and not os.path.exists(os.path.join(relay, "inbox", f)): q[1] = q[2][-1][0] if q[2] else q[0]
 off, asleep, hold_on = merged(off), merged(asleep), merged(hold_on)
 
 def why_kind(why):
@@ -2709,19 +2712,29 @@ CLASS = [
     ("test", re.compile(r"\bcargo\s+(\+\S+\s+)?(nextest|test|kani|fuzz|miri|bench)\b|\bkani\b|\b(py|vi)test\b|\bjest\b|\bplaywright\s+test|\bgo\s+test\b|\bctest\b"
                         r"|\bmake\b[^|;&\n]*\b(test|check|verify)|\b(npm|pnpm|yarn)\s+(run\s+)?test|\bgradlew?\b[^|;&\n]*([tT]est|[cC]heck)|\bsmoke\S*\.sh|\b(run|bash|sh|\./)\S*tests?\S*\.sh")),
     ("build", re.compile(r"\bcargo\s+(\+\S+\s+)?(build|check|clippy|run|doc|ndk|xtask|install)\b|\bmake\b|\bgradlew?\b|\b(npm|pnpm|yarn)\s+(run\s+)?build|\btsc\b|\bdocker\s+build|\bninja\b|\bgo\s+build\b|\bqemu-system")),
-    ("land", re.compile(r"\bgit\b[^|;&\n]*\s(push|pull|fetch|rebase)\b|\bgh\s+(pr|run)\b")),
+    ("land", re.compile(r"\bgit\b[^|;&\n]*\s(commit|push|pull|fetch|rebase|merge)\b|\bgh\s+(pr|run)\b")),
+]
+WORDS = [                                              # a loop names the log or marker of what it waits for, not the command
+    ("machine", re.compile(r"loadavg|MemAvailable|\bfree\s+-")),
+    ("test", re.compile(r"(?<![a-z])tests?(?![a-z])|test(ign|s?[._-])|\bTI_RC|nextest|kani|smoke|proof", re.I)),
+    ("land", re.compile(r"commit|push|gate|merge|rebase", re.I)),
+    ("build", re.compile(r"clippy|build|compil|wasm|\bcargo\b", re.I)),
 ]
 def classify(tool, inp):
     if tool in ("AskUserQuestion", "ExitPlanMode"): return "answer"
     if tool in ("ScheduleWakeup", "CronCreate"): return "job"
-    cmd = inp.get("command") if isinstance(inp, dict) else None
+    if tool == "Poll": return "job"                    # until its result says which eval it waited for
+    inp = inp if isinstance(inp, dict) else {}
+    cmd = inp.get("command")
+    if not isinstance(cmd, str): cmd = inp.get("code") if tool == "REPL" else None
     if not isinstance(cmd, str): return "work"         # reads, edits, helpers: the lane's own work
     if LOOPS.search(cmd):
         if re.search(hold_name, cmd): return "machine"
         if re.search(lock_names, cmd): return "lock"
     for k, rx in CLASS:
         if rx.search(cmd): return k
-    return "job" if LOOPS.search(cmd) else "work"
+    if not LOOPS.search(cmd): return "work"
+    return next((k for k, rx in WORDS if rx.search(cmd)), "job")
 LIMIT = re.compile(r"(hit|reached) your .{0,40}limit|usage limit|limit reached", re.I)
 
 def projects(d):
@@ -2729,7 +2742,7 @@ def projects(d):
     return {os.path.join(base, "projects", re.sub(r"[^A-Za-z0-9]", "-", p)) for p in (d, os.path.realpath(d))}
 
 def records(l, d, own):                                # the lane's messages: (t, what, detail, session)
-    known, dirs, out, seen, jobs = set(), projects(d), [], set(), {}
+    known, dirs, out, seen, jobs = set(), projects(d), [], set(), {}     # jobs: tool call -> its kind
     for line in lines(os.path.join(status, l + ".sessions")):
         p = line.rstrip("\n").split(" ", 1)
         if len(p) == 2 and p[1]: known.add(p[1])
@@ -2739,12 +2752,13 @@ def records(l, d, own):                                # the lane's messages: (t
         try:
             if os.path.getmtime(f) < cut: continue
         except OSError: continue
-        got, mine = [], own == "own" or f in known
+        got, mine, evals, polls = [], own == "own" or f in known, {}, set()
         for line in lines(f):
             if '"type":"assistant"' not in line and '"type":"user"' not in line: continue
             try: r = json.loads(line)
             except ValueError: continue
             if not isinstance(r, dict) or r.get("isSidechain") or r.get("type") not in ("assistant", "user"): continue
+            if r.get("entrypoint") == "sdk-cli" or r.get("isCompactSummary"): continue   # a headless review round; a compaction while idle
             t = iso(r.get("timestamp") or ""); msg = r.get("message")
             if t is None or not isinstance(msg, dict): continue
             if not got and not mine:                   # a directory shared with other work: only sessions this lane's launches began
@@ -2758,22 +2772,33 @@ def records(l, d, own):                                # the lane's messages: (t
             text = " ".join(p.get("text") or "" for p in parts if p.get("type") == "text")
             if r["type"] == "assistant":
                 uses = [(p.get("id"), classify(p.get("name"), p.get("input"))) for p in parts if p.get("type") == "tool_use"]
-                jobs.update(uses)
+                jobs.update(uses); polls.update(p.get("id") for p in parts if p.get("name") == "Poll")
                 if r.get("isApiErrorMessage"): got.append((t, "limit" if LIMIT.search(text) else "end", None, f))
                 elif uses: got.append((t, "use", uses, f))
                 elif msg.get("stop_reason") in ("end_turn", "stop_sequence", "refusal", "max_tokens"): got.append((t, "end", None, f))
                 else: got.append((t, "say", None, f))
             else:
                 res = [p.get("tool_use_id") for p in parts if p.get("type") == "tool_result"]
+                for p in parts:                        # REPL answers "(dispatched #N)" at once; a Poll then waits for eval N
+                    if p.get("type") != "tool_result": continue
+                    i, body = p.get("tool_use_id"), json.dumps(p.get("content"))
+                    for n in re.findall(r"\(dispatched #(\d+)", body): evals[n] = jobs.get(i, "work")
+                    if i in polls:
+                        ks = {evals.get(a or b) for a, b in re.findall(r'eval=\\?"(\d+)|#(\d+) running', body)}
+                        jobs[i] = next((k for k in ("machine", "lock", "test", "build", "land") if k in ks), "job")
                 if res: got.append((t, "result", res, f))
                 elif text.startswith("[Request interrupted"): got.append((t, "end", None, f))
                 elif text.lstrip().startswith(("<command-", "<local-command")): continue
                 elif "<task-notification>" in text[:200]:
                     m = re.search(r"<tool-use-id>([^<]+)", text); got.append((t, "job", m.group(1) if m else None, f))
-                else: got.append((t, "prompt", text[:200], f))
+                elif r.get("turnOrigin") == "scheduled": got.append((t, "job", None, f))   # its own timer
+                else: got.append((t, "prompt", None, f))
         out += got
     out.sort(key=lambda x: x[0])
-    return [(t, k, (jobs.get(x) or "job") if k == "job" else x, f) for t, k, x, f in out]
+    return [(t, k, (jobs.get(x) or "job") if k == "job" else {i: jobs[i] for i, _ in x} if k == "use" else x, f) for t, k, x, f in out]
+
+AUTO = re.compile(r"_(REBASE|OVERLAP|REVIEW|MERGE)_")   # notes the relay writes itself: they lift no pause
+PAUSE = re.compile(r"pause|hold|(then|and)[ _-]?stop|stand[ _-]?down|wind[ _-]?down", re.I)
 
 def lane_time(l, d, own):                              # -> the lane's stretches: [from, to, kind, task]
     tk = tasks.get(l, [])
@@ -2797,13 +2822,15 @@ def lane_time(l, d, own):                              # -> the lane's stretches
         if k == "limit": idle.append((t, nt, "limit")); continue
         if k == "end" or not live:
             idle.append((t, nt, nx if nk == "job" and nx != "answer" else None)); pend = {} if not live else pend; continue
-        if gap >= 600 and (any(clip(t, nt, asleep)) or (gap >= 7200 and any(clip(t, nt, off)))): idle.append((t, nt, None)); continue
+        cut_out = []                                   # asleep, or down and back up, inside one silent stretch: not the command's time
+        if gap >= 600: cut_out = merged(list(clip(t, nt, asleep)) + [(a, b) for a, b in off if a >= t - 60 and b <= nt and b - a >= 600])
+        for a, b in cut_out: segs.append((max(a, t), b, "off"))
         kinds = set(pend.values()) or {"work"}
         kind = next((q for q in ("answer", "machine", "lock", "test", "build", "land", "job") if q in kinds), "work")
         if gap < 2: kind = "work"
-        ask = [] if kind == "answer" or gap < 60 else list(clip(t, nt, waiting))    # a permission prompt: its state says waiting
+        ask = [] if kind == "answer" or gap < 60 or cut_out else list(clip(t, nt, waiting))    # a permission prompt: its state says waiting
         for a, b in ask: segs.append((a, b, "answer"))
-        for a, b in minus(t, nt, ask): segs.append((a, b, kind))
+        for a, b in minus(t, nt, merged(ask + cut_out)): segs.append((a, b, kind))
     spans = [(r[0], r[1]) for r in idle] + [(a, b) for a, b, _ in segs]
     for i, x in enumerate(tk):                         # a task with no transcript here (another agent, another host): its states
         a, b = x[0], tk[i + 1][0] if i + 1 < len(tk) else now
@@ -2838,19 +2865,19 @@ def lane_time(l, d, own):                              # -> the lane's stretches
                     if min(n, y) > max(m, x): nothing(max(m, x), min(n, y), k, c)
             rest = nxt
         for p, q in rest: nothing(p, q, "task", c)
-    def inside(a, b, c):                               # mid-task and idle: what ended it says what it waited for
+    def inside(a, b, c, since):                               # mid-task and idle: what ended it says what it waited for
         known = []
         for p, q, k in idle:
             if k and p < b and q > a: x, y = max(a, p), min(b, q); known.append((x, y)); nothing(x, y, k, c)
-        ns = notes.get(l, [])
+        ns = [(t, n) for t, n in notes.get(l, []) if t >= since and not AUTO.search(n)]
         for p, q in minus(a, b, merged(known)):
             if q - p < 300 and any(p == x[0] for x in tk): nothing(p, q, "start", c); continue   # its session is coming up
             before = [n for t, n in ns if t <= p + 60]
-            nothing(p, q, "note" if before and re.search(r"pause|hold", before[-1], re.I) and not re.search(r"resume", before[-1], re.I) else "answer", c)
+            nothing(p, q, "note" if before and PAUSE.search(before[-1]) and not re.search(r"resume", before[-1], re.I) else "answer", c)
     for i, (s, e, c, o) in enumerate(tk):
         nxt = tk[i + 1][0] if i + 1 < len(tk) else now
         e = min(e, nxt) if e else nxt
-        for a, b in minus(max(s, begin), max(e, begin), busy): inside(a, b, c)
+        for a, b in minus(max(s, begin), max(e, begin), busy): inside(a, b, c, s)
         for a, b in minus(max(e, begin), max(nxt, begin), busy): between(a, b, c)
     out.sort(key=lambda x: x[0])
     join = []
@@ -2912,6 +2939,7 @@ if now - span > cut + 3600: print("(the record of tasks starts %s UTC, so this c
 pct = lambda s, of=on: "%d%%" % (100 * s / of + 0.5) if of else "-"
 b = sum(tot.get(k, 0) for k in BUSY); lost = sorted(((s, k) for k, s in tot.items() if k not in BUSY + ("off",)), reverse=True)
 print("%s of lane time: %s busy, %s waiting. %d task(s) done, %.1f a day" % (dur(on), pct(b), pct(on - b), len(landed), len(landed) * 86400 / max(span, 1)))
+if dark_s >= 3600: print("the machine was asleep or the relay off for %s of %s (%s): left out of every share below" % (dur(dark_s), dur(span), pct(dark_s, span)))
 if lost:
     s, k = lost[0]
     print("biggest wait: %s, %s of lane time (%s). What helps: %s" % (NAME[k], pct(s), dur(s), HINT[k]))
@@ -2920,7 +2948,7 @@ rows = [["WHAT", "TIME", "SHARE", "TIMES", "MEDIAN", "LONGEST"]]
 for k, name, _ in KINDS:
     if tot.get(k): r = runs.get(k, []); rows.append([name, dur(tot[k]), pct(tot[k]), str(len(r)), dur(med(r)) if r else "-", dur(max(r)) if r else "-"])
 table(rows)
-print(("\n" if md else "  ") + "(TIMES counts stretches of a minute or more%s)" % ("; %s with the relay off or the machine asleep is left out" % dur(tot["off"]) if tot.get("off") else ""))
+print(("\n" if md else "  ") + "(TIMES counts stretches of a minute or more)")
 head("By lane, share of its time")
 cols = [k for k, _, _ in KINDS if tot.get(k, 0) >= on / 200]
 rows = [["LANE", "TIME"] + [k.upper() for k in cols]]

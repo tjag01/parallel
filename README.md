@@ -277,6 +277,13 @@ cc-parallel report                  # totals, by lane, by model, by day, each ta
 cc-parallel report Q910 --md        # one plan's sprints against its budget
 ```
 
+See what slows the lanes down: how much of their time is work, tests and builds, and what the rest waits for
+([docs/BOTTLENECK.md](docs/BOTTLENECK.md)):
+
+```
+cc-parallel bottleneck              # the biggest wait first, by lane, and the longest single waits
+```
+
 Hold every launch, or pause one lane, without touching a running session; lift it again when you are ready
 ([docs/CONTROLS.md](docs/CONTROLS.md)):
 
