@@ -2,6 +2,22 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.49 (22 Dec 2026)
+
+A bad update takes itself back. With `AUTO_UPDATE="pull"` a merge reaches the relays and every lane's hooks within
+minutes, and nothing undid one that broke them.
+
+- **A pulled version is watched** for `AUTO_UPDATE_WATCH` (600) s by a separate process running the version before it.
+  If the relay stops, finishes no poll for `AUTO_UPDATE_STALL` (240) s, or logs script errors the version before did
+  not, the checkout goes back, the relay starts on it in the same window, and that version is not pulled again.
+  `AUTO_UPDATE_ROLLBACK="off"` turns it off.
+- **You are told**: Needs you on the dash, ntfy (`rollback`), `ON_CHANGE`, a `ROLLBACK` wake event, `status`, `doctor`.
+- **Hooks are tried before a version is installed.** One whose hooks fail is not pulled at all.
+- Two sessions on one checkout go back together. No other version is pulled while one is being watched.
+- `cc-parallel update [rollback [WHY] | retry]`: see the last pull, go back by hand, allow a version again.
+- The relay's own errors are kept in `relay/log/relay.err`.
+- Tests: `tests/rollback-smoke.sh`.
+
 ## 0.2.47 (22 Dec 2026)
 
 Reviews can save their verdict, and cover the right commits. Since 0.2.39 every review round (`REVIEW_BY=round`) ended in "no VERDICT line": 43 of 43
