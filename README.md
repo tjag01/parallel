@@ -105,6 +105,9 @@ looks around your repo and writes a short report. Then `cc-parallel wall` shows 
   started later to keep it small or pause, then to rebase when the other lands (`CONFLICT_ACT`); and the merge queue
   sets the version and changelog as each branch lands, so lanes never conflict on them (`MERGE_BUMP=on`). See
   [docs/CONFLICTS.md](docs/CONFLICTS.md).
+- **One shared task queue (optional):** add tasks without naming a lane, and any free lane in `TASK_LANES` takes the next
+  one whose `**After:**` tasks have landed and whose `**Files:**` no other lane is changing, high priority first. See
+  [docs/TASKS.md](docs/TASKS.md).
 - **GitHub issues as tasks (optional):** with `ISSUES=on`, label an issue `parallel` and the relay queues it to a
   free lane as a task file, with its text quoted as untrusted, and only from authors you allow. The issue hears each
   step (queued, started, done on a branch, its pull request, landed). See [docs/ISSUES.md](docs/ISSUES.md).
@@ -285,6 +288,14 @@ cc-parallel hold "migrating the database"     # cc-parallel release
 cc-parallel pause C "reviewing its branch"     # cc-parallel resume C
 ```
 
+Let any free lane take the next task: name the lanes in `TASK_LANES`, then add tasks without a lane
+([docs/TASKS.md](docs/TASKS.md)):
+
+```
+cc-parallel tasks add T41.md T42.md   # or: cc-parallel queue any T41.md
+cc-parallel tasks                     # what waits, in order, and why
+```
+
 Queue work from GitHub: with `ISSUES=on`, an issue you open and label `parallel` becomes a lane's task, and the issue
 is told how it went ([docs/ISSUES.md](docs/ISSUES.md)):
 
@@ -359,6 +370,7 @@ change:
 | `CLAIMS`, `CLAIMS_UNDECLARED` | `off`, `run` | `on`: a task's `**Files:**` line claims what it will change; the relay holds a launch whose claims meet another lane's open claim or a change not on the base yet. `reject`: a task with no Files line is refused. See [docs/CONFLICTS.md](docs/CONFLICTS.md). |
 | `CONFLICT_ACT` | `off` | A new overlap sends the lane that started later a note: `tell` (keep it small, rebase when the other lands) or `pause` (commit and wait); then a rebase note when the other lands. See [docs/CONFLICTS.md](docs/CONFLICTS.md). |
 | `MERGE_BUMP`, `MERGE_VERSION_FILE`, `MERGE_CHANGELOG`, `MERGE_CHANGES_DIR` | `off`, empty, `CHANGELOG.md`, `changes` | `on`: the merge queue raises the version and writes the changelog section as each branch lands; lanes write entries to `changes/<code>.md`. `MERGE_BUMP_CMD`: your own step. See [docs/CONFLICTS.md](docs/CONFLICTS.md#3-the-version-and-changelog-at-merge-time). |
+| `TASK_LANES` | empty | The lanes that take tasks from the shared queue (`cc-parallel tasks add FILE`); `all`: every lane. Empty: off. See [docs/TASKS.md](docs/TASKS.md). |
 | `ISSUES`, `ISSUES_LABEL`, `ISSUES_AUTHORS`, `ISSUES_LANES` | `off`, `parallel`, empty, empty | `on`: open issues with the label, opened by an allowed author (empty: gh's own account), are queued to a free lane as `GH<n>.md`; a `lane:C` label picks the lane. Progress is commented on the issue (`ISSUES_COMMENT`), with the branch and pull request. See [docs/ISSUES.md](docs/ISSUES.md). |
 | `BUDGET_TOKENS`, `BUDGET_USD`, `BUDGET_DAY_TOKENS`, `BUDGET_DAY_USD` | empty | Spend caps: a lane's current task, and the lane over any 24 h, in tokens (fresh input + cache writes + output) or estimated dollars (at `PRICE_<model>`). `NAME_<lane>` sets one lane's. A lane over a cap gets no launch or relay until `cc-parallel budget lift`, and the wake a `CAP` event. A plan's cap is a `budget tokens=... usd=...` line in its `plan.md`. See [docs/BUDGETS.md](docs/BUDGETS.md). |
 | `BUDGET_ACTION` | `hold` | `block`: a capped lane's hooks also refuse its tool calls, so its turn winds down. |
@@ -457,6 +469,14 @@ This checks keeping lanes apart: two lanes' changelog entries and the version se
 with no conflict; `tell` and `pause` notes on a new overlap and the rebase note when the other lane lands or runs
 `done`; a launch held by another lane's claim until it runs `done`, and by an unlanded change; `claims let`; and
 `CLAIMS_UNDECLARED=reject`.
+
+```
+bash tests/tasks-smoke.sh
+```
+
+This checks the shared task queue: priority, a task that waits for another to land (a squash, the merge queue) or for
+another lane's files, lanes with their own work, paused, busy or left half way, a launch that goes back in line, a hold,
+and an issue in the same line.
 
 ```
 bash tests/agents-smoke.sh

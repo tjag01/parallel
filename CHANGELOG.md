@@ -2,6 +2,23 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.51 (22 Dec 2026)
+
+One shared task queue. Add tasks without naming a lane (`cc-parallel tasks add FILE...`), and any free lane named in
+`TASK_LANES` takes the next one it may start. Off by default; lanes not named there work as before. See
+[docs/TASKS.md](docs/TASKS.md).
+
+- **Order.** `**Priority:** high | normal | low`, then oldest first. A task that must wait doesn't hold up the rest.
+- **Dependencies.** `**After:** T41` waits until T41's work has landed: by the merge queue, or found on the base as it
+  was, rebased or squashed. Until then only a lane whose branch has that work may take the task.
+- **Files.** A task waits while its `**Files:**` meet another lane's open task or unlanded change, with `CLAIMS` off too.
+- **Assigned work goes first.** A lane with its own launch or relay waiting, a pause, a cap, an open review, a STOP or an
+  unfinished task is given nothing. `cc-parallel tasks lanes` says why.
+- **Warns when it runs low.** With `TASK_LOW` (1) or fewer tasks waiting, or a lane free and nothing it can start, the wake
+  gets a `TASKS_LOW` event, once until that is over.
+- GitHub issues for those lanes join the same line.
+- Tests: `tests/tasks-smoke.sh` (49 checks), on Linux and macOS.
+
 ## 0.2.47 (22 Dec 2026)
 
 Reviews can save their verdict, and cover the right commits. Since 0.2.39 every review round (`REVIEW_BY=round`) ended in "no VERDICT line": 43 of 43
