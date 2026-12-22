@@ -48,7 +48,7 @@ AUTO_UPDATE="pull"
 AUTO_UPDATE_EVERY=0
 AUTO_UPDATE_CI="off"
 AUTO_UPDATE_WATCH=5
-AUTO_UPDATE_STALL=4
+AUTO_UPDATE_STALL=12
 WAKE_CMD='cat "\$WAKE_EVENTS_FILE" >>"$WORK/woken"'
 WAKE_BATCH_SLEEP=1
 WAKE_URGENT_SLEEP=1
@@ -66,7 +66,7 @@ SESS="$(tmux list-sessions -F '#{session_name}' | head -n 1)"
 relay_windows() { tmux list-windows -t "=$SESS" -F '#{window_name}' | grep -c '^relay$'; }
 
 # 1. The relay dies on the new version (killed, so not a line of its own code runs any more).
-bump 9.9.1 '    [ "$n" -lt 1 ] || kill -9 $$'
+bump 9.9.1 '    kill -9 $$'
 check "a pulled version is watched" wait_for "grep -q 'UPDATE v9.9.1 is watched for 5s' '$RL'"
 check "a relay that dies on it is noticed" wait_for "grep -q 'UPDATE v9.9.1 fails: the relay stopped' '$RL'" 80
 check "the update is taken back" wait_for "grep -q 'UPDATE rolled back: v9.9.1 -> v$V0, the relay polls again' '$RL'" 80
@@ -111,7 +111,7 @@ check "the checkout did not move" head_is "$C2"
 # 6. Two sessions on one checkout: one relay dies on the new version, the other is fine, and both go back.
 C2CONF="$WORK/two/config"; mkdir -p "$WORK/two"; R2="$WORK/repo2"; git init -q -b main "$R2"; G -C "$R2" commit -q --allow-empty -m init
 CC_PARALLEL_CONF="$C2CONF" "$CCP" init --repo "$R2" --lanes 1 >/dev/null
-printf 'SESSION=two\nSTATE_DIR=%q\nPOLL=1\nCLAUDE_BIN=%q\nAUTO_UPDATE=restart\nAUTO_UPDATE_WATCH=5\nAUTO_UPDATE_STALL=4\n' "$WORK/two/state" "$WORK/bin/claude" >>"$C2CONF"
+printf 'SESSION=two\nSTATE_DIR=%q\nPOLL=1\nCLAUDE_BIN=%q\nAUTO_UPDATE=restart\nAUTO_UPDATE_WATCH=5\nAUTO_UPDATE_STALL=12\n' "$WORK/two/state" "$WORK/bin/claude" >>"$C2CONF"
 CC_PARALLEL_CONF="$C2CONF" "$CCP" up >/dev/null
 RL2="$WORK/two/state/relay/log/relay.log"
 check "a second session runs from the same checkout" wait_for "grep -q 'START relay 9.9.2 ' '$RL2'"
@@ -145,7 +145,7 @@ check "until update retry allows it" wait_for "[ \$(grep -c 'UPDATE pulled v9.9.
 
 # 9. Local changes are never thrown away: the version stays, and the log says it needs a person.
 check "it stays" wait_for "grep -q 'UPDATE v9.9.7 stays: watched' '$RL'" 80
-bump 9.9.8 '    [ "$n" -lt 1 ] || kill -9 $$'
+bump 9.9.8 '    kill -9 $$'
 check "a last bad version is pulled" wait_for "grep -q 'UPDATE pulled v9.9.8 ' '$RL'"
 echo '# mine' >>"$INST/bin/cc-parallel"
 check "a checkout with local changes is not taken back, and asks for you" wait_for "grep -q 'WARN UPDATE Parallel v9.9.8 fails .*v9.9.8 is still installed' '$RL'" 320
