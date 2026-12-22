@@ -2,6 +2,22 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.51 (22 Dec 2026)
+
+`cc-parallel trim` frees disk without throwing build caches away. Off in the relay until `GC_TRIM=on`.
+
+- **Why.** Measured on eight busy Rust lanes: four `target/debug` folders held 390 GB of cargo incremental data, and
+  171 GB of it was sessions rustc keeps beside a newer one. `gc` could only delete a whole `target/debug`, which the
+  lane then built again: 1.8 TB removed in five days, back to about 170 GB a lane within ten hours.
+- **What goes.** Older and unfinished incremental sessions, and crate folders not written for `GC_TRIM_HOURS` (24). The
+  newest finished session, libraries, programs and tests stay, so nothing is rebuilt.
+- **Safe while a lane works.** It takes cargo's own build lock without waiting and skips the folder when a build has it.
+  Without a `flock` command (macOS) it leaves working lanes and recently used folders alone, as `gc` does.
+- With `GC_TRIM=on` the relay trims every `GC_TRIM_EVERY` seconds, in the background. A low disk is trimmed first; whole
+  caches go at a later look, five minutes on, only if that was not enough.
+- [docs/DISK.md](docs/DISK.md) also says when a compiler cache (sccache) helps, and why lanes should not share a target folder.
+- Tests: `tests/trim-smoke.sh`.
+
 ## 0.2.47 (22 Dec 2026)
 
 Reviews can save their verdict, and cover the right commits. Since 0.2.39 every review round (`REVIEW_BY=round`) ended in "no VERDICT line": 43 of 43
