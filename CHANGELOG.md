@@ -17,7 +17,23 @@ One shared task queue. Add tasks without naming a lane (`cc-parallel tasks add F
 - **Warns when it runs low.** With `TASK_LOW` (1) or fewer tasks waiting, or a lane free and nothing it can start, the wake
   gets a `TASKS_LOW` event, once until that is over.
 - GitHub issues for those lanes join the same line.
-- Tests: `tests/tasks-smoke.sh` (49 checks), on Linux and macOS.
+- Tests: `tests/tasks-smoke.sh` (50 checks), on Linux and macOS.
+
+## 0.2.49 (22 Dec 2026)
+
+A bad update takes itself back. With `AUTO_UPDATE="pull"` a merge reaches the relays and every lane's hooks within
+minutes, and nothing undid one that broke them.
+
+- **A pulled version is watched** for `AUTO_UPDATE_WATCH` (600) s by a separate process running the version before it.
+  If the relay stops, finishes no poll for `AUTO_UPDATE_STALL` (240) s, or logs script errors the version before did
+  not, the checkout goes back, the relay starts on it in the same window, and that version is not pulled again.
+  `AUTO_UPDATE_ROLLBACK="off"` turns it off.
+- **You are told**: Needs you on the dash, ntfy (`rollback`), `ON_CHANGE`, a `ROLLBACK` wake event, `status`, `doctor`.
+- **Hooks are tried before a version is installed.** One whose hooks fail is not pulled at all.
+- Two sessions on one checkout go back together. No other version is pulled while one is being watched.
+- `cc-parallel update [rollback [WHY] | retry]`: see the last pull, go back by hand, allow a version again.
+- The relay's own errors are kept in `relay/log/relay.err`.
+- Tests: `tests/rollback-smoke.sh`.
 
 ## 0.2.47 (22 Dec 2026)
 

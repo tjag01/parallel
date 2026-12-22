@@ -159,6 +159,7 @@ check "and the issue knows which" wait_for "'$CCP' issues sync; '$CCP' issues | 
 check "it is said once per time it runs low, not on every poll" bash -c "[ \"\$(grep -c 'TASKS LOW' '$LOG')\" -le 9 ]"
 "$CCP" tasks add OWN.md >/dev/null
 check "a finished task may be added again" bash -c "'$CCP' tasks | grep -q '^  OWN '"
+check "the relay logged no script errors" bash -c "! grep 'cc-parallel: line' '$S/relay/log/relay.err'"
 check "no launch was refused" bash -c "! grep -q ' REJECT ' '$LOG'"
 echo; echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

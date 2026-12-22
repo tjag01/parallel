@@ -23,6 +23,8 @@ jobs:
         run: bash tests/agents-smoke.sh
       - name: the relay updates itself (AUTO_UPDATE)
         run: bash tests/update-smoke.sh
+      - name: a bad update is taken back (AUTO_UPDATE_ROLLBACK)
+        run: bash tests/rollback-smoke.sh
       - name: API resume and watched locks
         run: bash tests/resume-locks-smoke.sh
       - name: review and the merge queue
@@ -62,6 +64,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/agents-smoke.sh
       - name: the relay updates itself (AUTO_UPDATE)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/update-smoke.sh
+      - name: a bad update is taken back (AUTO_UPDATE_ROLLBACK)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/rollback-smoke.sh
       - name: API resume and watched locks
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/resume-locks-smoke.sh
       - name: review and the merge queue
