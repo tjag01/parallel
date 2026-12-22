@@ -262,6 +262,13 @@ cc-parallel budget          # BUDGET_TOKENS="8M" and BUDGET_DAY_USD="40" in the 
 cc-parallel budget lift C
 ```
 
+Keep important work going as your Claude limit nears: less important launches wait, and start by themselves once there
+is room again ([docs/PACING.md](docs/PACING.md)):
+
+```
+cc-parallel pace            # PACE="on" in the config, "**Priority:** low" in a task file
+```
+
 Have finished work reviewed and landed in order ([docs/REVIEW.md](docs/REVIEW.md)):
 
 ```
@@ -362,6 +369,8 @@ change:
 | `ISSUES`, `ISSUES_LABEL`, `ISSUES_AUTHORS`, `ISSUES_LANES` | `off`, `parallel`, empty, empty | `on`: open issues with the label, opened by an allowed author (empty: gh's own account), are queued to a free lane as `GH<n>.md`; a `lane:C` label picks the lane. Progress is commented on the issue (`ISSUES_COMMENT`), with the branch and pull request. See [docs/ISSUES.md](docs/ISSUES.md). |
 | `BUDGET_TOKENS`, `BUDGET_USD`, `BUDGET_DAY_TOKENS`, `BUDGET_DAY_USD` | empty | Spend caps: a lane's current task, and the lane over any 24 h, in tokens (fresh input + cache writes + output) or estimated dollars (at `PRICE_<model>`). `NAME_<lane>` sets one lane's. A lane over a cap gets no launch or relay until `cc-parallel budget lift`, and the wake a `CAP` event. A plan's cap is a `budget tokens=... usd=...` line in its `plan.md`. See [docs/BUDGETS.md](docs/BUDGETS.md). |
 | `BUDGET_ACTION` | `hold` | `block`: a capped lane's hooks also refuse its tool calls, so its turn winds down. |
+| `PACE`, `PACE_LOW`, `PACE_NORMAL`, `PACE_HIGH` | `off`, `75`, `90`, `100` | `on`: near the 5-hour or weekly Claude limit the relay holds low, then normal, then all launches (percent used), and starts them again when there is room. `PACE_<lane>` sets one lane's. See [docs/PACING.md](docs/PACING.md). |
+| `PRIORITY_TAGS` | empty | `tag=high\|normal\|low` pairs that give a task its priority when it has no `**Priority:**` line. |
 | `DASH`, `DASH_BIND`, `DASH_PORT` | `off`, `127.0.0.1`, `8765` | `on`: the relay keeps a read-only web page of the wall and serves it (needs `python3`). Loopback by default; `DASH_BIND=0.0.0.0` opens it to your network behind a token (`cc-parallel dash url`). See [docs/DASH.md](docs/DASH.md). |
 | `NTFY_URL`, `NTFY_TOKEN_FILE`, `NTFY_EVENTS` | empty, empty, `stop waiting capped held hold review merge` | Notifications to your phone through ntfy, with one-use buttons when `DASH_CONTROLS=on` (needs `curl`). See [docs/PHONE.md](docs/PHONE.md). |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. A launch queued for a resumed session nobody has given work to replaces it with a fresh session. |
