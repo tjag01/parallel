@@ -139,6 +139,27 @@ wait_for '[ "$(state B "$B")" = approve ]'; tick
 check "with MERGE_LAND=push it lands on the remote's main" wait_for 'git -C "$WORK/origin.git" show main:b8p.txt 2>/dev/null | grep -qx pushed'
 printf 'MERGE_LAND=local\n' >>"$C"
 
+# 7c. Lanes that push to the remote's main themselves, with a local main nobody updates: a review covers the commits the
+# lane made for its task, and nothing the other lanes landed before, between or after them.
+printf 'MERGE_QUEUE=off\n' >>"$C"; echo approve >"$HOME/verdict"
+P() { G -C "$1" fetch -q origin && G -C "$1" rebase -q origin/main && G -C "$1" push -q origin HEAD:main; }   # DIR: land by hand
+rv() { echo "$S/reviews/$1-$(G -C "$2" rev-parse --short=12 HEAD)"; }   # LANE DIR
+G -C "$B" fetch -q origin; G -C "$B" reset -q --hard origin/main; G -C "$CL" reset -q --hard origin/main
+task C O1; commit "$CL" old.txt "other work, earlier"; P "$CL"
+sleep 1; task B S1; commit "$B" s1a.txt "mine, first"; P "$B"
+commit "$CL" mid.txt "other work, between"; P "$CL"
+commit "$B" s1b.txt "mine, second"; G -C "$B" commit -q --amend -m "s1b.txt: amended"; P "$B"
+done_ B S1; tick; V="$(rv B "$B")"
+check "work the lane already pushed is still reviewed" wait_for '[ "$(state B "$B")" = approve ]'
+check "... as its own 2 commits" grep -q "REVIEW B: S1 .* queued (round 1, 2 commit(s), by round)" "$LOG"
+check "the diff holds both of them" bash -c "grep -q '^+mine, first' '$V/diff.patch' && grep -q '^+mine, second' '$V/diff.patch'"
+check "... and nothing other lanes landed" bash -c "! grep -q 'other work' '$V/diff.patch' && ! grep -q 'mid.txt\|old.txt' '$V/log.txt'"
+sleep 1; task B S2; G -C "$B" pull -q --ff-only origin main; commit "$B" s2a.txt "next, one"; commit "$B" s2b.txt "next, two"; P "$B"
+done_ B S2; tick; V="$(rv B "$B")"; wait_for '[ "$(state B "$B")" = approve ]'
+check "the next task's review leaves out the last task's commits" bash -c "grep -q '^+next, one' '$V/diff.patch' && grep -q '^+next, two' '$V/diff.patch' && ! grep -q 'mine,' '$V/diff.patch'"
+commit "$CL" late.txt "other work, late"; P "$CL"; sleep 1; task B S3; G -C "$B" pull -q --ff-only origin main; done_ B S3; tick
+check "a task that only pulled others' work has nothing to review" grep -q "REVIEW B: S3 is done with no commits ahead of" "$LOG"
+
 # 8. REVIEW_BY=lane, through the relay: lane B's work goes to a free lane (C) as a read-only review task; the verdict
 # file it writes comes back, and a launch queued for B --after-done waits for it.
 printf 'REVIEW_BY=lane\nMERGE_QUEUE=off\nREVIEW_LANES="C"\n' >>"$C"

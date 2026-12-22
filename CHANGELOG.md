@@ -4,13 +4,17 @@ Earlier versions are described in their commit messages (`git log`).
 
 ## 0.2.47 (22 Dec 2026)
 
-Reviews can save their verdict. Since 0.2.39 every review round (`REVIEW_BY=round`) ended in "no VERDICT line": 43 of 43
+Reviews can save their verdict, and cover the right commits. Since 0.2.39 every review round (`REVIEW_BY=round`) ended in "no VERDICT line": 43 of 43
 on two live sessions. The reviewer did review, but was refused permission to write `verdict.md`.
 
 - **The cause.** The round was allowed `Write(<path>)`. Claude Code accepts such a rule and never matches it; only
   `Edit(<path>)` covers its file-writing tools. The round now gets `Edit(<its verdict file>)`, and still nothing else.
 - **`plan close` had the same fault** and could not write its report. `plan new` worked, as it also passed `Edit`.
 - The reviewer may also run `git -C <worktree> log`, `show` and `diff`; some rounds reported git as refused.
+- **A review covers the lane's own work.** It took everything since the local target branch: with lanes that push to
+  the remote themselves and a local branch nobody updates, 125 commits for a one-commit task, cut at 400 KB before the
+  task's own change. It now takes the commits the lane made since it was launched on the task, read from the worktree's
+  reflog, and leaves out what other lanes landed before or between them. Work already pushed is reviewed too.
 - **Failing reviews are visible.** After three failures in a row `status` says so and `doctor` fails. The relay log's
   error line names the round's log, where the reviewer's answer is.
 - Tests: the stub reviewer now refuses a write without an `Edit(path)` rule, as Claude Code does.
