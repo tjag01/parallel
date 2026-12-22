@@ -74,7 +74,7 @@ set_use 92 "$H" 20 "$W"; check "92% at half the window: only high goes" bash -c 
 set_use 92 $((NOW + 300)) 20 "$W"; check "92% with 5 minutes left: only low waits" bash -c "'$CCP' pace | grep -q 'low-priority launches wait'"
 set_use 100 $((NOW + 300)) 20 "$W"; check "100%: everything waits" bash -c "'$CCP' pace | grep -q 'every launch waits'"
 set_use 10 "$H" 80 "$W"; check "the weekly limit counts too" bash -c "'$CCP' pace | grep -q 'low-priority launches wait'"
-set_use 99 $((NOW + 2)) 20 "$W"; sleep 3; check "a window past its reset holds nothing" bash -c "'$CCP' pace | grep -q '5-hour has reset, no new reading yet, weekly 20% .*every launch goes'"
+set_use 99 "$H" 20 "$W"; printf '99 %s %s\n' $((NOW - 1)) $((NOW - 60)) >"$U/five_hour"; check "a window past its reset holds nothing" bash -c "'$CCP' pace | grep -q '5-hour has reset, no new reading yet, weekly 20% .*every launch goes'"
 
 # The relay.
 task L1 '**Priority:** low'; task N1; task D1 '**Tags:** docs'; task H1 'Priority: High'; task D2 $'**Tags:** docs\n**Priority:** high'
@@ -98,7 +98,7 @@ check "the relay logs the change once" bash -c "[ \$(grep -c ' PACE ' '$LOG') -e
 "$CCP" queue A H1.md opus task --after-done >/dev/null
 check "a high launch behind a low one on its lane lets the low one go" wait_for "log_has 'launched A L1.md'"
 check "doctor passes" bash -c "'$CCP' doctor | grep -q '^ok    pacing: 5-hour 81%'"
-set_use 81 $(( $(date +%s) + 4 )) 95 "$W"; line z 96 $(( $(date +%s) + 5 )) 20 "$W"
+set_use 96 $(( $(date +%s) + 8 )) 20 "$W"
 sleep 1; check "still held before the reset" bash -c "! grep -q 'launched C D1.md' '$LOG'"
 check "the held launch goes by itself after the reset" wait_for "log_has 'launched C D1.md'"
 
