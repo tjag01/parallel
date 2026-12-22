@@ -4377,15 +4377,17 @@ handover_guard() { # DIR: in this process and the agent it starts, a push to MER
   export GIT_CONFIG_COUNT="$n"
 }
 handover_supersede() { # LANE CODE NEW-ID: the lane handed the task over again: an older review or queue entry of it no longer lands
-  local r st _e l s c
+  # Of this launch only: two tasks may share a code, and the earlier one's commits need not be in this hand-over.
+  local r st _e l s c q from; from="$(task_start "$1" "$2")"; [[ $from =~ ^[0-9]+$ ]] || return 0
   for r in "$REVIEWS"/"$1"-*/; do
     r="${r%/}"; [ -f "$r/state" ] && [ "${r##*/}" != "$3" ] && [ "$(kv "$r/info" lane)" = "$1" ] && [ "$(kv "$r/info" code)" = "$2" ] || continue
+    q="$(kv "$r/info" queued)"; [ "${q:-0}" -ge "$from" ] || continue
     read -r st _ <"$r/state"
     case "$st" in queued|round) : >"$r/superseded"; echo superseded >"$r/state"; blog "REVIEW $1: $2 ${r##*-} replaced by a newer hand-over" ;;
       running|lane) : >"$r/superseded" ;; esac
   done
   [ -s "$MERGE/queue" ] || return 0
-  while read -r _e l s c _; do [ "$l" = "$1" ] && [ "$c" = "$2" ] && merge_drop "$s" && blog "MERGE $1: $2 ${s:0:8} taken off: a newer hand-over replaces it"; done < <(cat -- "$MERGE/queue")
+  while read -r _e l s c _; do [ "$l" = "$1" ] && [ "$c" = "$2" ] && [ "$_e" -ge "$from" ] && merge_drop "$s" && blog "MERGE $1: $2 ${s:0:8} taken off: a newer hand-over replaces it"; done < <(cat -- "$MERGE/queue")
   return 0
 }
 handover_status() { # status's hand-over line
