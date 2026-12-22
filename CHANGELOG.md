@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.51 (22 Dec 2026)
+## 0.2.52 (22 Dec 2026)
 
 `cc-parallel trim` frees disk without throwing build caches away. Off in the relay until `GC_TRIM=on`.
 
