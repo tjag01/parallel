@@ -117,6 +117,7 @@ GC_TRIM="off"                      # on: the relay trims every GC_TRIM_EVERY s, 
 GC_TRIM_EVERY=3600
 GC_TRIM_HOURS=24                   # also drop a crate's incremental folder not written for this many hours (its next change compiles
                                    # in full once); empty: only the leftovers beside a newer session, which cost nothing
+GC_TRIM_SKIP="target/*-scratch"    # globs under each lane dir that trim never enters (task drafts and evidence); empty: none
 AUTO_UPDATE="restart"              # restart: the relay restarts itself, between two polls, when the installed cc-parallel is a
                                    # newer version than the one it runs. pull: also fetch this checkout's upstream every
                                    # AUTO_UPDATE_EVERY s and fast-forward to a newer version first. off: neither (docs/UPDATE.md)
@@ -5946,6 +5947,12 @@ trim_dirs() { # LANE-DIR -> every cargo incremental folder under it (its profile
     -o -path '*/release/deps' -o -path '*/release/build' \) -prune -o -type d -name incremental -prune -print 2>/dev/null |
     while IFS= read -r i; do [ -f "${i%/*}/.cargo-lock" ] && printf '%s\n' "$i"; done
 }
+trim_skipped() { # PATH-UNDER-THE-LANE -> 0 when GC_TRIM_SKIP covers it
+  local g; local -a globs; read -ra globs <<<"$GC_TRIM_SKIP"   # read, not a for over the words: those would match files here
+  # shellcheck disable=SC2053  # a glob on purpose
+  for g in ${globs[@]+"${globs[@]}"}; do g="${g%/}"; [[ "$1" == $g || "$1" == $g/* ]] && return 0; done
+  return 1
+}
 trim_scan() { # INCREMENTAL-DIR [size]: sets TRIM_OLD (leftover sessions) and TRIM_STALE (whole crate folders); with size, TRIM_KB
   local LC_ALL=C c s n newest ts nts nowS kb old; nowS="$(date +%s)"
   TRIM_OLD=(); TRIM_STALE=(); TRIM_KB=0
@@ -6014,6 +6021,7 @@ cmd_trim() {
     d="$(abs_dir "$d")" || continue
     while IFS= read -r i; do
       prof="${i%/*}"
+      trim_skipped "${i#"$d"/}" && continue
       if [ "$dry" = 0 ]; then
         for bin in "$prof"/.cc-parallel-trim.*; do   # left by a trim that was stopped while deleting
           [ -d "$bin" ] && [ ! -L "$bin" ] && rm -rf -- "$bin" && echo "trim: finished removing $bin (left by an earlier trim)"

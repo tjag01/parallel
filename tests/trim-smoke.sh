@@ -44,6 +44,9 @@ session "$B/wrap-3c4d" zzzzzzzzzz aaaa old; session "$B/wrap-3c4d" 10000000000 b
 session "$B/stale-5e6f" hpbq28gbl8 aaaa hash1; touch -t "$(ago 172800)" "$B/stale-5e6f/s-hpbq28gbl8-aaaa-hash1"
 # Not cargo's: a folder called incremental with no .cargo-lock beside it.
 mkdir -p "$L/b/src/incremental/foo-1a2b/s-1-2-3" "$L/b/src/incremental/foo-1a2b/s-2-2-3"
+# A task's scratch folder: left alone, whatever is in it (GC_TRIM_SKIP).
+X="$L/b/target/q1-scratch/clone/target/debug"; mkdir -p "$X"; : >"$X/.cargo-lock"
+session "$X/incremental/foo-1a2b" hpbq28gbl8 aaaa hash1; session "$X/incremental/foo-1a2b" hpbq39tc2t bbbb hash2
 # C: a build holds cargo's lock.
 if [ "$HAVE_FLOCK" = 1 ]; then flock "$L/c/target/debug/.cargo-lock" sleep 300 >/dev/null 2>&1 & PIDS="$PIDS $!"
 else printf 'working %s hook\n' "$(date +%s)" >"$ST/C"; fi
@@ -66,6 +69,7 @@ check "a longer time counts as later" bash -c "[ -d '$B/wrap-3c4d/s-10000000000-
 check "a crate folder unused for GC_TRIM_HOURS goes" test ! -e "$B/stale-5e6f"
 check "libraries and programs stay" test -e "$L/b/target/debug/deps/libfoo.rlib"
 check "an incremental folder that is not cargo's stays" test -d "$L/b/src/incremental/foo-1a2b/s-1-2-3"
+check "a task's scratch folder is never entered" test -d "$X/incremental/foo-1a2b/s-hpbq28gbl8-aaaa-hash1"
 check "nothing goes while a build runs (C)" test -d "$L/c/target/debug/incremental/foo-1a2b/s-hpbq28gbl8-aaaa-hash1"
 check "... and it says so" grep -q "skip $L/c/target/debug/incremental" "$WORK/trim.out"
 if [ "$HAVE_FLOCK" = 1 ]; then
@@ -111,6 +115,10 @@ if [ "$HAVE_FLOCK" = 1 ] && command -v cargo >/dev/null 2>&1 && cargo --version 
   echo 'pub fn c() -> u32 { 3 }' >>"$A/src/lib.rs"
   check "cargo: the next change builds" bash -c "cd '$A' && RUSTFLAGS= cargo rustc --offline --lib -- 2>&1 | grep -q Finished"
 else echo "skip the real build (no cargo or no flock)"; fi
+
+printf 'GC_TRIM_SKIP=""\n' >>"$CFG"
+if [ "$HAVE_FLOCK" = 1 ]; then "$CCP" trim >/dev/null 2>&1
+  check "... unless GC_TRIM_SKIP is empty" test ! -e "$X/incremental/foo-1a2b/s-hpbq28gbl8-aaaa-hash1"; fi
 
 echo "trim-smoke: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

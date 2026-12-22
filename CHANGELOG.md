@@ -10,7 +10,8 @@ Earlier versions are described in their commit messages (`git log`).
   171 GB of it was sessions rustc keeps beside a newer one. `gc` could only delete a whole `target/debug`, which the
   lane then built again: 1.8 TB removed in five days, back to about 170 GB a lane within ten hours.
 - **What goes.** Older and unfinished incremental sessions, and crate folders not written for `GC_TRIM_HOURS` (24). The
-  newest finished session, libraries, programs and tests stay, so nothing is rebuilt.
+  newest finished session, libraries, programs and tests stay, so nothing is rebuilt. Task scratch folders
+  (`GC_TRIM_SKIP`, `target/*-scratch`) are never entered.
 - **Safe while a lane works.** It takes cargo's own build lock without waiting and skips the folder when a build has it.
   Without a `flock` command (macOS) it leaves working lanes and recently used folders alone, as `gc` does.
 - With `GC_TRIM=on` the relay trims every `GC_TRIM_EVERY` seconds, in the background. A low disk is trimmed first; whole

@@ -30,6 +30,8 @@ It removes, from every cargo `incremental` folder under each local lane:
 - a crate's whole incremental folder when it was not written for `GC_TRIM_HOURS` (24). That crate compiles in full once
   when it next changes. Set `GC_TRIM_HOURS=""` to keep these.
 
+It never enters a task's scratch folder (`GC_TRIM_SKIP`, by default `target/*-scratch`), where drafts and evidence live.
+
 Libraries, programs and tests stay, so a build that was up to date still is.
 
 It is safe while a lane works. Cargo locks a build folder for as long as it compiles; trim takes the same lock without
@@ -46,6 +48,7 @@ Sizes are what `du` says. On a compressed disk (btrfs, ZFS) the space you get ba
 | `GC_TRIM` | `off` | `on`: the relay trims by itself, in the background |
 | `GC_TRIM_EVERY` | `3600` | at most once in this many seconds |
 | `GC_TRIM_HOURS` | `24` | see above; empty keeps crate folders whatever their age |
+| `GC_TRIM_SKIP` | `target/*-scratch` | globs under each lane that trim leaves alone; empty: none |
 
 With `GC_GLOBS` set as well, trim goes first. When free space is under `GC_MIN_FREE_GB`, the relay trims, looks again
 five minutes later, and only then removes whole caches (`gc`). Lanes on other machines are not trimmed; run it there.
