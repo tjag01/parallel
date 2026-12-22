@@ -2560,6 +2560,409 @@ cmd_report() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
+# bottleneck: where the lanes' time went, and what they waited for (docs/BOTTLENECK.md). Read-only. It needs no counting
+# ahead of time: relay.log has every state change, hold and launch, sprints.log every task's start and end, and the
+# lanes' transcripts what ran between two messages (tests, builds) and what ended each pause.
+#   bottleneck [--days N] [--lane L] [--md | --json]   the last N days (REPORT_DAYS)
+# ---------------------------------------------------------------------------------------------------------------
+bn_py() { # the reader: python3's standard library only; it opens files to read and writes none
+  cat <<'PY'
+import calendar, glob, json, os, re, statistics, sys, time
+status, relay, now, days, only, mode, session, holdfile, locks = sys.argv[1:10]
+now, days = int(now), int(days)
+cut = now - days * 86400
+lanes = []                                             # (lane, its directory, "own" when no one else works there)
+for line in sys.stdin:
+    p = line.rstrip("\n").split("\t")
+    if len(p) == 3: lanes.append(p)
+
+# What a stretch of lane time is. The order is the order of the tables; "hint" is what shortens that wait.
+KINDS = [
+    ("work", "working (thinking, reading, editing)", ""),
+    ("test", "running tests", "run fewer or narrower tests per step, or share a build cache between lanes"),
+    ("build", "building", "share a build cache between lanes"),
+    ("land", "pushing, rebasing, watching CI", "land finished work through one queue, several changes at a time"),
+    ("job", "its own timer or other background job", "check what its waits are for; a sleep loop often waits longer than the job"),
+    ("lock", "a lock another lane holds", "hold the lock for less time"),
+    ("machine", "machine hold (memory, load, HOLD_FILE)", "smaller builds, fewer lanes at once, or another machine"),
+    ("review", "review or the merge queue", "faster reviews, or let the next task start before the verdict"),
+    ("files", "files another lane is changing", "queue tasks that touch other files"),
+    ("held", "paused, capped or its host is away", "lift the pause or cap, or bring the host back"),
+    ("start", "its next launch getting under way", "see the HOLD lines in relay.log"),
+    ("answer", "stopped mid-task, for an answer", "answer stops sooner, or say in the task what to do in the usual cases"),
+    ("note", "paused by a note sent to it", "send the resume note sooner"),
+    ("limit", "a Claude usage limit", "pace low-value tasks so the limit is not reached"),
+    ("task", "finished, nothing queued for it", "queue more tasks, or let any free lane take the next one"),
+]
+NAME = {k: n for k, n, _ in KINDS}
+HINT = {k: h for k, _, h in KINDS}
+BUSY = ("work", "test", "build", "land")
+
+def iso(s):
+    try: return calendar.timegm(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError: return None
+def lines(path):
+    try:
+        with open(path, errors="replace") as f: yield from f
+    except OSError: return
+def minus(a, b, cuts):                                 # [a,b) without the sorted, disjoint intervals in cuts
+    for x, y in cuts:
+        if y <= a: continue
+        if x >= b: break
+        if x > a: yield a, x
+        a = max(a, y)
+        if a >= b: return
+    if a < b: yield a, b
+def clip(a, b, ivs):
+    for x, y in ivs:
+        if y > a and x < b: yield max(a, x), min(b, y)
+def merged(ivs):
+    out = []
+    for a, b in sorted(ivs):
+        if b <= a: continue
+        if out and a <= out[-1][1]: out[-1][1] = max(b, out[-1][1])
+        else: out.append([a, b])
+    return out
+
+# --- relay.log: states, launches queued and sent, why each was held, the relay's own gaps -------------------------
+states, queued, notes, hold_on = {}, {}, {}, []        # queued: lane -> file -> [from, to, [(t, reason)...]]
+off, asleep, pipe = [], [], {"review": [], "merge": []}
+last, up, hold_from, rq, mq = None, None, None, {}, {}
+first_log = None
+NAMED = re.compile(r"^([A-Za-z0-9]+)-(\d{8}T\d{6})(?:-\d\d)?-(relay|launch)\.txt$")
+def q_at(m, t):
+    try: at = calendar.timegm(time.strptime(m.group(2), "%Y%m%dT%H%M%S"))
+    except ValueError: at = t
+    return at if at <= t else t
+for line in lines(os.path.join(relay, "log", "relay.log")):
+    w = line.rstrip("\n").split(" ", 3)
+    t = iso(w[0]) if len(w) > 1 else None
+    if t is None: continue
+    first_log = first_log or t
+    k, rest = w[1], " ".join(w[2:])
+    if k == "START":
+        if last is not None and t - last > 120: off.append((last, t))
+        up = True
+    elif k == "RESUME":
+        m = re.match(r"after (\d+)s", rest)
+        if m and int(m.group(1)) > 120: asleep.append((t - int(m.group(1)), t))
+    elif k == "STATE":
+        m = re.match(r"(\S+) \S+ -> (\S+)", rest)
+        if m: states.setdefault(m.group(1), []).append((t, m.group(2)))
+    elif k == "MACHINE":
+        if rest.startswith("HOLD"): hold_from = hold_from or t
+        elif rest.startswith("FREE"):
+            if hold_from: hold_on.append((hold_from, t))
+            hold_from = None
+    elif k in ("HOLD", "SENT", "REJECT", "STALE") and ": " in rest:
+        f, why = rest.split(": ", 1); m = NAMED.match(f)
+        if m and m.group(3) == "launch":
+            q = queued.setdefault(m.group(1), {}).setdefault(f, [q_at(m, t), None, []])
+            if k == "HOLD": q[2].append((t, why))
+            else: q[1] = t
+        elif m and k == "SENT":
+            x = re.search(r"\(([^ )]+)", why); notes.setdefault(m.group(1), []).append((t, x.group(1) if x else ""))
+    elif k == "REVIEW":
+        m = re.match(r"(\S+): (.+) ([0-9a-f]{8}) (queued|approve|changes|error)\b", rest)
+        if m:
+            key = (m.group(1), m.group(3))
+            if m.group(4) == "queued": rq[key] = t
+            elif key in rq: pipe["review"].append((t, t - rq.pop(key), m.group(4)))
+    elif k == "MERGE":
+        m = re.match(r"(\S+): (.+) ([0-9a-f]{8}) (queued to land|landed|\S+)", rest)
+        if m:
+            key = (m.group(1), m.group(3))
+            if m.group(4) == "queued to land": mq[key] = t
+            elif key in mq: pipe["merge"].append((t, t - mq.pop(key), m.group(4)))
+    last = t
+if hold_from: hold_on.append((hold_from, now))
+off, asleep, hold_on = merged(off), merged(asleep), merged(hold_on)
+
+def why_kind(why):
+    for k, rx in (("machine", r"^machine |^host hold|^held by hand|HOLD_LAUNCH_GAP|HOLD_M(IN|AX)_|memory|\bload\b|temperature"),
+                  ("review", r"in review|review asked|merge queue"), ("files", r"claims let"),
+                  ("held", r"is paused|is capped|cannot be reached"),
+                  ("start", r"still running|has not run|exit dialog|feedback-draft|no window|is at '|queued earlier|another follow-on")):
+        if re.search(rx, why): return k
+    return "held"
+
+# --- each lane's tasks: closed ones from sprints.log, the current one from its status files ------------------------
+tasks = {}
+for line in lines(os.path.join(status, "sprints.log")):
+    f = line.split()
+    if len(f) >= 7 and f[0].isdigit() and f[6].isdigit(): tasks.setdefault(f[1], []).append([int(f[6]), int(f[0]), f[2], f[5]])
+for l, _, _ in lanes:
+    f = next(lines(os.path.join(status, l + ".sprint")), "").split()
+    if len(f) < 2 or not f[0].isdigit(): continue
+    end = None
+    for x in (".done", ".done.used"):
+        d = next(lines(os.path.join(status, l + x)), "").split()
+        if len(d) > 1 and d[1].isdigit() and int(d[1]) > int(f[0]): end = max(end or 0, int(d[1]))
+    tasks.setdefault(l, []).append([int(f[0]), end, f[1], "done" if end else "running"])
+for v in tasks.values(): v.sort(key=lambda x: x[0])
+
+# --- transcripts: what the lane was doing between any two of its messages ------------------------------------------
+hold_name = re.escape(os.path.basename(holdfile)) if holdfile else r"(?!)"
+lock_names = "|".join([re.escape(os.path.basename(x.split("=", 1)[1])) for x in locks.split() if "=" in x] + [r"\bflock\b"])
+LOOPS = re.compile(r"\bsleep\s+[\d$\"]|\buntil\b|\bwhile\b")
+CLASS = [
+    ("test", re.compile(r"\bcargo\s+(\+\S+\s+)?(nextest|test|kani|fuzz|miri|bench)\b|\bkani\b|\b(py|vi)test\b|\bjest\b|\bplaywright\s+test|\bgo\s+test\b|\bctest\b"
+                        r"|\bmake\b[^|;&\n]*\b(test|check|verify)|\b(npm|pnpm|yarn)\s+(run\s+)?test|\bgradlew?\b[^|;&\n]*([tT]est|[cC]heck)|\bsmoke\S*\.sh|\b(run|bash|sh|\./)\S*tests?\S*\.sh")),
+    ("build", re.compile(r"\bcargo\s+(\+\S+\s+)?(build|check|clippy|run|doc|ndk|xtask|install)\b|\bmake\b|\bgradlew?\b|\b(npm|pnpm|yarn)\s+(run\s+)?build|\btsc\b|\bdocker\s+build|\bninja\b|\bgo\s+build\b|\bqemu-system")),
+    ("land", re.compile(r"\bgit\b[^|;&\n]*\s(push|pull|fetch|rebase)\b|\bgh\s+(pr|run)\b")),
+]
+def classify(tool, inp):
+    if tool in ("AskUserQuestion", "ExitPlanMode"): return "answer"
+    if tool in ("ScheduleWakeup", "CronCreate"): return "job"
+    cmd = inp.get("command") if isinstance(inp, dict) else None
+    if not isinstance(cmd, str): return "work"         # reads, edits, helpers: the lane's own work
+    if LOOPS.search(cmd):
+        if re.search(hold_name, cmd): return "machine"
+        if re.search(lock_names, cmd): return "lock"
+    for k, rx in CLASS:
+        if rx.search(cmd): return k
+    return "job" if LOOPS.search(cmd) else "work"
+LIMIT = re.compile(r"(hit|reached) your .{0,40}limit|usage limit|limit reached", re.I)
+
+def projects(d):
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    return {os.path.join(base, "projects", re.sub(r"[^A-Za-z0-9]", "-", p)) for p in (d, os.path.realpath(d))}
+
+def records(l, d, own):                                # the lane's messages: (t, what, detail, session)
+    known, dirs, out, seen, jobs = set(), projects(d), [], set(), {}
+    for line in lines(os.path.join(status, l + ".sessions")):
+        p = line.rstrip("\n").split(" ", 1)
+        if len(p) == 2 and p[1]: known.add(p[1])
+    files = {f for x in dirs for f in glob.glob(os.path.join(glob.escape(x), "*.jsonl"))} | known
+    starts = [x[0] for x in tasks.get(l, [])]
+    for f in sorted(files):
+        try:
+            if os.path.getmtime(f) < cut: continue
+        except OSError: continue
+        got, mine = [], own == "own" or f in known
+        for line in lines(f):
+            if '"type":"assistant"' not in line and '"type":"user"' not in line: continue
+            try: r = json.loads(line)
+            except ValueError: continue
+            if not isinstance(r, dict) or r.get("isSidechain") or r.get("type") not in ("assistant", "user"): continue
+            t = iso(r.get("timestamp") or ""); msg = r.get("message")
+            if t is None or not isinstance(msg, dict): continue
+            if not got and not mine:                   # a directory shared with other work: only sessions this lane's launches began
+                mine = any(-5 <= t - s <= 180 for s in starts)
+                if not mine: break
+            u = r.get("uuid")
+            if u in seen: continue
+            seen.add(u)
+            c = msg.get("content"); parts = c if isinstance(c, list) else [{"type": "text", "text": c if isinstance(c, str) else ""}]
+            parts = [p for p in parts if isinstance(p, dict)]
+            text = " ".join(p.get("text") or "" for p in parts if p.get("type") == "text")
+            if r["type"] == "assistant":
+                uses = [(p.get("id"), classify(p.get("name"), p.get("input"))) for p in parts if p.get("type") == "tool_use"]
+                jobs.update(uses)
+                if r.get("isApiErrorMessage"): got.append((t, "limit" if LIMIT.search(text) else "end", None, f))
+                elif uses: got.append((t, "use", uses, f))
+                elif msg.get("stop_reason") in ("end_turn", "stop_sequence", "refusal", "max_tokens"): got.append((t, "end", None, f))
+                else: got.append((t, "say", None, f))
+            else:
+                res = [p.get("tool_use_id") for p in parts if p.get("type") == "tool_result"]
+                if res: got.append((t, "result", res, f))
+                elif text.startswith("[Request interrupted"): got.append((t, "end", None, f))
+                elif text.lstrip().startswith(("<command-", "<local-command")): continue
+                elif "<task-notification>" in text[:200]:
+                    m = re.search(r"<tool-use-id>([^<]+)", text); got.append((t, "job", m.group(1) if m else None, f))
+                else: got.append((t, "prompt", text[:200], f))
+        out += got
+    out.sort(key=lambda x: x[0])
+    return [(t, k, (jobs.get(x) or "job") if k == "job" else x, f) for t, k, x, f in out]
+
+def lane_time(l, d, own):                              # -> the lane's stretches: [from, to, kind, task]
+    tk = tasks.get(l, [])
+    if not tk or (tk[0][0] >= now): return []
+    begin = max(cut, tk[0][0])
+    st = states.get(l, [])
+    def ivs(name): return [(t, st[i + 1][0] if i + 1 < len(st) else now) for i, (t, s) in enumerate(st) if s == name]
+    waiting, rec = ivs("waiting"), records(l, d, own)
+    segs, idle = [], []                                # busy stretches, and idle ones the transcript explains
+    pend, ends = {}, True
+    for i, (t, k, x, f) in enumerate(rec):
+        nt, nk, nx, nf = rec[i + 1] if i + 1 < len(rec) else (now, None, None, None)
+        if k == "use": pend.update(x)
+        elif k == "result":
+            for u in x: pend.pop(u, None)
+        elif k in ("end", "limit", "prompt", "job"): pend = {}
+        if nt <= t: continue
+        gap, live = nt - t, nf == f
+        if not live:                                   # its session ended here, or this is where it stands now
+            live = nk is None and gap < 3600 and bool(st) and st[-1][1] == "working"
+        if k == "limit": idle.append((t, nt, "limit")); continue
+        if k == "end" or not live:
+            idle.append((t, nt, nx if nk == "job" and nx != "answer" else None)); pend = {} if not live else pend; continue
+        if gap >= 600 and (any(clip(t, nt, asleep)) or (gap >= 7200 and any(clip(t, nt, off)))): idle.append((t, nt, None)); continue
+        kinds = set(pend.values()) or {"work"}
+        kind = next((q for q in ("answer", "machine", "lock", "test", "build", "land", "job") if q in kinds), "work")
+        if gap < 2: kind = "work"
+        ask = [] if kind == "answer" or gap < 60 else list(clip(t, nt, waiting))    # a permission prompt: its state says waiting
+        for a, b in ask: segs.append((a, b, "answer"))
+        for a, b in minus(t, nt, ask): segs.append((a, b, kind))
+    spans = [(r[0], r[1]) for r in idle] + [(a, b) for a, b, _ in segs]
+    for i, x in enumerate(tk):                         # a task with no transcript here (another agent, another host): its states
+        a, b = x[0], tk[i + 1][0] if i + 1 < len(tk) else now
+        if not any(clip(a, b, spans)): segs += [(p, q, "work") for p, q in clip(a, b, ivs("working"))]
+    busy = merged([(a, b) for a, b, _ in segs]); dark = merged(off + asleep)
+    qs = sorted(((q[0], q[1] or now, q[2]) for q in queued.get(l, {}).values()), key=lambda q: q[0])
+    out = []
+    def put(a, b, k, c):
+        a, b = max(a, begin), min(b, now)
+        if b > a: out.append([a, b, k, c])
+    def code(t):
+        c = "-"
+        for x in tk:
+            if x[0] <= t: c = x[2]
+        return c
+    for a, b, k in segs: put(a, b, k, code(a))
+    def nothing(a, b, k, c):                           # idle time, less what the relay was not there to see
+        for p, q in clip(a, b, dark): put(p, q, "off", c)
+        for p, q in minus(a, b, dark): put(p, q, k, c)
+    def between(a, b, c):                              # after done: held for a reason, or nothing queued
+        rest = [(a, b)]
+        for qa, qb, why in qs:
+            nxt = []
+            for p, q in rest:
+                x, y = max(p, qa), min(q, qb)
+                if x >= y: nxt.append((p, q)); continue
+                if p < x: nxt.append((p, x))
+                if y < q: nxt.append((y, q))
+                marks = [(t, why_kind(w)) for t, w in why] or [(qa, "start")]
+                marks = [(qa, marks[0][1])] + marks[1:] + [(qb, None)]
+                for (m, k), (n, _) in zip(marks, marks[1:]):
+                    if min(n, y) > max(m, x): nothing(max(m, x), min(n, y), k, c)
+            rest = nxt
+        for p, q in rest: nothing(p, q, "task", c)
+    def inside(a, b, c):                               # mid-task and idle: what ended it says what it waited for
+        known = []
+        for p, q, k in idle:
+            if k and p < b and q > a: x, y = max(a, p), min(b, q); known.append((x, y)); nothing(x, y, k, c)
+        ns = notes.get(l, [])
+        for p, q in minus(a, b, merged(known)):
+            if q - p < 300 and any(p == x[0] for x in tk): nothing(p, q, "start", c); continue   # its session is coming up
+            before = [n for t, n in ns if t <= p + 60]
+            nothing(p, q, "note" if before and re.search(r"pause|hold", before[-1], re.I) and not re.search(r"resume", before[-1], re.I) else "answer", c)
+    for i, (s, e, c, o) in enumerate(tk):
+        nxt = tk[i + 1][0] if i + 1 < len(tk) else now
+        e = min(e, nxt) if e else nxt
+        for a, b in minus(max(s, begin), max(e, begin), busy): inside(a, b, c)
+        for a, b in minus(max(e, begin), max(nxt, begin), busy): between(a, b, c)
+    out.sort(key=lambda x: x[0])
+    join = []
+    for x in out:                                      # one wait is one wait, though several records make it up
+        if join and join[-1][2] == x[2] and x[0] - join[-1][1] <= 1: join[-1][1] = max(x[1], join[-1][1])
+        else: join.append(x)
+    return join
+
+every = {l: lane_time(l, d, own) for l, d, own in lanes if only in ("", l)}
+every = {l: v for l, v in every.items() if v}
+def dur(s): return "%dh%02dm" % (s // 3600, s % 3600 // 60) if s >= 3600 else "%dm%02ds" % (s // 60, s % 60)
+def med(v): return int(statistics.median(v)) if v else 0
+def stamp(t): return time.strftime("%d %b %H:%M", time.gmtime(t))
+
+tot, per, runs = {}, {}, {}
+for l, v in every.items():
+    p = per.setdefault(l, {})
+    for a, b, k, c in v:
+        tot[k] = tot.get(k, 0) + b - a; p[k] = p.get(k, 0) + b - a
+        if b - a >= 60: runs.setdefault(k, []).append(b - a)
+on = sum(s for k, s in tot.items() if k != "off")
+edges = []                                             # how many lanes were busy, or building and testing, at once
+for v in every.values():
+    for a, b, k, c in v:
+        if k in BUSY: edges += [(a, 1, 0), (b, -1, 0)]
+        if k in ("test", "build"): edges += [(a, 0, 1), (b, 0, -1)]
+edges.sort(); at, n, h = None, 0, 0; busy_at, heavy_at = {}, {}
+for t, x, y in edges:
+    if at is not None: busy_at[n] = busy_at.get(n, 0) + t - at; heavy_at[h] = heavy_at.get(h, 0) + t - at
+    at = t; n += x; h += y
+span = now - min((v[0][0] for v in every.values()), default=now)
+dark_s = sum(b - a for a, b in clip(now - span, now, merged(off + asleep)))
+ended = [x for l in every for x in tasks.get(l, []) if x[1] and x[1] >= now - span and x[3] != "running"]
+landed = [x for x in ended if x[3] == "done"]
+hold_s = sum(b - a for a, b in clip(now - span, now, hold_on))
+waits = sorted(((b - a, l, a, k, c) for l, v in every.items() for a, b, k, c in v if k not in BUSY + ("off",)), reverse=True)
+after = {k: [x for x in v if x[0] >= now - span] for k, v in pipe.items()}
+
+if mode == "json":
+    print(json.dumps({"session": session, "from": now - span, "to": now, "seconds": tot, "lanes": per, "tasks_ended": len(ended), "tasks_done": len(landed),
+        "median_wait": {k: med(v) for k, v in runs.items()}, "waits": {k: len(v) for k, v in runs.items()}, "busy_lanes_seconds": busy_at, "building_lanes_seconds": heavy_at,
+        "relay_off_seconds": dark_s, "machine_hold_seconds": hold_s, "after_done": {k: {"count": len(v), "median": med([x[1] for x in v])} for k, v in after.items()},
+        "longest": [{"lane": l, "from": a, "seconds": s, "kind": k, "task": c} for s, l, a, k, c in waits[:20]]}, sort_keys=True))
+    sys.exit()
+
+md = mode == "md"
+def head(s): print("\n### %s\n" % s if md else "\n" + s)
+def table(rows):
+    if md:
+        for i, r in enumerate(rows):
+            print("| " + " | ".join(r) + " |")
+            if i == 0: print("|" + "---|" * len(r))
+        return
+    w = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows: print("  " + "  ".join(c.ljust(w[i]) for i, c in enumerate(r)).rstrip())
+print(("## What slows the lanes: %s, last %d day(s)%s\n" if md else "bottleneck: %s, the last %d day(s)%s") % (session, days, ", lane " + only if only else ""))
+if not on: print("no lane had a task on record in that time"); sys.exit()
+if now - span > cut + 3600: print("(the record of tasks starts %s UTC, so this covers %s)" % (stamp(now - span), dur(span)))
+pct = lambda s, of=on: "%d%%" % (100 * s / of + 0.5) if of else "-"
+b = sum(tot.get(k, 0) for k in BUSY); lost = sorted(((s, k) for k, s in tot.items() if k not in BUSY + ("off",)), reverse=True)
+print("%s of lane time: %s busy, %s waiting. %d task(s) done, %.1f a day" % (dur(on), pct(b), pct(on - b), len(landed), len(landed) * 86400 / max(span, 1)))
+if lost:
+    s, k = lost[0]
+    print("biggest wait: %s, %s of lane time (%s). What helps: %s" % (NAME[k], pct(s), dur(s), HINT[k]))
+head("Where lane time went")
+rows = [["WHAT", "TIME", "SHARE", "TIMES", "MEDIAN", "LONGEST"]]
+for k, name, _ in KINDS:
+    if tot.get(k): r = runs.get(k, []); rows.append([name, dur(tot[k]), pct(tot[k]), str(len(r)), dur(med(r)) if r else "-", dur(max(r)) if r else "-"])
+table(rows)
+print(("\n" if md else "  ") + "(TIMES counts stretches of a minute or more%s)" % ("; %s with the relay off or the machine asleep is left out" % dur(tot["off"]) if tot.get("off") else ""))
+head("By lane, share of its time")
+cols = [k for k, _, _ in KINDS if tot.get(k, 0) >= on / 200]
+rows = [["LANE", "TIME"] + [k.upper() for k in cols]]
+for l, p in per.items():
+    o = sum(s for k, s in p.items() if k != "off"); rows.append([l, dur(o)] + [pct(p.get(k, 0), o) for k in cols])
+table(rows)
+if len(per) > 1:
+    head("Lanes busy at once")
+    live = max(span - dark_s, 1); most = max(busy_at, default=0)
+    print(("" if md else "  ") + "%.1f of %d on average, %d at most; %.1f building or testing on average, %d at most" % (
+        sum(n * s for n, s in busy_at.items()) / live, len(per), most, sum(n * s for n, s in heavy_at.items()) / live, max(heavy_at, default=0)))
+    if hold_s: print(("\n" if md else "  ") + "HOLD_FILE or a machine limit held launches for %s of it" % dur(hold_s))
+if after["review"] or after["merge"]:
+    head("After a task is done (a lane may already be on its next one)")
+    for k, what in (("review", "review: done to verdict"), ("merge", "merge queue: approved to landed")):
+        v = [x[1] for x in after[k]]
+        if v: print(("- " if md else "  ") + "%s: %d, median %s, longest %s" % (what, len(v), dur(med(v)), dur(max(v))))
+head("Longest waits")
+table([["LANE", "FROM (UTC)", "TIME", "TASK", "WAITING FOR"]] + [[l, stamp(a), dur(s), c, NAME[k]] for s, l, a, k, c in waits[:10]])
+PY
+}
+cmd_bottleneck() {
+  local days="$REPORT_DAYS" lane="" mode=text l d own use="usage: cc-parallel bottleneck [--days N] [--lane L] [--md | --json]"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --days) [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "bottleneck: --days takes a whole number of days"; days="$2"; shift 2 ;;
+      --lane) is_lane "${2:-}" || die "bottleneck: no lane '${2:-}'"; lane="$2"; shift 2 ;;
+      --md) mode=md; shift ;;
+      --json) mode=json; shift ;;
+      *) die "bottleneck: $use" ;;
+    esac
+  done
+  [[ $days =~ ^[1-9][0-9]*$ ]] || die "bottleneck: REPORT_DAYS must be a whole number of days"
+  command -v python3 >/dev/null 2>&1 || die "bottleneck: python3 is needed to read the lanes' transcripts"
+  need_repo
+  for l in $LANES; do
+    d="$(lane_dir "$l")"; own=own; [ "$d" = "$REPO" ] && own=shared   # the main checkout may hold sessions that were no lane's
+    printf '%s\t%s\t%s\n' "$l" "$d" "$own"
+  done | python3 -I -c "$(bn_py)" "$STATUS" "$RELAY" "$(date +%s)" "$days" "$lane" "$mode" "$SESSION" "$HOLD_FILE" "$LOCKS"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
 # plan: one goal split across lanes (docs/PLANS.md). A plan is a directory $PLANS/<code>/ holding plan.md and its
 # sprint files. Lines of plan.md that start with "lane" are the plan; everything else is for people:
 #   lane <LANE> <sprint file> <model> <mode> touch=<glob>[,<glob>...]
@@ -6194,6 +6597,8 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          lift a capped lane's caps until its next launch, or a plan's (docs/BUDGETS.md)
   cc-parallel report [CODE] [--days N] [--lane L] [--md]   what got done and what it cost: totals, by lane, model
                                          and day, each task; or one plan's sprints against its budget (read-only)
+  cc-parallel bottleneck [--days N] [--lane L] [--md | --json]   where lane time went: working, testing, building,
+                                         or waiting, and for what: a task, an answer, memory, review (read-only)
   cc-parallel hold [WHY] | release        hold every launch by hand, or lift that hold (HOLD_FILE is left alone)
   cc-parallel pause LANE [WHY] | resume LANE   the relay sends that lane nothing new; its running session goes on
   cc-parallel dash render|serve|url|token   the wall as a web page (DASH=on: the relay keeps it up); loopback by
@@ -6248,6 +6653,7 @@ case "$sub" in
   land-tick) landed_watch; review_tick; merge_tick ;;   # internal: what the relay runs for review and the merge queue (tests)
   budget) cmd_budget "$@" ;;
   report) cmd_report "$@" ;;
+  bottleneck) cmd_bottleneck "$@" ;;
   pause|resume|hold|release) cmd_ctl "$sub" "$@" ;;
   doctor) cmd_doctor "$@" ;;
   dash) cmd_dash "$@" ;;
