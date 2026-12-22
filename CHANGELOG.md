@@ -2,6 +2,18 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.50 (22 Dec 2026)
+
+Reviews of tasks that share a code, or whose `done` names another one. A task file named `Q1121_SPRINT_...` is recorded
+as "Sprint", so a lane's sprints one after another looked like one task.
+
+- **Rounds are counted per task.** Only reviews since the task's launch count, and a review that failed is not a round.
+  Before, a lane's third "Sprint" started at round 3 of 3, and its "changes" were not sent back to the lane.
+- **Findings never overwrite another task's.** When `<code>_REVIEW_<round>.md` exists already, the file also gets the
+  lane and commit in its name.
+- **A `done` under another code** than the launch recorded is still that task: pushed work is reviewed (0.2.47 read it as
+  "no commits ahead"), with its task file, and "changes" go back to the lane.
+
 ## 0.2.49 (22 Dec 2026)
 
 `cc-parallel trim` frees disk without throwing build caches away. Off in the relay until `GC_TRIM=on`.

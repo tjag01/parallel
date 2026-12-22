@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.49"
+VERSION="0.2.50"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -4481,7 +4481,11 @@ gate_holds() { # lane -> 0, with GATE_WHY, while its finished work waits for a r
   esac
   return 0
 }
-lane_still_on() { sprint_open "$1" && [ "$SP_CODE" = "$2" ]; }   # LANE CODE: the lane's current task is still CODE
+lane_still_on() { # LANE CODE: the lane's current task is still CODE: launched as it, or its done since the launch says CODE
+  sprint_open "$1" || return 1
+  [ "$SP_CODE" = "$2" ] && return 0
+  local DN_EPOCH DN_CODE; done_latest "$1"; [ "$DN_CODE" = "$2" ] && [ "$DN_EPOCH" -ge "$SP_START" ]
+}
 send_back() { inbox_put "$1" relay "$2 $(sha8 "$PROMPT_DIR/$2")" >/dev/null && blog "SEND-BACK $1: $2"; }   # LANE FILE: "read FILE", typed by the relay
 
 landed_watch() { # the relay, every poll before the inbox: a lane's new `done` is reviewed, or queued to land
@@ -4601,7 +4605,8 @@ review_add() { # LANE SHA CODE [STATE]: a review directory with the commits and 
     head -c $(( REVIEW_MAX_DIFF_KB * 1024 )) -- "$r/diff.patch" >"$r/diff.cut" && mv -f -- "$r/diff.cut" "$r/diff.patch"
     printf '\n\n[cut at %s KB of %s KB: read the rest with %s in %s]\n' "$REVIEW_MAX_DIFF_KB" "$kb" "$rest" "$d" >>"$r/diff.patch"
   fi
-  round=$(( $(awk -v l="$l" -v c="$code" '$2 == l && $4 == c' "$REVIEWS/log" 2>/dev/null | grep -c '') + 1 ))
+  # Rounds are this task's own: tasks may share a code ("Sprint"), and a review that failed was no round.
+  round=$(( $(awk -v l="$l" -v c="$code" -v s="$(task_start "$l" "$code")" '$2 == l && $4 == c && $5 != "error" && $1 >= s + 0' "$REVIEWS/log" 2>/dev/null | grep -c '') + 1 ))
   [ -f "$STATUS/$l.file" ] && lane_still_on "$l" "$code" && IFS= read -r task <"$STATUS/$l.file"
   { printf 'lane=%s\nsha=%s\ncode=%s\nbase=%s\ntarget=%s\nround=%s\ntask=%s\ndir=%s\n' "$l" "$sha" "$code" "$mb" "$(merge_target 2>/dev/null || echo "$base")" "$round" "$task" "$d"
     printf 'branch=%s\nqueued=%s\n' "$(cgit -C "$d" symbolic-ref -q --short HEAD 2>/dev/null || echo detached)" "$(date +%s)"; } >"$r/info"
@@ -4689,7 +4694,7 @@ review_finish() { # REVIEW-DIR BY [ERROR]: record the verdict and act on it
     approve) if merge_on; then merge_add "$l" "$sha" "$code" "$(basename -- "$r")"; else gate_clear "$l" "review approved"; fi ;;
     changes)
       if on_val "$REVIEW_SEND_BACK" && [ "$round" -lt "$REVIEW_MAX_ROUNDS" ] && lane_still_on "$l" "$code"; then
-        f="${code}_REVIEW_${round}.md"
+        f="${code}_REVIEW_${round}.md"; [ ! -e "$PROMPT_DIR/$f" ] || f="${code}_${l}_${sha:0:8}_REVIEW_${round}.md"   # another task's, of the same code
         { printf '# %s review, round %s of %s: changes asked for\n\n' "$code" "$round" "$REVIEW_MAX_ROUNDS"
           printf 'Another reviewer (%s) read your commits up to %s and asks for the changes below before they land.\n' "$rby" "${sha:0:12}"
           printf 'Fix each numbered item (or, where you are sure it is wrong, say why in your report), run the tests, commit\n'
