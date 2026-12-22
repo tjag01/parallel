@@ -482,6 +482,15 @@ This checks lanes on another machine with a stand-in `ssh`: the "host" runs each
 its own tmux server. It covers the launch there, the hooks' state, a relay line, STOP files, reports coming back,
 `done` and a follow-on, the host's hold file, a host that goes away and comes back, and restore after both reboot.
 
+```
+bash tests/real-claude.sh
+```
+
+This one runs the real `claude`, and is the only test that does. It checks what Parallel relies on Claude Code itself
+for: which files and commands a review, planner or closing round's permission rules let through, the hooks, `done`,
+resuming a session, the spend cap's block, a wake round, and the name tmux gives its pane. It needs a signed-in
+`claude` and spends tokens, so it is not in CI; run it before a release ([docs/RELEASING.md](docs/RELEASING.md)).
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
