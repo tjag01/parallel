@@ -2,6 +2,19 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.49 (22 Dec 2026)
+
+You hear about a disk that is filling up before it is full. Since 0.2.46 cleanup leaves working lanes alone, so with
+every lane busy it could free nothing and only say so in the log. See [docs/RELAY.md](docs/RELAY.md#low-disk).
+
+- **Low-disk warning.** When the disk is still under `GC_MIN_FREE_GB` after cleanup, your phone (`disk` in
+  `NTFY_EVENTS`, on by default), the dash's "Needs you" box and `status` say how much is free and which lanes hold the
+  most. Sent once, until there is clearly room again.
+- **`HOLD_MIN_FREE_GB`** (off by default): under this many GB free, new launches wait; they start by themselves once
+  there is room. Running sessions go on. `doctor` warns when it is not under `GC_MIN_FREE_GB`.
+- `GC_EVERY` (30): polls between two looks at the free space.
+- Tests: `tests/disk-smoke.sh` (16 checks), in CI on Linux and macOS.
+
 ## 0.2.47 (22 Dec 2026)
 
 Reviews can save their verdict, and cover the right commits. Since 0.2.39 every review round (`REVIEW_BY=round`) ended in "no VERDICT line": 43 of 43
