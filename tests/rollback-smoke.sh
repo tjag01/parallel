@@ -87,7 +87,7 @@ check "ON_CHANGE runs" grep -qx rollback "$WORK/changed"
 # 2. A newer version that works is pulled over the bad one, and stays.
 bump 9.9.2
 check "a newer version is pulled" wait_for "grep -q 'UPDATE pulled v9.9.2 ' '$RL'"
-bump 9.9.3 '    nosuchtool_ccp'
+bump 9.9.3 '    nosuchtool_ccp; nosuchtool_ccp; nosuchtool_ccp'   # three in one poll: a slow machine has few polls in 5 s
 check "nothing else is pulled while it is watched" wait_for "grep -q 'UPDATE v9.9.3 is upstream .*not pulled: v9.9.2 was pulled .* still being watched' '$RL'"
 check "a version without a fault stays" wait_for "grep -q 'UPDATE v9.9.2 stays: watched for' '$RL'" 80
 check "and status no longer mentions the bad one" bash -c "! '$CCP' status 2>/dev/null | grep -q '^update:'"
@@ -115,7 +115,9 @@ printf 'SESSION=two\nSTATE_DIR=%q\nPOLL=1\nCLAUDE_BIN=%q\nAUTO_UPDATE=restart\nA
 CC_PARALLEL_CONF="$C2CONF" "$CCP" up >/dev/null
 RL2="$WORK/two/state/relay/log/relay.log"
 check "a second session runs from the same checkout" wait_for "grep -q 'START relay 9.9.2 ' '$RL2'"
-bump 9.9.6 '    [ "$SESSION" = two ] || [ "$n" -lt 4 ] || kill -9 $$'
+# The first relay dies once the second runs the new version. That can take a slow machine longer than the 5 s watch.
+sed_i 's/^AUTO_UPDATE_WATCH=5$/AUTO_UPDATE_WATCH=30/' "$CONF"
+bump 9.9.6 "    [ \"\$SESSION\" = two ] || ! grep -q 'START relay 9.9.6 ' '$RL2' || kill -9 \$\$"
 check "it moves to the new version too" wait_for "grep -q 'START relay 9.9.6 ' '$RL2'"
 check "the first session's relay dies there" wait_for "grep -q 'UPDATE rolled back: v9.9.6 -> v9.9.2' '$RL'" 100
 check "the second session's relay follows the checkout back" wait_for "grep -q 'UPDATE v9.9.6 was taken back (the relay stopped .*: relay v9.9.6 -> v9.9.2' '$RL2'"
@@ -123,6 +125,7 @@ check "and runs there" wait_for "[ \"\$(cat '$WORK/two/state/relay/log/relay.ver
 CC_PARALLEL_CONF="$C2CONF" bash -c 'kill "$(cat "$0")"' "$WORK/two/state/relay/log/relay.pid"
 
 # 7. A relay stopped by hand while it is watched is no fault.
+sed_i 's/^AUTO_UPDATE_WATCH=30$/AUTO_UPDATE_WATCH=5/' "$CONF"
 bump 9.9.7
 check "the next version is pulled" wait_for "grep -q 'START relay 9.9.7 ' '$RL'"
 kill "$(cat "$PIDF")"
@@ -142,11 +145,12 @@ check "until update retry allows it" wait_for "[ \$(grep -c 'UPDATE pulled v9.9.
 
 # 9. Local changes are never thrown away: the version stays, and the log says it needs a person.
 check "it stays" wait_for "grep -q 'UPDATE v9.9.7 stays: watched' '$RL'" 80
-bump 9.9.8 '    [ "$n" -lt 2 ] || kill -9 $$'
+bump 9.9.8 '    [ "$n" -lt 1 ] || kill -9 $$'
 check "a last bad version is pulled" wait_for "grep -q 'UPDATE pulled v9.9.8 ' '$RL'"
 echo '# mine' >>"$INST/bin/cc-parallel"
 check "a checkout with local changes is not taken back, and asks for you" wait_for "grep -q 'WARN UPDATE Parallel v9.9.8 fails .*v9.9.8 is still installed' '$RL'" 320
 check "the local change is still there" grep -qx '# mine' "$INST/bin/cc-parallel"
 
+[ "$fail" -eq 0 ] || grep -h -E ' (UPDATE|START|EXIT|TERM|HUP|WARN) ' "$RL" "$RL2"   # what the relays saw, for a run nobody can look into
 echo "rollback-smoke: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
