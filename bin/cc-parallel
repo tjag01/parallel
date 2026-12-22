@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.46"
+VERSION="0.2.47"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -2703,8 +2703,9 @@ plan_new() { # GOAL file in PROMPT_DIR -> a planner round writes $PLANS/<code>/ 
   echo "plan $code: planner round ($PLAN_MODEL) in $REPO, writing only to $d"
   # Headless, and allowed nothing that would ask: it reads the repository and writes only into the plan's directory.
   # The prompt goes on stdin, named inside the command: run_timeout may run it in the background, where stdin is empty.
+  # Edit(path) is the rule for every file-writing tool: Claude Code never matches a Write(path) rule, and refuses the write.
   ( cd "$REPO" && run_timeout "$PLAN_TIMEOUT" bash -c '"$@" <"$0"' "$d/planner-prompt.txt" "$CLAUDE_BIN" -p --model "$PLAN_MODEL" \
-      --permission-mode dontAsk --add-dir "$d" --allowedTools "Read,Grep,Glob,Edit(/$d/**),Write(/$d/**)" >"$d/planner.log" 2>&1 )
+      --permission-mode dontAsk --add-dir "$d" --allowedTools "Read,Grep,Glob,Edit(/$d/**)" >"$d/planner.log" 2>&1 )
   rc=$?; [ "$rc" = 0 ] || { echo "plan $code: the planner round failed (rc=$rc); its output is in $d/planner.log" >&2; return 1; }
   [ -f "$d/plan.md" ] || { echo "plan $code: the planner wrote no plan.md (see $d/planner.log)" >&2; return 1; }
   cmd_plan show "$code"
@@ -2741,7 +2742,7 @@ plan_close() { # code: a headless closing round reads each sprint's report and w
   echo "plan $code: closing round ($PLAN_MODEL), writing only $d/${code}_REPORT.md"
   ( cd "$REPO" && run_timeout "$PLAN_TIMEOUT" bash -c '"$@" <"$0"' "$d/close-prompt.txt" "$CLAUDE_BIN" -p --model "$PLAN_MODEL" \
       --permission-mode dontAsk --add-dir "$d" --add-dir "$PROMPT_DIR" ${dirs[@]+"${dirs[@]}"} \
-      --allowedTools "Read,Grep,Glob,Bash(git log *),Bash(git show *),Write(/$d/${code}_REPORT.md)" >"$d/close.log" 2>&1 )
+      --allowedTools "Read,Grep,Glob,Bash(git log *),Bash(git show *),Edit(/$d/${code}_REPORT.md)" >"$d/close.log" 2>&1 )
   rc=$?; [ "$rc" = 0 ] && [ -f "$d/${code}_REPORT.md" ] || { echo "plan $code: the closing round wrote no report (rc=$rc; see $d/close.log)" >&2; return 1; }
   echo "plan $code: $d/${code}_REPORT.md"
 }
@@ -4436,9 +4437,10 @@ review_round() { # REVIEW-DIR: a headless Claude Code round writes verdict.md (i
   printf 'running %s %s\n' "$(date +%s)" "$m" >"$r/state"
   blog "REVIEW $(kv "$r/info" lane): $(kv "$r/info" code) round started ($m)"
   # As plan close: headless, allowed nothing that would ask. The prompt goes on stdin, named inside the command.
+  # Edit(path), not Write(path), is what lets the Write tool make this one file (see plan new).
   ( cd "$d" && run_timeout "$REVIEW_TIMEOUT" bash -c '"$@" <"$0"' "$r/prompt.txt" "$CLAUDE_BIN" -p --model "$m" \
       --permission-mode dontAsk --add-dir "$r" --add-dir "$PROMPT_DIR" \
-      --allowedTools "Read,Grep,Glob,Bash(git log *),Bash(git show *),Bash(git diff *),Write(/$r/verdict.md)" >"$r/round.log" 2>&1 )
+      --allowedTools "Read,Grep,Glob,Bash(git log *),Bash(git show *),Bash(git diff *),Bash(git -C $d log *),Bash(git -C $d show *),Bash(git -C $d diff *),Edit(/$r/verdict.md)" >"$r/round.log" 2>&1 )
   rc=$?
   if [ "$rc" = 0 ]; then review_finish "$r" "round $m"; else review_finish "$r" "round $m" "the round failed (rc=$rc; see $r/round.log)"; fi
 }
@@ -4446,7 +4448,7 @@ review_finish() { # REVIEW-DIR BY [ERROR]: record the verdict and act on it
   local r="$1" rby="$2" err="${3:-}" v l code sha round f note
   l="$(kv "$r/info" lane)"; code="$(kv "$r/info" code)"; sha="$(kv "$r/info" sha)"; round="$(kv "$r/info" round)"
   v=""; [ -n "$err" ] || v="$(verdict_of "$r/verdict.md")"
-  [ -n "$v" ] || { v=error; err="${err:-no VERDICT line in $r/verdict.md}"; }
+  [ -n "$v" ] || { v=error; err="${err:-no VERDICT line in $r/verdict.md$([ -s "$r/round.log" ] && printf '%s' "; what the reviewer said is in $r/round.log")}"; }
   printf '%s %s %s\n' "$v" "$(date +%s)" "$rby" >"$r/state"
   printf '%s %s %s %s %s %s %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$v" "$round" "${rby// /:}" >>"$REVIEWS/log"
   blog "REVIEW $l: $code ${sha:0:8} $v (round $round, by $rby)${err:+: $err}"
@@ -4670,12 +4672,13 @@ cmd_merge_run() { # the runner: the queue's entries in order, one at a time, whi
 ago_of() { age_str $(( $(date +%s) - ${1:-0} )); }
 review_status() { # status's review line (read-only)
   review_on || return 0
-  local r st n_q=0 n_r=0 run="" last e l s c v
+  local r st n_q=0 n_r=0 run="" last e l s c v n
   for r in "$REVIEWS"/*/; do r="${r%/}"; [ -f "$r/state" ] || continue; read -r st _ <"$r/state"
     case "$st" in queued|round) n_q=$((n_q + 1)) ;; running|lane) n_r=$((n_r + 1)); run="$run, $(kv "$r/info" lane) $(kv "$r/info" code)" ;; esac; done
   last="$([ -f "$REVIEWS/log" ] && tail -n 1 "$REVIEWS/log")"
   printf 'review: on (by %s, %s): %s running%s, %s queued' "$REVIEW_BY" "$REVIEW_MODEL" "$n_r" "${run:+ (${run#, })}" "$n_q"
   [ -n "$last" ] && { read -r e l s c v _ <<<"$last"; printf '; last: %s %s %s, %s ago' "$l" "$c" "$v" "$(ago_of "$e")"; }
+  n="$(review_failing)"; [ "$n" -lt 3 ] || printf '; the last %s all FAILED (nothing was reviewed)' "$n"
   echo
 }
 merge_status() { # status's merge queue line (read-only)
@@ -4753,15 +4756,21 @@ claims_doctor() { # doctor's lines on claims, acting on overlaps and the merge-t
     else d_warn "MERGE_VERSION_FILE $vf is not on ${t:-the target}: every landing would fail"; fi
   else d_ok "MERGE_BUMP: each landing adds a $MERGE_CHANGELOG section from $MERGE_CHANGES_DIR/<code>.md (no MERGE_VERSION_FILE: no version)"; fi
 }
+review_failing() { # -> how many of the newest reviews in a row ended in error
+  [ -f "$REVIEWS/log" ] || { echo 0; return 0; }
+  awk '{ n = $5 == "error" ? n + 1 : 0 } END { print n + 0 }' "$REVIEWS/log"
+}
 review_doctor() { # doctor's lines on review and the merge queue
   if ! review_on && ! merge_on; then d_ok "review and the merge queue are off (REVIEW, MERGE_QUEUE)"; return 0; fi
-  local l t h
+  local l t h n
   if review_on; then
     case "$REVIEW_BY" in round|lane) ;; *) d_fail "REVIEW_BY $REVIEW_BY is not round or lane" ;; esac
     if below_floor "$REVIEW_MODEL"; then
       if floor_refuses; then d_fail "REVIEW_MODEL $REVIEW_MODEL is below MODEL_FLOOR $MODEL_FLOOR: review rounds are refused"
       else d_warn "REVIEW_MODEL $REVIEW_MODEL is below MODEL_FLOOR $MODEL_FLOOR: rounds run $MODEL_FLOOR"; fi
     else d_ok "review: by $REVIEW_BY, $REVIEW_MODEL, at most $REVIEW_MAX_ROUNDS round(s) per task, send-back $REVIEW_SEND_BACK, gate $LAND_GATE"; fi
+    n="$(review_failing)"
+    [ "$n" -lt 3 ] || d_fail "the last $n reviews all failed, so finished work goes on unreviewed: see the newest $REVIEWS/*/round.log"
     if [ "$REVIEW_BY" = lane ] && [ "$(for l in ${REVIEW_LANES:-$LANES}; do is_lane "$l" && ! is_remote "$l" && echo "$l"; done | grep -c '')" -lt 2 ]; then
       d_warn "REVIEW_BY lane needs two local lanes to choose from: reviews fall back to a round after ${REVIEW_LANE_WAIT}s"
     fi

@@ -23,13 +23,15 @@ trap finish EXIT; [ -n "${KEEP:-}" ] && trap "finish; echo kept \$WORK" EXIT
 G() { git -c user.email=t@example.com -c user.name=t "$@"; }
 
 # A stub claude. Headless (-p): records its arguments, reads the prompt on stdin and writes the file it names with the
-# verdict in $HOME/verdict (approve unless it says otherwise). Interactive: echoes the lines it is sent; /exit ends it.
+# verdict in $HOME/verdict (approve unless it says otherwise). As the real one, it writes a file only when an Edit(path)
+# rule allows it: Claude Code never matches a Write(path) rule. Interactive: echoes the lines it is sent; /exit ends it.
 cp "$(command -v bash)" "$WORK/stub/claude"
 printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$WORK/stub/claude" "$WORK/stub/claude.sh" >"$WORK/bin/claude"; chmod +x "$WORK/bin/claude"
 cat >"$WORK/stub/claude.sh" <<'EOF'
 case " $* " in *" -p "*)
   printf '%s\n' "$@" >"$HOME/review-args"; p="$(cat)"
   out="$(printf '%s\n' "$p" | sed -n 's/.*Write \([^ ]*\) and nothing else.*/\1/p' | head -n 1)"
+  case "$*" in *"Edit(/$out)"*) ;; *) echo "Permission to use Write has been denied"; exit 0 ;; esac
   v=approve; [ -f "$HOME/verdict" ] && v="$(cat "$HOME/verdict")"
   [ "$v" = none ] && { echo "no verdict today" >"$out"; exit 0; }
   printf 'VERDICT: %s\n\n1. stub.txt:1 says hello; say goodbye instead.\n' "$v" >"$out"; exit 0 ;;
@@ -62,7 +64,8 @@ task B T1; commit "$B" b.txt "from b"; done_ B T1; tick
 check "a done with commits ahead of main is queued for review" grep -q "REVIEW B: T1 .* queued (round 1, 1 commit(s), by round)" "$LOG"
 check "the review gate holds lane B meanwhile" grep -q '^review B-' "$ST/B.gate"
 check "the round runs and approves" wait_for '[ "$(state B "$B")" = approve ]'
-check "the round runs opus, may write only its verdict" bash -c "grep -qx opus '$HOME/review-args' && grep -q 'Write(//.*/verdict.md)' '$HOME/review-args'"
+check "the round runs opus, may write only its verdict" bash -c "grep -qx opus '$HOME/review-args' && grep -q 'Edit(//.*/verdict.md)' '$HOME/review-args'"
+check "it may read the lane's commits, also as git -C" grep -q "Bash(git -C $B show \*)" "$HOME/review-args"
 check "the prompt names the task file" grep -q "Downloads/T1.md (read it whole first)" "$S/reviews/B-$(G -C "$B" rev-parse --short=12 HEAD)/prompt.txt"
 check "an approved branch joins the merge queue" grep -q " B $(G -C "$B" rev-parse HEAD) T1 B-" "$S/merge/queue"
 check "the gate now waits for the landing" grep -q '^merge ' "$ST/B.gate"
@@ -113,6 +116,12 @@ echo none >"$HOME/verdict"; task B T7; commit "$B" b7.txt seven; done_ B T7; tic
 check "a reply with no VERDICT line is an error, and the gate opens" wait_for '[ "$(state B "$B")" = error ] && [ ! -f "$ST/B.gate" ]'
 check "status shows review and the merge queue" bash -c "'$CCP' status | grep -q '^review: on (by round, opus)' && '$CCP' status | grep -q '^merge queue: on, to main (local, tested)'"
 check "doctor checks them" bash -c "'$CCP' doctor | grep -q 'ok    the merge queue lands on main, checked out in'"
+check "the error points at what the reviewer said" grep -q "REVIEW B: T7 .* error .*no VERDICT line in " "$LOG"
+check "one failed review is not yet a pattern" bash -c "! '$CCP' status | grep -q 'all FAILED'"
+cp "$S/reviews/log" "$WORK/reviews.log"; for _ in 1 2; do tail -n 1 "$WORK/reviews.log" >>"$S/reviews/log"; done
+check "three failed reviews in a row show in status" bash -c "'$CCP' status | grep -q '^review: .*the last 3 all FAILED'"
+check "... and fail doctor" bash -c "'$CCP' doctor | grep -q 'FAIL.*the last 3 reviews all failed'"
+cp "$WORK/reviews.log" "$S/reviews/log"
 echo approve >"$HOME/verdict"
 
 # 7. By hand: review a lane now, add it to the queue, take it off again.

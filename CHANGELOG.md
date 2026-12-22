@@ -2,6 +2,22 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.47 (22 Dec 2026)
+
+Reviews can save their verdict. Since 0.2.39 every review round (`REVIEW_BY=round`) ended in "no VERDICT line": 43 of 43
+on two live sessions. The reviewer did review, but was refused permission to write `verdict.md`.
+
+- **The cause.** The round was allowed `Write(<path>)`. Claude Code accepts such a rule and never matches it; only
+  `Edit(<path>)` covers its file-writing tools. The round now gets `Edit(<its verdict file>)`, and still nothing else.
+- **`plan close` had the same fault** and could not write its report. `plan new` worked, as it also passed `Edit`.
+- The reviewer may also run `git -C <worktree> log`, `show` and `diff`; some rounds reported git as refused.
+- **Failing reviews are visible.** After three failures in a row `status` says so and `doctor` fails. The relay log's
+  error line names the round's log, where the reviewer's answer is.
+- Tests: the stub reviewer now refuses a write without an `Edit(path)` rule, as Claude Code does.
+
+After updating, "changes" verdicts are sent to lanes and, with `MERGE_QUEUE=on`, approved work joins the queue. If
+neither ever happened because of this fault, check `MERGE_TARGET` and `MERGE_TEST` are what you want first.
+
 ## 0.2.46 (21 Dec 2026)
 
 Disk cleanup (`gc`) no longer removes a build cache that is in use. On 21 Dec it removed CloudOS lane J's 111 GB
