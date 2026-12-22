@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.47"
+VERSION="0.2.49"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -207,6 +207,33 @@ REMOTE_PROMPT_DIR=""               # the host's prompt dir; empty: PROMPT_DIR's 
 REMOTE_CLAUDE_BIN="claude"         # the Claude Code command on the hosts
 REMOTE_HOLD_FILE=""                # a path read on each host (HOLD/FREE, fail-closed): launches there wait unless FREE
 REMOTE_PULL_GLOBS="*.md"           # new files in the host's prompt dir that are copied back into PROMPT_DIR (empty: none)
+# Lanes that follow capacity (docs/CAPACITY.md). Off unless SCALE=on: the relay adds an extra lane when a task of the
+# shared queue has no free lane that fits it and a machine has room, and parks one that has been idle a while.
+SCALE="off"                        # on: add and park by itself; watch: only log what it would do; off: only by hand
+                                   # (cc-parallel scale add | park LANE)
+SCALE_MAX=2                        # at most this many extra lanes on this machine (X1, X2, ...), beside the ones in LANES
+SCALE_LANE_MB=6144                 # memory one more lane needs: Claude Code, its builds and tests
+SCALE_HEAVY_MB=""                  # ... when the task reads heavy (docs/MODELS.md); empty: twice SCALE_LANE_MB
+SCALE_KEEP_MB=4096                 # memory always left free on this machine (HOLD_MIN_FREE_MB when that is more)
+SCALE_MAX_LOAD=0.8                 # no lane is added while the 1-minute load average per CPU core is over this
+SCALE_MIN_DISK_GB=100              # ... or its disk has less free than this
+SCALE_WAIT=60                      # a task waits this many seconds without a lane before one is added
+SCALE_GAP=180                      # seconds between two lanes added
+SCALE_SETTLE=600                   # a new lane's memory counts as taken this long, until the readings show it (every
+                                   # cc-parallel session of this user on this machine sees it)
+SCALE_IDLE_MIN=20                  # an extra lane idle this many minutes, its work landed, is parked (2 when memory is short)
+SCALE_KEEP_RETRY=900               # a lane that could not be parked (unlanded work, a build running) is looked at again after
+SCALE_PROBE_EVERY=60               # seconds between two readings of the other machines
+SCALE_STABLE=300                   # another machine must have answered this many seconds in a row before it gets a lane
+SCALE_UNREVIEWED="off"             # on: with REVIEW or MERGE_QUEUE on, tasks that change code may also go to another machine,
+                                   # where neither covers them; off: only tasks bound there and read-only ones
+SCALE_SHARED="${XDG_STATE_HOME:-$HOME/.local/state}/cc-parallel-capacity"   # where sessions tell each other of new lanes
+MACHINES=""                        # other machines extra lanes may run on, by a short name, e.g. "mac box"; each needs
+                                   # MACHINE_HOST_<m>="user@host" and MACHINE_REPO_<m>=<a clone there>; optional:
+                                   # MACHINE_MAX_<m> (1), MACHINE_LANE_MB_<m>, MACHINE_KEEP_MB_<m> (2048),
+                                   # MACHINE_BATTERY_<m>=on (also while on battery), MACHINE_TAGS_<m>="ios swift" (tasks
+                                   # with one of these tags run only there; MACHINE_TAGS_local works too)
+MACHINE_ORDER=""                   # e.g. "local mac": the first with room; empty: the one with the most room for its load
 CONFLICT_RADAR="on"                # on: the relay notes files that two lanes have both changed (their branch since the base,
                                    # plus staged, unstaged and untracked files), so an overlap shows before the merge
 CONFLICT_BASE=""                   # the ref lanes branch from; empty: main or master, or origin/HEAD when that is newer
@@ -368,6 +395,28 @@ codex_transcript() { # thread id -> its rollout file under CODEX_HOME, if there 
 # shellcheck source=/dev/null
 [ -f "$CONF" ] && . "$CONF"
 
+# Extra lanes (docs/CAPACITY.md): the ones `scale` added stand in $SCALE_D/lanes, one "<lane> <machine> <epoch> <host|->
+# <dir>" line each, and join LANES here, so everything that walks LANES sees them. The relay reads the file again on
+# every poll. With no such file nothing changes.
+SCALE_D="$STATE_DIR/scale"
+LANES_FIXED="$LANES"; TASK_LANES_FIXED="${TASK_LANES:-}"
+declare -A XL_MACHINE=() XL_SINCE=()
+scale_load() {
+  local l m at h d
+  XL_MACHINE=(); XL_SINCE=(); LANES="$LANES_FIXED"; [ -z "${TASK_LANES+x}" ] || TASK_LANES="$TASK_LANES_FIXED"
+  [ -s "$SCALE_D/lanes" ] || return 0
+  while read -r l m at h d; do
+    [[ $l =~ ^[A-Za-z0-9]+$ ]] && [[ $m =~ ^[a-z][a-z0-9]*$ ]] && [[ $at =~ ^[0-9]+$ ]] && [ -n "$d" ] || continue
+    case " $LANES " in *" $l "*) continue ;; esac   # the config names it now: its own settings win
+    [ "$h" = - ] && h=""
+    XL_MACHINE[$l]="$m"; XL_SINCE[$l]="$at"; LANES="$LANES $l"
+    printf -v "LANE_HOST_$l" '%s' "$h"; printf -v "LANE_DIR_$l" '%s' "$d"
+    [ -z "$h" ] || printf -v "AGENT_$l" '%s' claude   # another machine runs Claude Code only
+    case "${TASK_LANES:-}" in ""|all) ;; *) TASK_LANES="$TASK_LANES $l" ;; esac
+  done <"$SCALE_D/lanes"
+}
+scale_load
+
 die() { echo "cc-parallel: $*" >&2; exit 2; }
 lanes() { local l; for l in $LANES; do printf '%s\n' "$l"; done; }
 is_lane() { local l; for l in $LANES; do [ "$l" = "$1" ] && return 0; done; return 1; }
@@ -526,8 +575,8 @@ remote_install() { # HOST: put this script (for the hooks and done) on the host 
   cur="$(rsh "$h" "cat $(shq "$r/bin/cc-parallel.sha") 2>/dev/null")"; rc=$?; [ "$rc" = 255 ] && return 1
   if [ "$cur" != "$s" ]; then
     rsh "$h" "mkdir -p $(shq "$r/bin") $(shq "$r/status") $(shq "$r/launch") && { [ -e $(shq "$r/since") ] || : >$(shq "$r/since"); } \
-      && cat >$(shq "$r/bin/.cc-parallel.new") && chmod +x $(shq "$r/bin/.cc-parallel.new") \
-      && mv -f $(shq "$r/bin/.cc-parallel.new") $(shq "$r/bin/cc-parallel") && printf %s $(shq "$s") >$(shq "$r/bin/cc-parallel.sha")" <"$SELF" || return 1
+      && cat >$(shq "$r/bin/.cc-parallel.new.$$") && chmod +x $(shq "$r/bin/.cc-parallel.new.$$") \
+      && mv -f $(shq "$r/bin/.cc-parallel.new.$$") $(shq "$r/bin/cc-parallel") && printf %s $(shq "$s") >$(shq "$r/bin/cc-parallel.sha")" <"$SELF" || return 1
   fi
   RINSTALLED[$h]=1
 }
@@ -1551,13 +1600,515 @@ machine_busy() { # 0 = busy (why in BUSY_WHY, worded the same while the cause la
 }
 
 # ---------------------------------------------------------------------------------------------------------------
+# Lanes that follow capacity (docs/CAPACITY.md). The shared queue says which tasks wait with no lane (tq_waiting); this
+# adds a lane for one when a machine has room for it, and parks an extra lane nobody needs. Parking ends the session
+# and closes the window; the worktree, its branch and its build cache stay, and the next lane there starts from them.
+# Nothing here deletes a worktree, a branch or a commit, and the lanes in LANES are never parked.
+#   $SCALE_D/lanes          the extra lanes now (scale_load)
+#   $SCALE_D/parked         "<lane> <machine> <host|-> <dir>": parked worktrees, for gc
+#   $SCALE_D/<machine>.probe  another machine's last reading: "<epoch> <up since> up <free MB> <load> <temp> <disk GB>
+#                           <ac|battery>", or "<epoch> 0 down"
+#   $SCALE_D/<lane>.keep    "<epoch> <why>": why a lane could not be parked, until SCALE_KEEP_RETRY has passed
+#   $SCALE_D/busy.d         a lane is being added or parked (one at a time)
+#   $STATUS/<lane>.parking  the pid parking it: it gets no task and no launch meanwhile
+#   $SCALE_SHARED/taken     "<epoch> <machine key> <MB> <session>": memory promised to new lanes, by every session here
+# ---------------------------------------------------------------------------------------------------------------
+scale_on() { case "${SCALE,,}" in on|1|true|yes|watch) true ;; *) false ;; esac; }
+scale_watch() { [ "${SCALE,,}" = watch ]; }
+is_extra() { [ -n "${XL_MACHINE[$1]:-}" ]; }
+is_machine() { [ "$1" = local ] && return 0; local m; for m in $MACHINES; do [ "$m" = "$1" ] && return 0; done; return 1; }
+mvar() { local v="MACHINE_$1_$2"; printf '%s' "${!v:-${3:-}}"; }   # KEY MACHINE [DEFAULT]
+machine_host() { [ "$1" = local ] || mvar HOST "$1"; }
+machine_max() { if [ "$1" = local ]; then printf '%s' "$SCALE_MAX"; else mvar MAX "$1" 1; fi; }
+machine_keep() {
+  if [ "$1" != local ]; then mvar KEEP_MB "$1" 2048; return; fi
+  if [[ $HOLD_MIN_FREE_MB =~ ^[0-9]+$ ]] && [ "$HOLD_MIN_FREE_MB" -gt "$SCALE_KEEP_MB" ]; then printf '%s' "$HOLD_MIN_FREE_MB"; else printf '%s' "$SCALE_KEEP_MB"; fi
+}
+lane_machine() { # LANE -> the machine it runs on: local, a name in MACHINES, or its host when that is in none
+  local m h; [ -n "${XL_MACHINE[$1]:-}" ] && { printf '%s' "${XL_MACHINE[$1]}"; return; }
+  h="$(lane_host "$1")"; [ -n "$h" ] || { printf local; return; }
+  for m in $MACHINES; do [ "$(machine_host "$m")" = "$h" ] && { printf '%s' "$m"; return; }; done; printf '%s' "$h"
+}
+machine_lanes() { local l n=0; for l in "${!XL_MACHINE[@]}"; do [ "${XL_MACHINE[$l]}" = "$1" ] && n=$((n + 1)); done; echo "$n"; }   # extra lanes on it
+scale_bad() { # -> what is wrong with the settings (one per line); 0 when anything is. Nothing is added then
+  local k v m bad=1
+  case "${SCALE,,}" in on|1|true|yes|watch|off|0|false|no|"") ;; *) echo "SCALE=$SCALE is not on, watch or off"; bad=0 ;; esac
+  for k in SCALE_MAX SCALE_LANE_MB SCALE_KEEP_MB SCALE_MIN_DISK_GB SCALE_WAIT SCALE_GAP SCALE_SETTLE SCALE_IDLE_MIN SCALE_KEEP_RETRY SCALE_PROBE_EVERY SCALE_STABLE; do
+    [[ ${!k} =~ ^[0-9]+$ ]] || { echo "$k=${!k} is not a whole number"; bad=0; }
+  done
+  [[ $SCALE_HEAVY_MB =~ ^[0-9]*$ ]] || { echo "SCALE_HEAVY_MB=$SCALE_HEAVY_MB is not a whole number"; bad=0; }
+  [[ $SCALE_MAX_LOAD =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "SCALE_MAX_LOAD=$SCALE_MAX_LOAD is not a number"; bad=0; }
+  for m in $MACHINES; do
+    [[ $m =~ ^[a-z][a-z0-9]*$ ]] && [ "$m" != local ] && [ "$m" != x ] || { echo "MACHINES: '$m' is not a usable name (lower-case letters and digits; not local or x)"; bad=0; continue; }
+    [ -n "$(mvar HOST "$m")" ] || { echo "MACHINE_HOST_$m is not set"; bad=0; }
+    case "$(mvar REPO "$m")" in /*) ;; *) echo "MACHINE_REPO_$m must be the full path of a clone on that machine"; bad=0 ;; esac
+    for k in MAX LANE_MB KEEP_MB; do v="$(mvar "$k" "$m" 0)"; [[ $v =~ ^[0-9]+$ ]] || { echo "MACHINE_${k}_$m=$v is not a whole number"; bad=0; }; done
+  done
+  for m in $MACHINE_ORDER; do is_machine "$m" || { echo "MACHINE_ORDER names '$m', which is not local or in MACHINES"; bad=0; }; done
+  return "$bad"
+}
+
+# Which machine a task suits. "**Machine:** mac" (or "local") in its first 12 lines binds it; else a tag listed in
+# some MACHINE_TAGS_<m> does; else any machine will do.
+task_machine() { # task file -> the machines it is bound to, space separated ("" = any)
+  local p m t out="" tg
+  p="$(head -n 12 -- "$1" 2>/dev/null | awk '{ l = tolower($0); sub(/\r$/, "", l)
+    if (match(l, /^[ \t]*(\*\*)?machine(\*\*)?:(\*\*)?[ \t]*/)) { r = substr(l, RLENGTH + 1); gsub(/[`,;]/, " ", r); n = split(r, w, /[ \t]+/)
+      for (i = 1; i <= n; i++) if (w[i] ~ /^[a-z0-9]+$/) { print w[i]; exit } exit } }')"
+  [ -n "$p" ] && { printf '%s' "$p"; return; }
+  tg=" $(task_tags "$1") "
+  for m in local $MACHINES; do for t in $(mvar TAGS "$m"); do case "$tg" in *" $t "*) out="${out:+$out }$m"; break ;; esac; done; done
+  printf '%s' "$out"
+}
+machine_suits() { # MACHINE FILE [MODE]: 0 when the task may run there; else SUITS_WHY. Memory is machine_room's business
+  local b; SUITS_WHY=""; b="$(task_machine "$PROMPT_DIR/$2")"
+  if [ -n "$b" ]; then case " $b " in *" $1 "*) return 0 ;; esac; SUITS_WHY="the task is bound to $b"; return 1; fi
+  if [ "$1" = local ] || [ "${3:-}" = ground ] || on_val "$SCALE_UNREVIEWED"; then return 0; fi
+  if review_on || merge_on; then SUITS_WHY="review and the merge queue do not cover work done there (SCALE_UNREVIEWED)"; return 1; fi
+  return 0
+}
+lane_fits() { # LANE FILE [MODE]: may the shared queue give this lane this task? (SUITS_WHY when not)
+  local m b; m="$(lane_machine "$1")"
+  if is_extra "$1" || [ "$m" = local ]; then machine_suits "$m" "$2" "${3:-}"; return; fi
+  b="$(task_machine "$PROMPT_DIR/$2")"; [ -z "$b" ] && return 0   # a remote lane you set up yourself: any unbound task
+  case " $b " in *" $m "*) return 0 ;; esac; SUITS_WHY="the task is bound to $b"; return 1
+}
+
+# A machine's room. machine_reading sets R_FREE R_LOAD R_DISK R_POWER (empty: unknown), or returns 1 with R_WHY.
+probe_line() { # DIR -> this machine's reading: "<free MB> <load> <temp> <disk GB> <ac|battery>", - for what it cannot tell
+  machine_read
+  local d="$1" dk pw=ac f v on=""; while [ ! -d "$d" ] && [ "$d" != / ] && [ "$d" != . ]; do d="$(dirname -- "$d")"; done
+  dk="$(df -Pk -- "$d" 2>/dev/null | awk 'NR==2 { print int($4 / 1048576) }')"
+  if command -v pmset >/dev/null 2>&1; then case "$(pmset -g batt 2>/dev/null | head -n 1)" in *"Battery Power"*) pw=battery ;; esac
+  else
+    for f in /sys/class/power_supply/*/online; do [ -r "$f" ] && read -r v <"$f" 2>/dev/null || continue; on="${on:-0}"; [ "$v" = 0 ] || on=1; done
+    [ "$on" = 0 ] && pw=battery
+  fi
+  printf '%s %s %s %s %s\n' "${M_FREE_MB:--}" "${M_LOAD:--}" "${M_TEMP:--}" "${dk:--}" "$pw"
+}
+machine_reading() {
+  local at since st now_s; R_FREE=""; R_LOAD=""; R_DISK=""; R_POWER=""; R_WHY=""
+  if [ "$1" = local ]; then read -r R_FREE R_LOAD _ R_DISK R_POWER <<<"$(probe_line "${WORKTREE_ROOT:-$REPO-lanes}")"
+  else
+    now_s="$(date +%s)"
+    [ -s "$SCALE_D/$1.probe" ] || { R_WHY="not looked at yet"; return 1; }
+    read -r at since st R_FREE R_LOAD _ R_DISK R_POWER <"$SCALE_D/$1.probe"
+    [ "$st" = up ] || { R_WHY="does not answer (asleep, closed or off?)"; return 1; }
+    [ $(( now_s - at )) -le $(( SCALE_PROBE_EVERY * 3 + 30 )) ] || { R_WHY="its last reading is old"; return 1; }
+    [ $(( now_s - since )) -ge "$SCALE_STABLE" ] || { R_WHY="answering for less than SCALE_STABLE (${SCALE_STABLE}s)"; return 1; }
+  fi
+  [ "$R_FREE" != - ] || R_FREE=""; [ "$R_LOAD" != - ] || R_LOAD=""; [ "$R_DISK" != - ] || R_DISK=""
+  return 0
+}
+machine_key() { if [ "$1" = local ]; then printf local; else host_key "$(machine_host "$1")"; fi; }
+mem_taken() { # MACHINE -> MB promised to lanes added in the last SCALE_SETTLE seconds, by any session
+  [ -f "$SCALE_SHARED/taken" ] || { echo 0; return; }
+  awk -v k="$(machine_key "$1")" -v c=$(( $(date +%s) - SCALE_SETTLE )) '$1 >= c && $2 == k { n += $3 } END { print n + 0 }' "$SCALE_SHARED/taken"
+}
+lane_mb() { # MACHINE FILE|"" -> the memory a lane for this task needs there
+  local n k=""; n="$SCALE_LANE_MB"; [ "$1" = local ] || n="$(mvar LANE_MB "$1" "$SCALE_LANE_MB")"
+  if [ -n "$2" ] && [ -f "$PROMPT_DIR/$2" ]; then
+    read -r k _ <<<"$(auto_read "$PROMPT_DIR/$2")"
+    if [ "$k" = heavy ]; then if [ -z "$SCALE_HEAVY_MB" ]; then n=$((n * 2)); elif [ "$SCALE_HEAVY_MB" -gt "$n" ]; then n="$SCALE_HEAVY_MB"; fi; fi
+  fi
+  printf '%s' "$n"
+}
+machine_room() { # MACHINE [FILE]: 0 when one more lane fits there now, with ROOM_MB (what would be left over) and NEED_MB; else ROOM_WHY
+  ROOM_WHY=""; ROOM_MB=0; NEED_MB="$(lane_mb "$1" "${2:-}")"
+  local n keep tk; n="$(machine_lanes "$1")"
+  [ "$n" -lt "$(machine_max "$1")" ] || { ROOM_WHY="has its $n extra lane(s), the most allowed"; return 1; }
+  machine_reading "$1" || { ROOM_WHY="$R_WHY"; return 1; }
+  [ -n "$R_FREE" ] || { ROOM_WHY="its free memory cannot be read"; return 1; }
+  if [ "$1" != local ] && [ "$R_POWER" = battery ] && ! on_val "$(mvar BATTERY "$1" off)"; then ROOM_WHY="runs on battery"; return 1; fi
+  if [ -n "$R_DISK" ] && [ "$R_DISK" -lt "$SCALE_MIN_DISK_GB" ]; then ROOM_WHY="under $SCALE_MIN_DISK_GB GB of disk free"; return 1; fi
+  if [ -n "$R_LOAD" ] && awk -v l="$R_LOAD" -v m="$SCALE_MAX_LOAD" 'BEGIN { exit !(l > m) }'; then ROOM_WHY="its load is over $SCALE_MAX_LOAD per core"; return 1; fi
+  keep="$(machine_keep "$1")"; tk="$(mem_taken "$1")"
+  ROOM_MB=$(( R_FREE - tk - keep - NEED_MB ))
+  [ "$ROOM_MB" -ge 0 ] || { ROOM_WHY="not enough memory: a lane needs $NEED_MB MB, with $keep MB kept free$([ "$tk" = 0 ] || echo " and some promised to lanes just added")"; return 1; }
+  if [ "$1" = local ] && machine_busy; then ROOM_WHY="$BUSY_WHY"; return 1; fi
+  return 0
+}
+machine_pick() { # FILE|"" [MODE] -> 0, with PICK_MACHINE, for the best machine with room now; PICK_NOT says why others cannot
+  local m s best=""; PICK_MACHINE=""; PICK_NOT=""
+  for m in ${MACHINE_ORDER:-local $MACHINES}; do
+    if [ -n "$1" ] && ! machine_suits "$m" "$1" "${2:-}"; then PICK_NOT+="${PICK_NOT:+; }$m: $SUITS_WHY"; continue; fi
+    machine_room "$m" "$1" || { PICK_NOT+="${PICK_NOT:+; }$m: $ROOM_WHY"; continue; }
+    [ -n "$MACHINE_ORDER" ] && { PICK_MACHINE="$m"; return 0; }
+    s="$(awk -v r="$ROOM_MB" -v l="${R_LOAD:-0}" -v x="$SCALE_MAX_LOAD" 'BEGIN { u = (x > 0) ? l / x : 0; printf "%d", r * (1 - u / 2) }')"   # a busy CPU halves its room at most
+    if [ -z "$best" ] || [ "$s" -gt "$best" ]; then best="$s"; PICK_MACHINE="$m"; fi
+  done
+  [ -n "$PICK_MACHINE" ]
+}
+lane_hold() { # LANE: machine_hold for a launch on this lane. A hand hold and HOLD_FILE hold every launch; this machine's
+  # memory, load and temperature hold only the lanes that run on it, and another machine's memory the lanes there.
+  hand_hold && return 0
+  file_hold && return 0
+  if ! is_remote "$1"; then machine_busy && { HOLD_WHY="$BUSY_WHY"; return 0; }; HOLD_WHY=""; return 1; fi
+  local m; m="$(lane_machine "$1")"
+  if [ "$m" != local ] && is_machine "$m" && machine_reading "$m" && [ -n "$R_FREE" ] && [ "$R_FREE" -lt "$(machine_keep "$m")" ]; then
+    HOLD_WHY="$m is short of memory (under $(machine_keep "$m") MB free)"; return 0
+  fi
+  HOLD_WHY=""; return 1
+}
+
+# What a worktree still holds. These run on the lane's own machine: here, or there through the copied script.
+tree_check() { # DIR [BASE]: 0 when nothing in it is unlanded; else why on stdout
+  local d="$1" b="${2:-}" t h
+  h="$(cgit -C "$d" rev-parse -q --verify HEAD 2>/dev/null)" || { echo "$d is not a git checkout"; return 1; }
+  t="$(cgit -C "$d" status --porcelain 2>/dev/null)" || { echo "git status failed in it"; return 1; }
+  [ -z "$t" ] || { echo "it has $(grep -c '' <<<"$t") changed or untracked file(s)"; return 1; }
+  for t in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD; do
+    t="$(cd "$d" && git rev-parse --git-path "$t" 2>/dev/null)"; case "$t" in /*) ;; *) t="$d/$t" ;; esac
+    [ ! -e "$t" ] || { echo "a rebase or merge is under way in it"; return 1; }
+  done
+  [ -n "$b" ] || b="$(REPO="$d"; conflict_base)"
+  [ -n "$b" ] && cgit -C "$d" rev-parse -q --verify "$b^{commit}" >/dev/null 2>&1 || { echo "there is no main branch to compare it with"; return 1; }
+  cgit -C "$d" merge-base --is-ancestor "$h" "$b" 2>/dev/null && return 0
+  t="$(cgit -C "$d" cherry "$b" "$h" 2>/dev/null)" && [ -z "$(cgit -C "$d" rev-list --merges "$b..$h" 2>/dev/null)" ] && ! grep -q '^+' <<<"$t" && return 0   # landed rebased
+  # Landed squashed: merging it into the base would change nothing. (git before 2.38 has no such merge-tree: kept.)
+  t="$(cgit -C "$d" merge-tree --write-tree "$b" "$h" 2>/dev/null)" && [ "$t" = "$(cgit -C "$d" rev-parse "$b^{tree}")" ] && return 0
+  echo "it has $(cgit -C "$d" rev-list --count "$b..$h") commit(s) not on $b yet"; return 1
+}
+tree_fetch() { # DIR: bring origin up to date, never asking for anything (a base that trails origin calls landed work unlanded)
+  cgit -C "$1" remote get-url origin >/dev/null 2>&1 || return 0
+  local t=(); command -v timeout >/dev/null 2>&1 && t=(timeout 60)
+  GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -oBatchMode=yes}" ${t[@]+"${t[@]}"} git -C "$1" fetch -q origin </dev/null >/dev/null 2>&1
+  return 0
+}
+tree_users() { # DIR PID: 0, and which, when a process other than PID runs in DIR (its working directory); also when it cannot tell
+  local d p="" l pat; d="$(abs_dir "$1")" || return 1
+  if [ -L /proc/self/cwd ]; then
+    pat="${d//\\/\\\\}"; pat="${pat//\*/\\*}"; pat="${pat//\?/\\?}"; pat="${pat//\[/\\[}"
+    while IFS= read -r l; do p="${l#/proc/}"; p="${p%%/*}"; [ "$p" = "$2" ] || { echo "pid $p still runs in it ($(cat "/proc/$p/comm" 2>/dev/null))"; return 0; }
+    done < <(find /proc/[0-9]*/cwd -maxdepth 0 \( -lname "$pat" -o -lname "$pat/*" \) 2>/dev/null)
+    return 1
+  fi
+  command -v lsof >/dev/null 2>&1 || { echo "cannot tell whether a process still runs in it (no /proc, no lsof)"; return 0; }
+  while IFS= read -r l; do
+    case "$l" in p*) p="${l#p}" ;; n"$d"|n"$d"/*) [ "$p" = "$2" ] || { echo "pid $p still runs in it"; return 0; } ;; esac
+  done < <(lsof -w -d cwd -Fpn 2>/dev/null)
+  return 1
+}
+git_common() { local g; g="$(cd "$1" 2>/dev/null && git rev-parse --git-common-dir 2>/dev/null)" && (cd "$1" && cd "$g" && pwd -P); }   # DIR -> the repository its worktree belongs to
+tree_prepare() { # REPO DIR BRANCH [BASE]: a worktree at DIR on BRANCH, at the base; one that is there is reused when nothing
+  # in it is unlanded. Commits a branch is moved away from stay under refs/cc-parallel/parked/. Why on stdout when it fails.
+  local r="$1" d="$2" br="$3" b="${4:-}" old="" why x
+  cgit -C "$r" rev-parse --git-dir >/dev/null 2>&1 || { echo "$r is not a git checkout"; return 1; }
+  [ -n "$b" ] || b="$(REPO="$r"; conflict_base)"; [ -n "$b" ] || b=HEAD
+  if [ -e "$d" ]; then
+    [ -n "$(git_common "$d")" ] && [ "$(git_common "$d")" = "$(git_common "$r")" ] || { echo "$d is there and is not a worktree of $r"; return 1; }
+    why="$(tree_check "$d" "$([ "$b" = HEAD ] || echo "$b")")" || { echo "$d: $why"; return 1; }
+    why="$(tree_users "$d" 0)" && { echo "$d: $why"; return 1; }
+    old="$(cgit -C "$d" rev-parse HEAD)"
+  fi
+  for x in "$old" "$(cgit -C "$r" rev-parse -q --verify "refs/heads/$br" 2>/dev/null)"; do
+    [ -z "$x" ] || cgit -C "$r" merge-base --is-ancestor "$x" "$b" 2>/dev/null \
+      || git -C "$r" update-ref "refs/cc-parallel/parked/${br##*/}-${x:0:12}" "$x" || { echo "could not keep a ref to ${x:0:12}"; return 1; }
+  done
+  if [ -e "$d" ]; then why="$(git -C "$d" checkout -q --no-track -B "$br" "$b" 2>&1)" && return 0
+  else mkdir -p "$(dirname -- "$d")"; why="$(git -C "$r" worktree add --no-track -B "$br" "$d" "$b" 2>&1)" && return 0; fi
+  echo "git: $(tail -n 1 <<<"$why")"; return 1
+}
+on_machine() { # HOST|"" COMMAND ARGS...: an internal command of this script, here or on that host (255: not reached)
+  local h="$1" r s a; shift
+  if [ -z "$h" ]; then "$SELF" "$@"; return; fi
+  r="$(rroot "$h")" && remote_install "$h" || return 255
+  s="CC_PARALLEL_CONF=$(shq "$r/no-config") $(shq "$r/bin/cc-parallel")"; for a in "$@"; do s+=" $(shq "$a")"; done
+  rsh "$h" "$s"
+}
+lane_landed() { # LANE: 0 when nothing in its worktree is unlanded; else LANDED_WHY. It fetches, so never call it from a poll
+  local h out rc; h="$(lane_host "$1")"; LANDED_WHY=""
+  out="$(on_machine "$h" tree-check "$(lane_dir "$1")" "$CONFLICT_BASE" 2>/dev/null)"; rc=$?
+  [ "$rc" = 0 ] && return 0
+  if [ "$rc" = 255 ]; then LANDED_WHY="$h cannot be reached"; else LANDED_WHY="${out:-its worktree could not be checked}"; fi
+  return 1
+}
+
+scale_probe() { # read every machine in MACHINES (detached from the relay: a closed laptop costs an ssh timeout)
+  local m f out at since st; mkdir -p "$SCALE_D" || return 1
+  mk_lock "$SCALE_D/probe.d" || return 0
+  trap 'free_lock "$SCALE_D/probe.d"' EXIT
+  for m in $MACHINES; do
+    f="$SCALE_D/$m.probe"; at=0; since=0; st=""; [ -s "$f" ] && read -r at since st _ <"$f"
+    out="$(on_machine "$(machine_host "$m")" probe "$(mvar REPO "$m")" 2>/dev/null)"
+    if [[ $out =~ ^([0-9]+|-)\ ([0-9.]+|-)\ ([0-9]+|-)\ ([0-9]+|-)\ (ac|battery)$ ]]; then
+      { [ "$st" = up ] && [ $(( $(date +%s) - at )) -le $(( SCALE_PROBE_EVERY * 3 + 30 )) ]; } || since="$(date +%s)"
+      out="$(date +%s) $since up $out"
+    else out="$(date +%s) 0 down"; fi
+    printf '%s\n' "$out" >"$f.$$" && mv -f -- "$f.$$" "$f"
+  done
+}
+free_lock() { rm -f -- "$1/pid"; rmdir -- "$1" 2>/dev/null; return 0; }   # DIR of a lock mk_lock made
+lane_state_clear() { local n; for n in "$STATUS/$1" "$STATUS/$1".*; do [ ! -f "$n" ] || rm -f -- "$n"; done; return 0; }   # a lane's own state files; sprints.log keeps its record
+scale_take_mem() { # MACHINE FILE FORCE: check the room again and promise the memory, under a lock every session shares
+  local ok=1; mkdir -p "$SCALE_SHARED" || { ROOM_WHY="could not write $SCALE_SHARED"; return 1; }
+  for _ in $(seq 1 50); do mk_lock "$SCALE_SHARED/lock.d" && { ok=0; break; }; sleep 0.1; done
+  [ "$ok" = 0 ] || { ROOM_WHY="another session holds $SCALE_SHARED/lock.d"; return 1; }
+  if machine_room "$1" "$2" || [ -n "$3" ]; then
+    { [ ! -f "$SCALE_SHARED/taken" ] || awk -v c=$(( $(date +%s) - SCALE_SETTLE )) '$1 >= c' "$SCALE_SHARED/taken"
+      printf '%s %s %s %s\n' "$(date +%s)" "$(machine_key "$1")" "$NEED_MB" "$SESSION"; } >"$SCALE_SHARED/.taken.$$" && mv -f -- "$SCALE_SHARED/.taken.$$" "$SCALE_SHARED/taken"
+  else ok=1; fi
+  free_lock "$SCALE_SHARED/lock.d"; return "$ok"
+}
+scale_list_put() { # FILE LANE [LINE]: that list in $SCALE_D without the lane, or with LINE in its place
+  { [ ! -f "$SCALE_D/$1" ] || awk -v l="$2" '$1 != l' "$SCALE_D/$1"; [ -z "${3:-}" ] || printf '%s\n' "$3"; } >"$SCALE_D/.$1.$$" \
+    && mv -f -- "$SCALE_D/.$1.$$" "$SCALE_D/$1"
+}
+scale_add() { # MACHINE|"" FILE|"" FORCE: one more lane there; says what it did. Run detached by the relay, or by hand
+  local m="$1" f="$2" force="$3" h repo root n l="" d why out rc=1 te=() hw=""
+  need_repo; why="$(scale_bad)" && die "scale: $why"
+  mkdir -p "$SCALE_D" "$STATUS"
+  mk_lock "$SCALE_D/busy.d" || die "scale: another extra lane is being added or parked"
+  trap 'free_lock "$SCALE_D/busy.d"' EXIT; scale_load
+  if [ -z "$force" ] && { hand_hold || file_hold; }; then die "scale: $HOLD_WHY"; fi
+  if [ -z "$m" ]; then machine_pick "$f" || die "scale: no machine has room: $PICK_NOT"; m="$PICK_MACHINE"; fi
+  is_machine "$m" || die "scale: no machine '$m' (local${MACHINES:+ $MACHINES})"
+  scale_take_mem "$m" "$f" "$force" || { blog "SCALE no lane on $m: $ROOM_WHY"; die "scale: $m: $ROOM_WHY"; }
+  h="$(machine_host "$m")"; hw="${h:+$h:}"
+  if [ "$m" = local ]; then repo="$REPO"; root="${WORKTREE_ROOT:-$REPO-lanes}"; else repo="$(mvar REPO "$m")"; root="$repo-lanes"; fi
+  for ((n = 1; n <= $(machine_max "$m") + 10; n++)); do   # the first name whose worktree is new, or holds nothing unlanded
+    if [ "$m" = local ]; then l="X$n"; else l="$m$n"; fi
+    case " ${LANES,,} " in *" ${l,,} "*) continue ;; esac
+    d="$root/${l,,}"
+    out="$(on_machine "$h" tree-prepare "$repo" "$d" "parallel/${l,,}" "$CONFLICT_BASE" 2>/dev/null)"; rc=$?
+    [ "$rc" = 0 ] && break
+    blog "SCALE cannot use $l on $m: ${out:-no answer}"
+    [ "$rc" = 255 ] && break
+  done
+  [ "$rc" = 0 ] || die "scale: could not make a worktree on $m: ${out:-no answer}"
+  lane_state_clear "$l"
+  [ -z "$h" ] || rsh "$h" "cd $(shq "$(rroot "$h")/status") 2>/dev/null && rm -f $l $l.done $l.session $l.sessions $l.exited $l.lesson $l.code" 2>/dev/null
+  rm -f -- "$SCALE_D/$l.keep"; scale_list_put parked "$l"
+  scale_list_put lanes "$l" "$l $m $(date +%s) ${h:--} $d" || die "scale: could not write $SCALE_D/lanes"
+  scale_load; out=" (cc-parallel up gives it a window)"
+  if tmux has-session -t "=$SESSION" 2>/dev/null; then
+    out=""; [ -n "${CC_PARALLEL_CONF:-}" ] && te=(-e "CC_PARALLEL_CONF=$CC_PARALLEL_CONF")
+    if [ -n "$h" ]; then up_remote_lane "$l" off "" >/dev/null; else tmux new-window -d ${te[@]+"${te[@]}"} -t "=$SESSION:" -n "$l" -c "$d"; fi
+    cmd_statusbar >/dev/null 2>&1
+  fi
+  blog "SCALE added lane $l on $m${f:+ for $f} ($NEED_MB MB set aside): $hw$d"
+  echo "added lane $l on $m: $hw$d$out"
+}
+
+lane_parking() { # LANE: 0 while it is being parked
+  local p=""; [ -f "$STATUS/$1.parking" ] && read -r p <"$STATUS/$1.parking"
+  [[ $p =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null
+}
+lane_idle_since() { # LANE -> when it last did something (its state, its done, its last relay, or when it was added)
+  local t n="${XL_SINCE[$1]:-0}" ts="" f
+  [ -f "$STATUS/$1" ] && read -r _ ts _ <"$STATUS/$1"; done_latest "$1"
+  for t in "$ts" "$DN_EPOCH"; do [[ $t =~ ^[0-9]+$ ]] && [ "$t" -gt "$n" ] && n="$t"; done
+  for f in "$RELAY/sent/$1"-*; do [ -e "$f" ] || continue; t="$(mtime "$f" || echo 0)"; [ "$t" -gt "$n" ] && n="$t"; done
+  printf '%s' "$n"
+}
+park_blocked() { # LANE: 0, with PARK_WHY, while something still needs it. Files only, so the relay may ask on any poll
+  local r st; PARK_WHY=""
+  compgen -G "$RELAY/inbox/$1-*.txt" >/dev/null && { PARK_WHY="a launch or relay waits for it"; return 0; }
+  st="$(lane_state "$1")"; case "$st" in working|starting) PARK_WHY="it is $st"; return 0 ;; esac
+  if sprint_open "$1"; then done_latest "$1"; [ "$DN_EPOCH" -ge "$SP_START" ] || { PARK_WHY="its task $SP_CODE has not run done"; return 0; }; fi
+  lane_stopped "$1" && { PARK_WHY="a STOP waits for a ruling"; return 0; }
+  lane_paused "$1" && { PARK_WHY="you paused it"; return 0; }
+  if [ -f "$STATUS/$1.gate" ] || [ -f "$STATUS/$1.reviewing" ]; then PARK_WHY="a review or a landing waits on it"; return 0; fi
+  [ -f "$MERGE/queue" ] && awk -v l="$1" '$2 == l { f = 1 } END { exit !f }' "$MERGE/queue" && { PARK_WHY="its work is in the merge queue"; return 0; }
+  for r in "$REVIEWS/$1"-*/state; do
+    [ -f "$r" ] || continue; st=""; read -r st _ <"$r"
+    case "$st" in queued|running|round|lane) PARK_WHY="its work is in review"; return 0 ;; esac
+  done
+  issue_on_lane "$1" && { PARK_WHY="a GitHub issue is on it"; return 0; }
+  is_remote "$1" && host_is_down "$(lane_host "$1")" && { PARK_WHY="its machine cannot be reached"; return 0; }
+  return 1
+}
+park_keep() { # LANE WHY: it stays; the relay looks again after SCALE_KEEP_RETRY
+  printf '%s %s\n' "$(date +%s)" "$2" >"$SCALE_D/$1.keep"; blog "SCALE keeps lane $1: $2"; die "scale: lane $1 stays: $2"; }
+at_shell() { case "$(lane_cmd "$1")" in bash|zsh|sh|fish|dash|ksh) return 0 ;; esac; return 1; }
+scale_park() { # LANE: end its session and close its window, when nothing on it is unfinished. The worktree stays
+  local l="$1" h d w pp out rc scr
+  is_lane "$l" || die "scale: no lane '$l'"
+  is_extra "$l" || die "scale: lane $l is in LANES; only extra lanes are parked"
+  mk_lock "$SCALE_D/busy.d" || die "scale: another extra lane is being added or parked"
+  PARK_MARK="$STATUS/$l.parking"
+  trap 'free_lock "$SCALE_D/busy.d"; rm -f -- "$PARK_MARK"' EXIT
+  echo $$ >"$PARK_MARK"   # from here the relay and the queue give it nothing; what came before this is seen below
+  scale_load; is_extra "$l" || die "scale: lane $l is gone"
+  h="$(lane_host "$l")"; d="$(lane_dir "$l")"
+  park_blocked "$l" && park_keep "$l" "$PARK_WHY"
+  lane_landed "$l" || park_keep "$l" "$LANDED_WHY"
+  if lane_has "$l"; then
+    if lane_runs_agent "$l"; then
+      scr="$(lt "$l" capture-pane -p 2>/dev/null)"
+      case "$scr" in *"unsent feedback draft"*) park_keep "$l" "Claude Code asks about a feedback draft in it" ;; esac
+      park_blocked "$l" && park_keep "$l" "$PARK_WHY"
+      lane_unmode "$l"; lt "$l" send-keys C-u; lane_type "$l" "$(agent_exit_line "$(lane_agent "$l")")"
+      for _ in $(seq 1 40); do
+        at_shell "$l" && break; sleep 1
+        scr="$(lt "$l" capture-pane -p 2>/dev/null)"
+        case "$scr" in *"Exit and stop tasks"*|*"unsent feedback draft"*)   # background work, or a draft: yours to end
+          at_shell "$l" && break
+          lt "$l" send-keys Escape; park_keep "$l" "Claude Code has background work or a draft open in it" ;; esac
+      done
+    fi
+    at_shell "$l" || park_keep "$l" "it is at '$(lane_cmd "$l")', not a shell"
+    pp="$(lt "$l" display-message -p '#{pane_pid}' 2>/dev/null)"
+    out="$(on_machine "$h" tree-users "$d" "${pp:-0}" 2>/dev/null)"; rc=$?   # a build it left running keeps the lane (0: there is one)
+    [ "$rc" = 1 ] || park_keep "$l" "${out:-its processes could not be checked}"
+  fi
+  lane_landed "$l" || park_keep "$l" "$LANDED_WHY"   # again: the session was still there when it was first asked
+  park_blocked "$l" && park_keep "$l" "$PARK_WHY"     # and something may have been queued by hand meanwhile
+  sprint_close "$l"
+  scale_list_put parked "$l" "$l ${XL_MACHINE[$l]} ${h:--} $d"
+  scale_list_put lanes "$l" || die "scale: could not write $SCALE_D/lanes"
+  [ -z "$h" ] || rsh "$h" "tmux kill-session -t $(shq "=$(rsess "$l")")" 2>/dev/null
+  tmux kill-session -t "=${SESSION}-view-$l" 2>/dev/null
+  w="$(win "$l")" && [ -n "$w" ] && tmux kill-window -t "$w" 2>/dev/null
+  lane_state_clear "$l"; rm -f -- "$SCALE_D/$l.keep"
+  blog "SCALE parked lane $l: its work has landed; its worktree stays at ${h:+$h:}$d"
+  echo "parked lane $l; its worktree stays at ${h:+$h:}$d"
+}
+
+# The relay's part. SCALE_SAID keeps each piece of news to one line in relay.log; $SCALE_D/why holds it for status.
+SCALE_SAID="?"; SCALE_PROBED=0; SCALE_ADDED=0; SCALE_HOST_GC=0
+declare -A SCALE_SEEN=()
+scale_say() {
+  [ "$1" = "$SCALE_SAID" ] && return 0; SCALE_SAID="$1"
+  if [ -n "$1" ]; then printf '%s\n' "$1" >"$SCALE_D/why"; blog "SCALE $1"; else rm -f -- "$SCALE_D/why"; fi
+}
+lane_open_for() { # LANE FILE MODE: it could take this task now, so no new lane is needed
+  if lane_paused "$1" || lane_parking "$1" || budget_capped "$1"; then return 1; fi
+  if [ -f "$STATUS/$1.gate" ] || [ -f "$STATUS/$1.reviewing" ]; then return 1; fi
+  case "${TASK_LANES:-all}" in all) ;; *) case " $TASK_LANES " in *" $1 "*) ;; *) return 1 ;; esac ;; esac
+  is_remote "$1" && host_is_down "$(lane_host "$1")" && return 1
+  lane_fits "$1" "$2" "$3" && ! issue_on_lane "$1" && lane_has "$1" && lane_free "$1" >/dev/null
+}
+scale_tick() { # after the queue has handed out what it can, before the inbox
+  scale_on || return 0
+  local t bad f mode l used=" " got need="" nmode="" w n lim short at; t="$(date +%s)"; mkdir -p "$SCALE_D" || return 0
+  bad="$(scale_bad)" && { scale_say "does nothing: ${bad%%$'\n'*}"; return 0; }
+  if [ -n "$MACHINES" ] && [ $((t - SCALE_PROBED)) -ge "$SCALE_PROBE_EVERY" ]; then SCALE_PROBED="$t"; detach "$SELF" scale probe; fi
+  if [ -n "$GC_GLOBS" ] && [ -n "$MACHINES" ] && ! scale_watch && [ $((t - SCALE_HOST_GC)) -ge 1800 ]; then SCALE_HOST_GC="$t"; detach "$SELF" scale gc --log; fi
+  lock_held "$SCALE_D/busy.d" && return 0
+  if hand_hold || file_hold; then return 0; fi   # a hold is for the machine: nothing starts, and no session is ended either
+  local -A seen=(); local -a wait=()
+  if declare -F tq_waiting >/dev/null; then while read -r f mode; do [ -n "$f" ] && [ -f "$PROMPT_DIR/$f" ] && wait+=("$f ${mode:-task}"); done < <(tq_waiting); fi
+  for w in ${wait[@]+"${wait[@]}"}; do
+    read -r f mode <<<"$w"; seen[$f]="${SCALE_SEEN[$f]:-$t}"; [ -z "$need" ] || continue
+    got=""; for l in $LANES; do case "$used" in *" $l "*) continue ;; esac; lane_open_for "$l" "$f" "$mode" && { got=1; used+="$l "; break; }; done
+    if [ -z "$got" ] && [ $((t - seen[$f])) -ge "$SCALE_WAIT" ]; then need="$f"; nmode="$mode"; fi
+  done
+  SCALE_SEEN=(); for f in "${!seen[@]}"; do SCALE_SEEN[$f]="${seen[$f]}"; done
+  if [ -z "$need" ]; then scale_say ""
+  elif ! machine_pick "$need" "$nmode"; then scale_say "$need waits for a lane, and none can be added: $PICK_NOT"
+  elif scale_watch; then scale_say "would add a lane on $PICK_MACHINE for $need (SCALE=watch)"; return 0
+  elif [ $((t - SCALE_ADDED)) -ge "$SCALE_GAP" ]; then SCALE_ADDED="$t"; scale_say ""; detach "$SELF" scale add "$PICK_MACHINE" --for "$need"; return 0
+  fi
+  for l in "${!XL_MACHINE[@]}"; do   # park one that has sat idle, unless a waiting task is about to go to it
+    if [ -f "$SCALE_D/$l.keep" ]; then read -r at _ <"$SCALE_D/$l.keep"; [ $((t - at)) -ge "$SCALE_KEEP_RETRY" ] || continue; fi
+    park_blocked "$l" && continue
+    short=""; machine_reading "${XL_MACHINE[$l]}" && [ -n "$R_FREE" ] && [ "$R_FREE" -lt "$(machine_keep "${XL_MACHINE[$l]}")" ] && short=1
+    lim=$((SCALE_IDLE_MIN * 60)); [ -z "$short" ] || [ "$lim" -le 120 ] || lim=120
+    n=$(( t - $(lane_idle_since "$l") )); [ "$n" -ge "$lim" ] || continue
+    [ -n "$short" ] || case "$used" in *" $l "*) continue ;; esac
+    if scale_watch; then [ -n "$need" ] || scale_say "would park lane $l, idle and landed or not yet checked (SCALE=watch)"
+    else detach "$SELF" scale park "$l"; fi
+    return 0
+  done
+}
+scale_host_gc() { # [--dry-run]: gc for the extra lanes on other machines, parked ones too: this script's own gc, run there
+  local dry="${1:-}" m h r l d lm lh list s cfg any=""
+  [ -n "$GC_GLOBS" ] || { echo "gc: GC_GLOBS is empty; nothing is collected"; return 0; }
+  for m in $MACHINES; do
+    h="$(machine_host "$m")"; list=""; cfg=""; s=""
+    while read -r l lm lh d; do
+      [ "$lm" = "$m" ] && [ "$lh" = "$h" ] || continue
+      list="${list:+$list }$l"; cfg+="LANE_DIR_$l=$(printf '%q' "$d")"$'\n'
+      [ -f "$STATUS/$l.code" ] && s+="printf '%s\n' $(shq "$(tr -d '[:space:]' <"$STATUS/$l.code")") >$l.code; "   # what gc must not touch
+    done < <([ ! -f "$SCALE_D/lanes" ] || awk '{ $3 = ""; sub(/  /, " "); print }' "$SCALE_D/lanes"; cat "$SCALE_D/parked" 2>/dev/null)
+    [ -n "$list" ] || continue; any=1
+    r="$(rroot "$h")" && remote_install "$h" 2>/dev/null || { echo "gc: $m cannot be reached"; continue; }
+    printf 'LANES=%q\n%sSTATE_DIR=%q\nGC_GLOBS=%q\nGC_MIN_AGE_MIN=%q\n' "$list" "$cfg" "$r" "$GC_GLOBS" "$GC_MIN_AGE_MIN" \
+      | rsh "$h" "cat >$(shq "$r/gc.conf") && cd $(shq "$r/status") && { ${s}CC_PARALLEL_CONF=$(shq "$r/gc.conf") $(shq "$r/bin/cc-parallel") gc $dry; }" 2>&1 | sed "s/^/$m: /"
+  done
+  [ -n "$any" ] || echo "gc: no extra lane on another machine"
+}
+
+scale_status() { # status's line
+  local l out="" why=""; for l in $LANES; do is_extra "$l" && out+="${out:+, }$l on ${XL_MACHINE[$l]}$(lane_parking "$l" && echo " (being parked)")"; done
+  scale_on || [ -n "$out" ] || return 0
+  scale_on && [ -s "$SCALE_D/why" ] && why=" · $(<"$SCALE_D/why")"
+  echo "scale:  ${SCALE,,}, extra lanes: ${out:-none}$why (cc-parallel scale)"
+}
+scale_show() { # the machines, their room, and the extra lanes (read-only)
+  local m l n why now_s; now_s="$(date +%s)"
+  echo "SCALE=$SCALE$(scale_on || echo " (lanes are added and parked by hand only: cc-parallel scale add | park LANE)")"
+  why="$(scale_bad)" && { echo "settings to fix:"; sed 's/^/  /' <<<"$why"; return 1; }
+  READ_ONLY=1
+  for m in local $MACHINES; do
+    n="$(machine_lanes "$m") of $(machine_max "$m") extra lane(s)"
+    if machine_reading "$m"; then n+=" · free memory ${R_FREE:-?} MB · load ${R_LOAD:-?}/core · disk ${R_DISK:-?} GB$([ "$R_POWER" = battery ] && echo " · on battery")"; fi
+    if machine_room "$m"; then n+=" · room for another ($NEED_MB MB each)"; else n+=" · no room: $ROOM_WHY"; fi
+    [ "$m" = local ] && echo "local: $n" || echo "$m ($(machine_host "$m")): $n"
+  done
+  for l in $LANES; do
+    is_extra "$l" || continue
+    if lane_parking "$l"; then why="being parked"
+    elif [ -f "$SCALE_D/$l.keep" ]; then read -r n why <"$SCALE_D/$l.keep"; why="kept $(age_str $(( now_s - n ))) ago: $why"
+    elif park_blocked "$l"; then why="stays: $PARK_WHY"
+    else why="idle for $(age_str $(( now_s - $(lane_idle_since "$l") )))"; fi
+    echo "lane $l on ${XL_MACHINE[$l]}: $(lane_where "$l") · $why"
+  done
+  if [ -s "$SCALE_D/parked" ]; then
+    echo "parked worktrees (the next lane reuses one; to remove one yourself: git worktree remove DIR):"
+    while read -r l m n why; do echo "  $l on $m: $why"; done <"$SCALE_D/parked"
+  fi
+  return 0
+}
+cmd_scale() {
+  local a="${1:-}" m="" f="" force="" x; [ $# -eq 0 ] || shift
+  case "$a" in
+    "") scale_show ;;
+    add) while [ $# -gt 0 ]; do case "$1" in
+           --for) [ $# -ge 2 ] || die "scale add: --for needs a file in $PROMPT_DIR"; f="$2"; shift 2 ;;
+           --force) force=1; shift ;;
+           -*) die "scale add: unknown argument $1" ;;
+           *) m="$1"; shift ;; esac; done
+         [ -z "$f" ] || [ -f "$PROMPT_DIR/$f" ] || die "scale add: not found: $PROMPT_DIR/$f"
+         scale_add "$m" "$f" "$force" ;;
+    park) [ $# -eq 1 ] || die "scale: usage: cc-parallel scale park LANE"; scale_park "$1" ;;
+    probe) scale_probe ;;
+    pick) [ $# -ge 1 ] && [ -f "$PROMPT_DIR/$1" ] || die "scale: usage: cc-parallel scale pick FILE [MODE]"
+          x="$(scale_bad)" && die "scale: $x"; READ_ONLY=1
+          if machine_pick "$1" "${2:-}"; then echo "$1 would get a lane on $PICK_MACHINE ($(lane_mb "$PICK_MACHINE" "$1") MB)${PICK_NOT:+; not on $PICK_NOT}"
+          else echo "$1: no machine now: $PICK_NOT"; return 1; fi ;;
+    gc) if [ "${1:-}" = --log ]; then scale_host_gc | while IFS= read -r x; do case "$x" in *"gc: removed"*|*"could not"*) blog "GC $x" ;; esac; done
+        else scale_host_gc "${1:-}"; fi ;;
+    *) die "scale: usage: cc-parallel scale [add [MACHINE] [--for FILE] [--force] | park LANE | pick FILE | probe | gc [--dry-run]]" ;;
+  esac
+}
+scale_doctor() { # doctor's part, with its d_ok, d_warn and d_fail
+  local why m x out rc; [ -n "$MACHINES" ] || scale_on || return 0
+  if why="$(scale_bad)"; then while IFS= read -r x; do d_fail "scale: $x"; done <<<"$why"; return 0; fi
+  d_ok "scale: SCALE=$SCALE, up to $SCALE_MAX extra lane(s) here${MACHINES:+; other machines: $MACHINES}"
+  if scale_on && ! { declare -F tq_waiting >/dev/null && [ -n "${TASK_LANES:-}" ]; }; then d_warn "scale: the shared task queue is off (TASK_LANES), so no lane is ever added by itself"; fi
+  machine_reading local; [ -n "$R_FREE" ] || d_fail "scale: free memory cannot be read here, so no lane is added on this machine"
+  for m in $MACHINES; do
+    x="$(machine_host "$m")"
+    out="$(rsh "$x" "command -v $(shq "$REMOTE_CLAUDE_BIN") >/dev/null 2>&1 || printf ' no $REMOTE_CLAUDE_BIN;'; command -v tmux >/dev/null 2>&1 || printf ' no tmux;'; git -C $(shq "$(mvar REPO "$m")") rev-parse --git-dir >/dev/null 2>&1 || printf ' MACHINE_REPO_$m is not a clone;'" 2>/dev/null)"; rc=$?
+    if [ "$rc" = 255 ]; then d_warn "machine $m: $x does not answer now (asleep or off is fine: it gets no lane then)"
+    elif [ -n "$out" ]; then d_fail "machine $m ($x):${out%;}"
+    else d_ok "machine $m: $x answers, with Claude Code, tmux and the clone"; fi
+  done
+}
+
+# ---------------------------------------------------------------------------------------------------------------
 # wall: every lane (or the ones you name) tiled on one screen, on a separate tmux server so it never
 # changes the lanes. Ctrl-a is its prefix: Ctrl-a z zooms a lane, Ctrl-a d closes the wall.
 # ---------------------------------------------------------------------------------------------------------------
 cmd_wall() {
   local rebuild=0 sel=() l
   while [ $# -gt 0 ]; do case "$1" in --rebuild) rebuild=1 ;; *) is_lane "$1" || die "wall: no lane $1"; sel+=("$1") ;; esac; shift; done
-  [ ${#sel[@]} -gt 0 ] || mapfile -t sel < <(lanes)
+  if [ ${#sel[@]} -eq 0 ]; then
+    mapfile -t sel < <(lanes)
+    while [ ${#sel[@]} -gt "$WALL_MAX" ] && is_extra "${sel[${#sel[@]}-1]}"; do unset "sel[${#sel[@]}-1]"; done   # extra lanes only where they fit
+  fi
   [ ${#sel[@]} -le "$WALL_MAX" ] || die "wall: ${#sel[@]} lanes is too many for one screen; name up to $WALL_MAX, e.g. cc-parallel wall ${sel[*]:0:4} (and open a second wall in another terminal)"
   tmux has-session -t "=$SESSION" 2>/dev/null || cmd_up >/dev/null
   local tag; tag="$(printf '%s' "${sel[*]}" | tr -c 'A-Za-z0-9' '_')"
@@ -2587,6 +3138,7 @@ globs_overlap() { # "a,b" "c,d" -> 0 when any two may name the same file (by lit
 }
 lane_free() { # lane -> 0 when a plan may start on it now; otherwise 1 and why on stdout
   local st=""
+  lane_parking "$1" && { echo "lane $1 is being parked"; return 1; }
   compgen -G "$RELAY/inbox/$1-*.txt" >/dev/null && { echo "lane $1 has a launch or relay waiting in the inbox"; return 1; }
   [ -f "$STATUS/$1.done" ] && return 0   # its task landed: a launch --after-done replaces it
   lane_stopped "$1" && { echo "lane $1 is stopped (a STOP waits for a ruling)"; return 1; }
@@ -2684,6 +3236,7 @@ plan_new() { # GOAL file in PROMPT_DIR -> a planner round writes $PLANS/<code>/ 
   [ -e "$d/plan.md" ] && die "plan: $d/plan.md exists already (move it aside to plan $code again)"
   plan_model_ok
   for l in $LANES; do
+    is_extra "$l" && continue   # it may be parked before the plan goes
     if why="$(lane_free "$l")"; then free="$free $l"
     else lab=""; [ -f "$STATUS/$l.label" ] && IFS= read -r lab <"$STATUS/$l.label"; busy="$busy; $l (${lab:-busy}: $why)"; fi
   done
@@ -3202,6 +3755,7 @@ cmd_status() {
   conflict_status
   claims_status
   review_status
+  scale_status
   issues_status
   merge_status
   echo
@@ -3437,6 +3991,8 @@ cmd_doctor() {
     host_is_down "$rh" && d_warn "host $rh: the relay last found it down"
   done < <(remote_hosts)
   rm -f -- "$sshe"
+
+  scale_doctor
 
   # The inbox.
   local p f st8 old
@@ -5366,6 +5922,7 @@ cmd_relay() {
     [[ "$line" =~ ^[A-Za-z0-9\ ._-]+$ ]] || { reject "$f" "disallowed characters"; return; }
     if is_remote "$lane" && host_is_down "$(lane_host "$lane")"; then hold "$f" "lane $lane's host $(lane_host "$lane") cannot be reached"; return; fi
     lane_paused "$lane" && { hold "$f" "lane $lane is paused (cc-parallel resume $lane)"; return; }   # by hand: nothing new goes to it
+    lane_parking "$lane" && { hold "$f" "lane $lane is being parked"; return; }
     has_win "$lane" || { hold "$f" "no window $lane"; return; }
     budget_held "$lane" "$line" && { hold "$f" "$BUDGET_WHY"; return; }   # a capped lane gets no launch and no relay
 
@@ -5417,7 +5974,7 @@ cmd_relay() {
       [ -e "$e" ] || break; e="${e##*/}"; [[ "$e" < "$f" ]] || break
       hold "$f" "waits for $e, queued earlier for lane $lane"; return
     done
-    machine_hold && { hold "$f" "$HOLD_WHY"; return; }   # before arming and /exit: under a hold, a lane is not ended either
+    lane_hold "$lane" && { hold "$f" "$HOLD_WHY"; return; }   # before arming and /exit: under a hold, a lane is not ended either
     is_remote "$lane" && remote_hold "$lane" && { hold "$f" "$HOLD_WHY"; return; }   # REMOTE_HOLD_FILE, on the lane's host
     if claims_on; then   # CLAIMS: a task's Files line, against other lanes' open claims and unlanded changes
       if [[ $mode =~ ^(task|sprint)$ ]] && [ "${CLAIMS_UNDECLARED,,}" = reject ] && [ -z "$(task_files "$PROMPT_DIR/$file")" ]; then
@@ -5428,7 +5985,7 @@ cmd_relay() {
       fi
       claims_block "$lane" "$file" "$mode" && { hold "$f" "$CLAIM_WHY"; return; }
     fi
-    if pressure_on && [ -n "$LAST_LAUNCH" ] && [ $(( $(date +%s) - LAST_LAUNCH )) -lt "$HOLD_LAUNCH_GAP" ]; then
+    if pressure_on && ! is_remote "$lane" && [ -n "$LAST_LAUNCH" ] && [ $(( $(date +%s) - LAST_LAUNCH )) -lt "$HOLD_LAUNCH_GAP" ]; then
       hold "$f" "waits ${HOLD_LAUNCH_GAP}s after the last launch (HOLD_LAUNCH_GAP), so the machine reading sees it"; return
     fi
     if [ "$ex" = next ] && [ ! -e "$RELAY/inbox/.armed-$f" ] && gate_holds "$lane"; then hold "$f" "$GATE_WHY"; return; fi
@@ -5465,7 +6022,7 @@ cmd_relay() {
     is_shell "$lane" || { hold "$f" "lane $lane is at '$(pane_cmd "$lane")'"; return; }
     if is_remote "$lane"; then   # the launch runs here and types its script into the lane's session on the host
       local out; out="$("$SELF" launch "$lane" "$file" "$model" "$mode" 2>&1)" || { hold "$f" "the launch failed: $(tail -n 1 <<<"$out")"; return; }
-      sent "$f" "launched $lane $file $model $mode on $(lane_host "$lane")"; LAUNCHED[$lane]="$(date +%s)"; LAST_LAUNCH="${LAUNCHED[$lane]}"
+      sent "$f" "launched $lane $file $model $mode on $(lane_host "$lane")"; LAUNCHED[$lane]="$(date +%s)"
       claims_on && claims_take "$lane" "$file" "$mode"
     else
       type_line "$lane" "$(printf '%q' "$SELF") launch $lane $file $model $mode" && { sent "$f" "launched $lane $file $model $mode"; LAUNCHED[$lane]="$(date +%s)"; LAST_LAUNCH="${LAUNCHED[$lane]}"
@@ -5550,6 +6107,7 @@ cmd_relay() {
       log "RESUME after $((t - tick))s without a poll"; [ -z "$WAKE_CMD" ] || wake_scan ""
     fi
     tick="$t"
+    scale_load   # lanes added or parked since the last poll
     if any_remote; then   # lanes on other hosts: their state, STOP and wake files, and now and then their reports
       HOST_DOWN=(); local rl rh
       for rl in $LANES; do is_remote "$rl" && remote_pull "$rl"; done
@@ -5571,6 +6129,7 @@ cmd_relay() {
     case "$AUTO_UPDATE" in pull) update_pull; update_restart ;; restart) update_restart ;; esac   # before the inbox: a launch goes out on the new version
     ctl_take && DASH_AT=0   # the dash's buttons, before the inbox, so a pause holds this poll's launches; the page then shows it
     landed_watch; review_tick   # before the inbox: a new done's review gate is set before its --after-done launch is armed
+    [ $((n % 3)) -eq 1 ] && scale_tick   # after the shared queue has handed out what it can
     for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] || continue; handle "$(basename -- "$p")"; done
     [[ $MERGE_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % MERGE_EVERY)) -eq 2 ] && merge_tick
     [ $((n % 6)) -eq 3 ] && plan_watch
@@ -5883,9 +6442,12 @@ gc_held() { # DIR -> 0 (and why on stdout) when a process holds something under 
 cmd_gc() {
   local dry=0; [ "${1:-}" = --dry-run ] && dry=1
   [ -n "$GC_GLOBS" ] || { echo "gc: GC_GLOBS is empty; nothing is collected (set it in $CONF)"; return 0; }
-  local l d g p real code sz why gone n=0 freed=0
-  for l in $LANES; do
-    is_remote "$l" && { echo "gc: skip lane $l (on $(lane_host "$l"): run gc there)"; continue; }
+  local l d g p real code sz why gone n=0 freed=0 parked="" x
+  while read -r l _ x d; do
+    [ "$x" = - ] && ! is_lane "$l" && { parked="$parked $l"; printf -v "LANE_DIR_$l" '%s' "$d"; printf -v "LANE_HOST_$l" '%s' ""; }
+  done < <(cat "$SCALE_D/parked" 2>/dev/null)
+  for l in $LANES $parked; do   # a parked lane's caches too: nothing else would ever collect them
+    is_remote "$l" && { echo "gc: skip lane $l (on $(lane_host "$l"): $(is_extra "$l" && echo "cc-parallel scale gc" || echo "run gc there"))"; continue; }
     d="$(lane_dir "$l")"; [ -d "$d" ] || continue
     d="$(abs_dir "$d")" || continue
     code=""; [ -f "$STATUS/$l.code" ] && code="$(tr -d '[:space:]' <"$STATUS/$l.code")"
@@ -6185,6 +6747,8 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          runs done); LANE: review its commits now; release: let its next launch start
   cc-parallel merge [add LANE | remove LANE | run]   the merge queue (MERGE_QUEUE=on): finished work lands on MERGE_TARGET
                                          in order, rebased and tested (MERGE_TEST) in a worktree of its own (docs/REVIEW.md)
+  cc-parallel scale [add [MACHINE] | park LANE | pick FILE]   extra lanes that follow free memory, here and on MACHINES
+                                         (SCALE=on: added and parked by the relay; docs/CAPACITY.md)
   cc-parallel issues [list | sync | forget N]   GitHub issues as tasks (ISSUES=on): an issue labelled ISSUES_LABEL by an
                                          allowed author is queued to a free lane; its progress is commented back (docs/ISSUES.md)
   cc-parallel plan [new GOAL|show|check|go CODE]   one goal split across lanes: plan it, list, show, check
@@ -6244,6 +6808,11 @@ case "$sub" in
   conflict-scan) conflict_scan ;;   # internal: what the relay runs every CONFLICT_EVERY polls
   review) cmd_review "$@" ;;
   merge) cmd_merge "$@" ;;
+  scale) cmd_scale "$@" ;;
+  probe) probe_line "${1:-/}" ;;   # internal, with the three below: what scale runs on a lane's own machine
+  tree-check) tree_fetch "${1:-}"; tree_check "${1:-}" "${2:-}" ;;
+  tree-users) tree_users "${1:-}" "${2:-0}" ;;
+  tree-prepare) tree_fetch "${1:-}"; tree_prepare "$@" ;;
   issues) cmd_issues "$@" ;;
   land-tick) landed_watch; review_tick; merge_tick ;;   # internal: what the relay runs for review and the merge queue (tests)
   budget) cmd_budget "$@" ;;
