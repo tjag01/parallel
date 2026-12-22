@@ -72,7 +72,7 @@ def poll(m0, m1, code, k):
     rec(c, m1, "user", [{"type": "tool_result", "tool_use_id": "p%d" % k, "content": [{"type": "text", "text": '<event kind="repl-eval" eval="%d" ms="1" status="settled">' % k}]}])
 rec(c, 300, "user", "do T4")
 poll(290, 260, "await $`cargo nextest run`", 1); poll(260, 240, "await $`cargo clippy`", 2)   # 300-290 work, 30 tests, 20 build
-bash(c, 240, 220, "timeout 85 bash -c 'until grep -q COMMIT_RC= x.log; do sleep 5; done'")   # 20 landing
+bash(c, 240, 220, "timeout 85 bash -c 'until grep -q COMMIT_RC= x.log; do sleep 5; done'; cat /proc/loadavg")   # 20 landing
 bash(c, 220, 170, "cargo test")                               # asleep 210-190: 30 tests, 20 off
 say(c, 170); rec(c, 169, "user", "an automatic note"); say(c, 168)
 rec(c, 100, "user", "This session is being continued", isCompactSummary=True)
@@ -114,7 +114,7 @@ check "B: nothing queued" mins B task 40
 check "B: still stopped now" mins B answer 20
 check "REPL and Poll: the time is the eval's, and a sleep inside a call is taken out" mins C test 60
 check "Poll on a build" mins C build 20
-check "a loop on a commit's marker is landing" mins C land 20
+check "a loop on a commit's marker is landing, though it prints the load" mins C land 20
 check "asleep, and the relay off" mins C off 40
 check "a pause its own timer ended (a compaction meanwhile ends nothing)" mins C job 78
 check "after a note that says stop, a pause is the note's; the relay's own notes and a review round change nothing" mins C note 60

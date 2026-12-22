@@ -2626,9 +2626,8 @@ def merged(ivs):
 
 # --- relay.log: states, launches queued and sent, why each was held, the relay's own gaps -------------------------
 states, queued, notes, hold_on = {}, {}, {}, []        # queued: lane -> file -> [from, to, [(t, reason)...]]
-off, asleep, pipe = [], [], {"review": [], "merge": []}
-last, up, hold_from, rq, mq = None, None, None, {}, {}
-first_log = None
+off, crash, asleep, pipe = [], [], [], {"review": [], "merge": []}
+last, last_k, hold_from, rq, mq = None, None, None, {}, {}
 NAMED = re.compile(r"^([A-Za-z0-9]+)-(\d{8}T\d{6})(?:-\d\d)?-(relay|launch)\.txt$")
 def q_at(m, t):
     try: at = calendar.timegm(time.strptime(m.group(2), "%Y%m%dT%H%M%S"))
@@ -2638,11 +2637,11 @@ for line in lines(os.path.join(relay, "log", "relay.log")):
     w = line.rstrip("\n").split(" ", 3)
     t = iso(w[0]) if len(w) > 1 else None
     if t is None: continue
-    first_log = first_log or t
     k, rest = w[1], " ".join(w[2:])
     if k == "START":
-        if last is not None and t - last > 120: off.append((last, t))
-        up = True
+        if last is not None and t - last > 120:
+            off.append((last, t))
+            if last_k not in ("EXIT", "TERM"): crash.append((last, t))   # it did not say goodbye: a reboot, a lost tmux server
     elif k == "RESUME":
         m = re.match(r"after (\d+)s", rest)
         if m and int(m.group(1)) > 120: asleep.append((t - int(m.group(1)), t))
@@ -2674,7 +2673,7 @@ for line in lines(os.path.join(relay, "log", "relay.log")):
             key = (m.group(1), m.group(3))
             if m.group(4) == "queued to land": mq[key] = t
             elif key in mq: pipe["merge"].append((t, t - mq.pop(key), m.group(4)))
-    last = t
+    last, last_k = t, k
 if hold_from: hold_on.append((hold_from, now))
 for v in queued.values():                              # taken out of the inbox by hand: nothing logs that, so it waited till its last HOLD
     for f, q in v.items():
@@ -2707,7 +2706,7 @@ for v in tasks.values(): v.sort(key=lambda x: x[0])
 # --- transcripts: what the lane was doing between any two of its messages ------------------------------------------
 hold_name = re.escape(os.path.basename(holdfile)) if holdfile else r"(?!)"
 lock_names = "|".join([re.escape(os.path.basename(x.split("=", 1)[1])) for x in locks.split() if "=" in x] + [r"\bflock\b"])
-LOOPS = re.compile(r"\bsleep\s+[\d$\"]|\buntil\b|\bwhile\b")
+LOOPS = re.compile(r"\bsleep(\s+[\d$\"]|\()|\buntil\b|\bwhile\b")
 CLASS = [
     ("test", re.compile(r"\bcargo\s+(\+\S+\s+)?(nextest|test|kani|fuzz|miri|bench)\b|\bkani\b|\b(py|vi)test\b|\bjest\b|\bplaywright\s+test|\bgo\s+test\b|\bctest\b"
                         r"|\bmake\b[^|;&\n]*\b(test|check|verify)|\b(npm|pnpm|yarn)\s+(run\s+)?test|\bgradlew?\b[^|;&\n]*([tT]est|[cC]heck)|\bsmoke\S*\.sh|\b(run|bash|sh|\./)\S*tests?\S*\.sh")),
@@ -2715,7 +2714,7 @@ CLASS = [
     ("land", re.compile(r"\bgit\b[^|;&\n]*\s(commit|push|pull|fetch|rebase|merge)\b|\bgh\s+(pr|run)\b")),
 ]
 WORDS = [                                              # a loop names the log or marker of what it waits for, not the command
-    ("machine", re.compile(r"loadavg|MemAvailable|\bfree\s+-")),
+    ("machine", re.compile(r"\b(until|while)\b[^;\n]*(loadavg|MemAvailable)|\bwait\S*quiet|\bquiet\S*\.sh")),   # not one that only prints the load
     ("test", re.compile(r"(?<![a-z])tests?(?![a-z])|test(ign|s?[._-])|\bTI_RC|nextest|kani|smoke|proof", re.I)),
     ("land", re.compile(r"commit|push|gate|merge|rebase", re.I)),
     ("build", re.compile(r"clippy|build|compil|wasm|\bcargo\b", re.I)),
@@ -2733,7 +2732,7 @@ def classify(tool, inp):
         if re.search(lock_names, cmd): return "lock"
     for k, rx in CLASS:
         if rx.search(cmd): return k
-    if not LOOPS.search(cmd): return "work"
+    if not LOOPS.search(cmd) and tool != "REPL": return "work"
     return next((k for k, rx in WORDS if rx.search(cmd)), "job")
 LIMIT = re.compile(r"(hit|reached) your .{0,40}limit|usage limit|limit reached", re.I)
 
@@ -2784,7 +2783,7 @@ def records(l, d, own):                                # the lane's messages: (t
                     i, body = p.get("tool_use_id"), json.dumps(p.get("content"))
                     for n in re.findall(r"\(dispatched #(\d+)", body): evals[n] = jobs.get(i, "work")
                     if i in polls:
-                        ks = {evals.get(a or b) for a, b in re.findall(r'eval=\\?"(\d+)|#(\d+) running', body)}
+                        ks = {evals.get(a or b) for a, b in re.findall(r'eval=\\?"(\d+)|#(\d+) (?:running|settled)', body)}
                         jobs[i] = next((k for k in ("machine", "lock", "test", "build", "land") if k in ks), "job")
                 if res: got.append((t, "result", res, f))
                 elif text.startswith("[Request interrupted"): got.append((t, "end", None, f))
@@ -2823,7 +2822,7 @@ def lane_time(l, d, own):                              # -> the lane's stretches
         if k == "end" or not live:
             idle.append((t, nt, nx if nk == "job" and nx != "answer" else None)); pend = {} if not live else pend; continue
         cut_out = []                                   # asleep, or down and back up, inside one silent stretch: not the command's time
-        if gap >= 600: cut_out = merged(list(clip(t, nt, asleep)) + [(a, b) for a, b in off if a >= t - 60 and b <= nt and b - a >= 600])
+        if gap >= 600: cut_out = merged(list(clip(t, nt, asleep)) + [(a, b) for a, b in off if b <= nt and b - a >= 600 and (a >= t - 60 or (a, b) in crash)])
         for a, b in cut_out: segs.append((max(a, t), b, "off"))
         kinds = set(pend.values()) or {"work"}
         kind = next((q for q in ("answer", "machine", "lock", "test", "build", "land", "job") if q in kinds), "work")
