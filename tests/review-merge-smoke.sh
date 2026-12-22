@@ -13,6 +13,7 @@ TMUX_TMPDIR="$(mktemp -d "${T%/}/ccprm.XXXX")"
 export HOME="$WORK/home" TMUX_TMPDIR XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"
 mkdir -p "$HOME/Downloads" "$WORK/bin" "$WORK/stub"
 unset TMUX
+export GIT_ALLOW_PROTOCOL=file; cd "$WORK" || exit 1   # it pushes: only ever to local paths, never from your clone
 pass=0; fail=0
 ok() { echo "ok   $*"; pass=$((pass + 1)); }
 no() { echo "FAIL $*"; fail=$((fail + 1)); }

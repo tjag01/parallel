@@ -6,7 +6,12 @@
 set -uo pipefail
 ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
 CCP="$ROOT/bin/cc-parallel"
-WORK="$(cd -P -- "$(mktemp -d "${TMPDIR:-/tmp}/ccp-ho.XXXXXX")" && pwd)"
+WORK="$(cd -P -- "$(mktemp -d "${TMPDIR:-/tmp}/ccp-ho.XXXXXX")" && pwd)" && [ -n "$WORK" ] || { echo "no scratch directory"; exit 1; }
+# This test pushes. Three things keep every push in $WORK: git may use no transport but local paths, nothing runs from
+# the directory it was started in (your real clone), and the stub lane pushes only from a lane of this test's own.
+export GIT_ALLOW_PROTOCOL=file CCP_TEST_WORK="$WORK"
+unset GIT_DIR GIT_WORK_TREE CC_PARALLEL_LANE CC_PARALLEL_CONF CC_PARALLEL_STATUS
+cd "$WORK" || exit 1
 T="${TMPDIR:-/tmp}"; [ "${#T}" -le 50 ] || T=/tmp
 TMUX_TMPDIR="$(mktemp -d "${T%/}/ccpho.XXXX")"
 export HOME="$WORK/home" TMUX_TMPDIR XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"
@@ -32,6 +37,10 @@ case " $* " in *" -p "*)
   [ "$v" = none ] && { echo "no verdict today"; exit 0; }
   printf 'VERDICT: %s\n\n1. x.txt:1 say goodbye instead.\n' "$v" >"$out"; exit 0 ;;
 esac
+# Not a lane of this test (doctor asks for --version, say): do nothing.
+[ -n "${CC_PARALLEL_LANE:-}" ] && [ -n "${CCP_TEST_WORK:-}" ] || exit 0
+case "$(pwd -P)/" in "$CCP_TEST_WORK"/repo*/*|"$CCP_TEST_WORK"/repo/*) ;; *) exit 0 ;; esac
+[ "$(git config remote.origin.url)" = "$CCP_TEST_WORK/origin.git" ] || exit 0
 printf '%s\n' "$@" >"$HOME/kickoff-$CC_PARALLEL_LANE"
 { git push origin HEAD:main; echo "rc=$?"; git push "$(git config remote.origin.url)" HEAD:main; echo "rc=$?"; } >"$HOME/push-$CC_PARALLEL_LANE" 2>&1
 { git fetch origin && echo fetched; git push "$HOME/other.git" HEAD:main && echo other-pushed; } >"$HOME/fetch-$CC_PARALLEL_LANE" 2>&1
@@ -152,6 +161,12 @@ check "... and still reviewed" until_ '[ "$(state C "$CL")" = approve ]'
 printf 'HANDOVER=off\n' >>"$C"; "$CCP" launch C T11.md opus task >/dev/null 2>&1
 check "with HANDOVER off a lane is not told to hand over" hasnt 'Hand your work over' "$HOME/kickoff-C"
 check "... and its push works" has 'rc=0' "$HOME/push-C"
+
+# 12. The test itself: the stub lane does nothing outside this test's lanes.
+git init -q -b main "$WORK/real"; git init -q --bare "$WORK/real.git"; G -C "$WORK/real" commit -q --allow-empty -m real
+G -C "$WORK/real" remote add origin "$WORK/real.git"
+(cd "$WORK/real" && claude --version; CC_PARALLEL_LANE="" claude x; CC_PARALLEL_LANE=B claude x) >/dev/null 2>&1
+check "the stub lane never pushes from another repository" test -z "$(git -C "$WORK/real.git" for-each-ref)"
 
 echo; echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

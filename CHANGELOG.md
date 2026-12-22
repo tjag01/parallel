@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.48 (22 Dec 2026)
+## 0.2.49 (22 Dec 2026)
 
 Review before landing. Lanes that push to the shared branch themselves are reviewed only afterwards; now they can hand
 their work over instead. Off by default. See [docs/REVIEW.md](docs/REVIEW.md#hand-over-review-before-anything-is-pushed).
@@ -16,7 +16,7 @@ their work over instead. Off by default. See [docs/REVIEW.md](docs/REVIEW.md#han
 - **A failed review is tried again once** (`REVIEW_RETRIES`, after `REVIEW_RETRY_WAIT` seconds), with or without
   hand-over. This one is on by default. `cc-parallel review LANE` now also runs a failed review again.
 - `status`, `doctor` and the failed-review notification say when work is held back.
-- Tests: `tests/handover-smoke.sh` (47 checks); CI runs it on Linux and macOS.
+- Tests: `tests/handover-smoke.sh` (48 checks); CI runs it on Linux and macOS.
 
 ## 0.2.47 (22 Dec 2026)
 
