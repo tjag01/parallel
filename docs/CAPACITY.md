@@ -11,6 +11,8 @@ SCALE_MAX=2            # at most two extra lanes on this machine
 SCALE_LANE_MB=6144     # what one more lane needs, builds and tests included
 ```
 
+If this computer is already the bottleneck, `SCALE_MAX=0` adds no lane here and uses only your other machines (below).
+
 Lanes are added only for tasks in the shared task queue, so by itself it also needs that queue on (`TASK_LANES`).
 
 ```

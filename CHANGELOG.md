@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.49 (22 Dec 2026)
+## 0.2.50 (22 Dec 2026)
 
 Lanes that follow capacity (docs/CAPACITY.md). Off by default: set `SCALE=watch` to see what it would do, `SCALE=on` to
 let it.
