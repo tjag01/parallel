@@ -92,7 +92,7 @@ out="$("$CCP" scale add 2>&1)"; check "SCALE_MAX is kept" grep -q 'the most allo
 "$CCP" scale park X2 >/dev/null; check "an unused lane is parked" test "$?" -eq 0
 mem 21000
 out="$("$CCP" scale add 2>&1)"; check "memory promised to lanes just added is not promised again" grep -q 'not enough memory.*promised' <<<"$out"
-sed "s|^LANES=.*|LANES=\"Q\"|;\$a SESSION=other\nSTATE_DIR=\"$WORK/other-state\"" "$CONF" >"$WORK/other.conf"
+{ sed 's|^LANES=.*|LANES="Q"|' "$CONF"; printf 'SESSION=other\nSTATE_DIR="%s"\n' "$WORK/other-state"; } >"$WORK/other.conf"
 out="$(CC_PARALLEL_CONF="$WORK/other.conf" "$CCP" scale add 2>&1)"
 check "... nor by another session on this machine" grep -q 'not enough memory.*promised' <<<"$out"
 : >"$XDG_STATE_HOME/cc-parallel-capacity/taken"
