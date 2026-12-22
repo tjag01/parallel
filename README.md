@@ -86,7 +86,8 @@ looks around your repo and writes a short report. Then `cc-parallel wall` shows 
     token. With `DASH_CONTROLS=on` it gains token-gated buttons to pause a lane, hold all launches or lift a cap,
     which go to the relay as checked requests. See [docs/DASH.md](docs/DASH.md) and [docs/CONTROLS.md](docs/CONTROLS.md).
   - Your phone (`NTFY_URL`): an [ntfy](https://ntfy.sh) notification when a lane stops, waits for you or hits its cap,
-    when launches are held, or when a review or a landing goes wrong; once each. With the dash's controls on, it has
+    when launches are held, or when a review or a landing goes wrong; and before lanes break: the Claude sign-in is
+    about to end, reviews keep failing, a lane's machine is offline with work waiting. Once each. With the dash's controls on, it has
     buttons (pause, lift caps, release launches, let the next task start), each a one-use link through the relay. The
     dash puts what needs you at the top, sized for a phone. See [docs/PHONE.md](docs/PHONE.md).
 - **Conflict radar:** once a minute the relay checks which files each lane has changed (its branch since `main`, plus
@@ -363,7 +364,7 @@ change:
 | `BUDGET_TOKENS`, `BUDGET_USD`, `BUDGET_DAY_TOKENS`, `BUDGET_DAY_USD` | empty | Spend caps: a lane's current task, and the lane over any 24 h, in tokens (fresh input + cache writes + output) or estimated dollars (at `PRICE_<model>`). `NAME_<lane>` sets one lane's. A lane over a cap gets no launch or relay until `cc-parallel budget lift`, and the wake a `CAP` event. A plan's cap is a `budget tokens=... usd=...` line in its `plan.md`. See [docs/BUDGETS.md](docs/BUDGETS.md). |
 | `BUDGET_ACTION` | `hold` | `block`: a capped lane's hooks also refuse its tool calls, so its turn winds down. |
 | `DASH`, `DASH_BIND`, `DASH_PORT` | `off`, `127.0.0.1`, `8765` | `on`: the relay keeps a read-only web page of the wall and serves it (needs `python3`). Loopback by default; `DASH_BIND=0.0.0.0` opens it to your network behind a token (`cc-parallel dash url`). See [docs/DASH.md](docs/DASH.md). |
-| `NTFY_URL`, `NTFY_TOKEN_FILE`, `NTFY_EVENTS` | empty, empty, `stop waiting capped held hold review merge` | Notifications to your phone through ntfy, with one-use buttons when `DASH_CONTROLS=on` (needs `curl`). See [docs/PHONE.md](docs/PHONE.md). |
+| `NTFY_URL`, `NTFY_TOKEN_FILE`, `NTFY_EVENTS` | empty, empty, `stop waiting capped held hold review merge signin reviews offline` | Notifications to your phone through ntfy, with one-use buttons when `DASH_CONTROLS=on` (needs `curl`). See [docs/PHONE.md](docs/PHONE.md). |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. A launch queued for a resumed session nobody has given work to replaces it with a fresh session. |
 | `AUTOSTART_POLL` | `30` | Seconds between two looks at `HOLD_FILE` while `autostart run` waits at boot ([docs/AUTOSTART.md](docs/AUTOSTART.md)). |
 | `HELD_WARN_MIN` | 15 | The relay logs one `WARN HELD` line for an inbox file it has held this many minutes. `0`: no warning. |

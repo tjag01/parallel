@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.47"
+VERSION="0.2.48"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -300,8 +300,11 @@ DASH_CONTROLS="off"                # on: the page gets buttons (pause/resume a l
 # Your phone (docs/PHONE.md): ntfy notifications when something needs you, with buttons that go through the relay.
 NTFY_URL=""                        # the ntfy topic's url, e.g. https://ntfy.sh/<a long random topic>; empty: no notifications
 NTFY_TOKEN_FILE=""                 # a file holding an ntfy access token (sent as a header, never on a command line); empty: none
-NTFY_EVENTS="stop waiting capped held hold review merge"   # what notifies you; also: merged approved machine
+NTFY_EVENTS="stop waiting capped held hold review merge signin reviews offline"   # what notifies you; also: merged approved machine
 NTFY_HELD_MIN=10                   # held: a launch has waited this many minutes in the inbox
+NTFY_OFFLINE_MIN=15                # offline: a lane's machine has been unreachable this many minutes, with work of its own waiting
+SIGNIN_CHECK="on"                  # on, with NTFY_URL or DASH: ask Claude Code hourly when its sign-in here ends
+SIGNIN_WARN_DAYS=3                 # signin: warn this many days before the sign-in can end
 NTFY_ACTIONS="on"                  # on, with DASH_CONTROLS=on: buttons on the notification (pause, release, lift, let the
                                    # next task start); each is a one-use link to the dash, good for NTFY_ACTION_TTL
 NTFY_ACTION_TTL=3600               # seconds a notification's button works (once)
@@ -3256,6 +3259,7 @@ cmd_status() {
     dash_ctl_on && printf '; controls on (token needed to use them)'; echo
   else echo "dash:   off (DASH=on shows the wall as a read-only web page)"; fi
   ntfy_status
+  { ntfy_on || dash_on; } && on_val "$SIGNIN_CHECK" && signin_used && echo "signin: $(signin_words)"
   if [ -z "$WAKE_CMD" ]; then echo "wake:   off (WAKE_CMD is empty)"; return 0; fi
   local pend=0 quiet=0 _t _l nm _p bp
   if [ -s "$WAKE/pending" ]; then
@@ -3580,6 +3584,7 @@ cmd_doctor() {
     else d_ok "the dash page was written $(age_str $(( now_s - pa ))) ago"; fi
   fi
   ntfy_doctor
+  signin_doctor
 
   echo; echo "doctor: $nok ok, $nwarn warning(s), $nfail failure(s)"
   [ "$nfail" -eq 0 ]
@@ -3648,7 +3653,7 @@ dash_card() { # lane now -> one lane's card in $card (and lane_look's look_* for
 }
 # needs_list: what waits on a person now, one line each: KIND<TAB>LANE<TAB>KEY<TAB>TEXT (LANE is "-" for none). KEY
 # changes when the thing happens again (a newer STOP file, a new wait, a new cap), so ntfy sends each one once. Kinds:
-#   stop waiting capped paused gate hold machine held. The dash's "Needs you" box and ntfy_tick both read it.
+#   stop waiting capped paused gate hold machine held signin reviews offline. The dash's "Needs you" box and ntfy_tick both read it.
 needs_list() {
   local l st ts lab m e cnt=0 old="" oldf="" f p why
   for l in $LANES; do
@@ -3668,17 +3673,63 @@ needs_list() {
   if hand_hold; then e=""; read -r e _ <"$HAND_HOLD"; printf 'hold\t-\thold:%s\tlaunches are %s\n' "$e" "$HOLD_WHY"
   elif { [ -n "$HOLD_FILE" ] || pressure_on; } && machine_hold; then printf 'machine\t-\tmachine:held\tlaunches wait: %s\n' "$HOLD_WHY"; fi
   for p in "$RELAY"/inbox/*-launch.txt; do   # the oldest launch the relay has held, once it has waited NTFY_HELD_MIN
-    [ -e "$p" ] || continue; cnt=$((cnt + 1)); m="$(mtime "$p")" || continue
+    [ -e "$p" ] || continue
+    l="$(basename -- "$p")"; l="${l%%-*}"   # a launch that waits for a machine that is off is told once, as offline
+    ntfy_wants offline && is_remote "$l" && host_is_down "$(lane_host "$l")" && continue
+    cnt=$((cnt + 1)); m="$(mtime "$p")" || continue
     { [ -z "$old" ] || [ "$m" -lt "$old" ]; } && { old="$m"; oldf="$(basename -- "$p")"; }
   done
   if [ -n "$oldf" ] && [[ ${NTFY_HELD_MIN:-10} =~ ^[0-9]+$ ]] && [ $(( $(date +%s) - old )) -ge $(( ${NTFY_HELD_MIN:-10} * 60 )) ]; then
     why="$(held_why "$oldf")"
     [ -n "$why" ] && printf 'held\t%s\theld:%s\t%s launch(es) waiting, the oldest for %s: %s\n' "${oldf%%-*}" "$oldf" "$cnt" "$(age_str $(( $(date +%s) - old )))" "${why#* }"
   fi
+  needs_signin; needs_reviews; needs_offline
   return 0
+}
+needs_signin() { # the Claude Code sign-in on this machine ends soon, may have ended, or is gone (from signin_check's file)
+  on_val "$SIGNIN_CHECK" && [ -f "$SIGNIN_FILE" ] || return 0
+  local st at early end outs since now_s d="$SIGNIN_WARN_DAYS" how="run claude auth login on the relay's machine"
+  read -r st at early end outs since <"$SIGNIN_FILE"; now_s="$(date +%s)"
+  [[ "$at$early$end$outs$since" =~ ^[0-9]+$ ]] && [ $((now_s - at)) -lt 86400 ] || return 0   # an old answer says nothing
+  [[ $d =~ ^[0-9]+$ ]] || d=3
+  if [ "$st" = out ]; then
+    [ "$outs" -lt 2 ] || printf 'signin\t-\tsignin:out:%s\tClaude Code is signed out: lanes and reviews fail until you %s\n' "$since" "$how"
+  elif [ "$end" -eq 0 ]; then return 0
+  elif [ "$now_s" -ge "$end" ]; then
+    printf 'signin\t-\tsignin:ended:%s\tthe Claude sign-in may have ended (%s): %s\n' "$(ep_day "$end")" "$(ep_day "$end")" "$how"
+  elif [ "$now_s" -ge "$early" ]; then
+    printf 'signin\t-\tsignin:now:%s\tthe Claude sign-in can end any time now, by %s: %s\n' "$(ep_day "$end")" "$(ep_day "$end")" "$how"
+  elif [ "$now_s" -ge $((early - d * 86400)) ]; then
+    printf 'signin\t-\tsignin:soon:%s\tthe Claude sign-in ends between %s and %s: before then, %s\n' "$(ep_day "$end")" "$(ep_day "$early")" "$(ep_day "$end")" "$how"
+  fi
+}
+needs_reviews() { # reviews that fail one after another: one line for the whole run of failures, keyed by when it began
+  review_on && [ -f "$REVIEWS/log" ] || return 0
+  local n since; read -r n since < <(awk '{ if ($5 == "error") { if (!n++) s = $1 } else n = 0 } END { print n + 0, s + 0 }' "$REVIEWS/log")
+  [ "$n" -lt 3 ] || printf 'reviews\t-\treviews:%s\tthe last %s reviews all failed, so finished work goes on unreviewed (cc-parallel doctor)\n' "$since" "$n"
+}
+needs_offline() { # a lane's machine that cannot be reached, once that has lasted and only while it holds work up: a lane
+  # there was mid-task, or has a launch or relay queued. A machine closed with nothing to do is no news; nor is a paused lane's.
+  local h l s at st min="$NTFY_OFFLINE_MIN" ls n now_s; any_remote || return 0
+  now_s="$(date +%s)"; [[ $min =~ ^[0-9]+$ ]] || min=15
+  while read -r h; do
+    s="" at=""; [ -f "$REMOTE/$(host_key "$h").state" ] && read -r s at _ <"$REMOTE/$(host_key "$h").state"
+    [ "$s" = down ] && [[ $at =~ ^[0-9]+$ ]] && [ $((now_s - at)) -ge $((min * 60)) ] || continue
+    ls="" n=0
+    for l in $LANES; do
+      [ "$(lane_host "$l")" = "$h" ] && ! lane_paused "$l" || continue
+      st=""; [ -f "$STATUS/$l" ] && read -r st _ <"$STATUS/$l"
+      case "$st" in working|waiting|starting) ;; *) compgen -G "$RELAY/inbox/$l-*.txt" >/dev/null || continue ;; esac
+      ls="$ls${ls:+, }$l"; n=$((n + 1))
+    done
+    [ "$n" -gt 0 ] || continue
+    printf 'offline\t%s\toffline:%s:%s\tthe machine of lane%s %s has been unreachable for %s, with work waiting. Closed on purpose? Pause the lane.\n' \
+      "$([ "$n" -eq 1 ] && printf '%s' "$ls" || printf -- -)" "$(host_key "$h")" "$at" "$([ "$n" -eq 1 ] || printf s)" "$ls" "$(age_str $((now_s - at)))"
+  done < <(remote_hosts)
 }
 need_btns() { # KIND LANE -> the dash's buttons for one "Needs you" line (the same controls ntfy's buttons send)
   case "$1" in
+    offline) [ "$2" = - ] || dash_btn pause "$2" "Pause $2" ;;
     stop|waiting) lane_paused "$2" || dash_btn pause "$2" "Pause $2" ;;
     capped) case "$(capped_scope "$2")" in plan:*) ;; *) dash_btn lift "$2" "Lift caps" warn ;; esac ;;
     paused) dash_btn resume "$2" "Resume $2" ;;
@@ -3741,7 +3792,7 @@ footer { margin-top: 22px; margin-bottom: 40px; font-size: 12px; }
 button { font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); cursor: pointer; }
 button.warn { border-color: var(--waiting); color: var(--waiting); } .note { border-left: 4px solid var(--done); padding-left: 8px; margin-top: 10px; }
 .needs li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; border-left: 4px solid var(--k, var(--waiting)); padding-left: 8px; }
-.needs li p { flex: 1 1 220px; overflow-wrap: anywhere; } .needs .k-stop { --k: var(--stop); } .needs .k-hold, .needs .k-machine, .needs .k-held { --k: var(--done); }
+.needs li p { flex: 1 1 220px; overflow-wrap: anywhere; } .needs .k-stop, .needs .k-signin, .needs .k-reviews { --k: var(--stop); } .needs .k-hold, .needs .k-machine, .needs .k-held, .needs .k-offline { --k: var(--done); }
 .needs .ok { border: 0; padding: 0; }
 /* a phone: room for a thumb, the notch and the badge; the header stays in view while you scroll */
 body { padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) calc(48px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
@@ -4088,6 +4139,10 @@ ntfy_need() { # KIND LANE TEXT: a needs_list line as a notification, with the bu
     gate) ntfy_send gate "Parallel: lane $l waits on its review" "$t" default memo "ctl:ungate:$l:Let next task start" "view:Open dash" ;;
     hold) ntfy_send hold "Parallel: launches held by hand" "$t" default pause_button "ctl:release::Release launches" "view:Open dash" ;;
     machine) ntfy_send machine "Parallel: launches held" "$t" low pause_button "view:Open dash" ;;
+    signin) ntfy_send signin "Parallel: Claude sign-in" "$t" high key "view:Open dash" ;;
+    reviews) ntfy_send reviews "Parallel: reviews keep failing" "$t" high warning "view:Open dash" ;;
+    offline) if [ "$l" = - ]; then ntfy_send offline "Parallel: a machine is offline" "$t" default electric_plug "view:Open dash"
+             else ntfy_send offline "Parallel: lane $l is offline" "$t" default electric_plug "ctl:pause:$l:Pause $l" "view:Open dash"; fi ;;
     held) if hand_hold; then ntfy_send held "Parallel: launches waiting" "$t" default hourglass "ctl:release::Release launches" "view:Open dash"
           else ntfy_send held "Parallel: launches waiting" "$t" default hourglass "view:Open dash"; fi ;;
   esac
@@ -4097,7 +4152,8 @@ ntfy_land() { # ON_CHANGE-EVENT LANE: a review or merge outcome, as it happens (
   ntfy_on && ntfy_wants "$k" && command -v curl >/dev/null 2>&1 || return 0
   case "$1" in
     review-changes) ntfy_send review "Parallel: lane $2 review asks for changes" "Lane $2's review asked for changes. It goes back to the lane$(gate_holds "$2" && echo ", and its next task waits"): let the next task start if you'll take it as it is." default memo "ctl:ungate:$2:Let next task start" "view:Open dash" ;;
-    review-error) ntfy_send review "Parallel: lane $2 review failed" "The review of lane $2's work could not finish (cc-parallel review)." high warning "ctl:ungate:$2:Let next task start" "view:Open dash" ;;
+    review-error) review_on && ntfy_wants reviews && [ "$(review_failing)" -ge 3 ] && return 0   # one "reviews" line tells the rest
+      ntfy_send review "Parallel: lane $2 review failed" "The review of lane $2's work could not finish (cc-parallel review)." high warning "ctl:ungate:$2:Let next task start" "view:Open dash" ;;
     merge-conflict) ntfy_send merge "Parallel: lane $2 conflicts" "Lane $2's work conflicts with the target; it did not land (cc-parallel merge)." high warning "view:Open dash" ;;
     merge-failed) ntfy_send merge "Parallel: lane $2 tests failed" "Lane $2's work failed MERGE_TEST; it did not land (cc-parallel merge)." high warning "view:Open dash" ;;
     merged) ntfy_send merged "Parallel: lane $2 landed" "Lane $2's work landed." low white_check_mark "view:Open dash" ;;
@@ -4108,7 +4164,7 @@ ntfy_tick() { # the relay, each poll: each new needs_list line in NTFY_EVENTS on
   ntfy_on || return 0
   if ! command -v curl >/dev/null 2>&1; then [ -n "${NTFY_NOCURL:-}" ] || blog "NTFY not sent: curl is not installed"; NTFY_NOCURL=1; return 0; fi
   ntfy_dir || return 0
-  local k l key txt seen="" cur="" sent=0 more=0 now_s f e short=""; now_s="$(date +%s)"
+  local k l key txt seen="" cur="" sent=0 more=0 now_s f e h short=""; now_s="$(date +%s)"
   [ "$NTFY_DETAIL" = short ] && short=1
   e="$(cat "$NTFY_DIR/fail_at" 2>/dev/null)"   # the server failed lately: try again after a minute, not every poll
   [[ $e =~ ^[0-9]+$ ]] && [ $(( now_s - e )) -lt 60 ] && return 0
@@ -4123,6 +4179,11 @@ ntfy_tick() { # the relay, each poll: each new needs_list line in NTFY_EVENTS on
     cur+="$key"$'\n'
     ntfy_wants "$k" || continue
     grep -qxF -- "$key" <<<"$seen" && continue
+    if [ "$k" = offline ]; then   # a machine opened and closed again: at most one a machine every 12 hours
+      f="$NTFY_DIR/offline.$(cut -d: -f2 <<<"$key")"; e="" h=""; [ -f "$f" ] && read -r e h <"$f"
+      [[ $e =~ ^[0-9]+$ ]] && [ "$h" != "$key" ] && [ $((now_s - e)) -lt 43200 ] && continue
+      printf '%s %s\n' "$now_s" "$key" >"$f"
+    fi
     if [ "$sent" -ge 4 ]; then more=$((more + 1)); continue; fi
     NTFY_KEY="$key" ntfy_need "$k" "$l" "$txt"; sent=$((sent + 1))
   done < <(NEEDS_SHORT="$short" needs_list 2>/dev/null)
@@ -4173,6 +4234,70 @@ cmd_ntfy() {
     revoke) local n=0 f; for f in "$NTFY_DIR"/act/*; do [ -e "$f" ] || continue; rm -f -- "$f"; n=$((n + 1)); done
             blog "NTFY revoke: $n button(s)"; echo "ntfy: $n button(s) revoked" ;;
     *) die "ntfy: usage: cc-parallel ntfy [test | revoke]" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# signin: when the Claude Code sign-in on this machine ends, asked of Claude Code itself (`claude auth status --text`,
+# 2.1.318 or later). No credential file is read, and the account it names is neither kept nor logged. The relay asks
+# hourly, detached, when a phone or the dash would show the answer. Not its --json: that says "loggedIn": false whenever
+# the short-lived access token has lapsed, though the next run renews it.
+#   signin          what was last found
+#   signin check    ask now
+# $STATE_DIR/signin: "<ok|out> <asked> <earliest end> <latest end> <times out in a row> <out since>", 0 for unknown
+# ---------------------------------------------------------------------------------------------------------------
+SIGNIN_FILE="$STATE_DIR/signin"
+iso_epoch() { # 2026-12-27T18:21:59.000Z -> epoch seconds ("" when it cannot be read)
+  local x="${1%%.*}"; x="${x%Z}Z"
+  date -u -d "$x" +%s 2>/dev/null || date -j -u -f %Y-%m-%dT%H:%M:%SZ "$x" +%s 2>/dev/null
+}
+signin_used() { local l; review_on && return 0; for l in $LANES; do is_remote "$l" || { [ "$(lane_agent "$l")" = claude ] && return 0; }; done; return 1; }
+signin_check() {
+  local out line st="" early=0 end=0 outs=0 since=0 now_s was="" w_end=0 w_outs=0 w_since=0 d; now_s="$(date +%s)"
+  [ -f "$SIGNIN_FILE" ] && read -r was _ _ w_end w_outs w_since <"$SIGNIN_FILE"
+  command -v "$CLAUDE_BIN" >/dev/null 2>&1 || return 1
+  out="$(run_timeout 60 "$CLAUDE_BIN" auth status --text </dev/null 2>/dev/null)"
+  line="$(grep -m 1 '^Sign-in ' <<<"$out")"
+  if [ -n "$line" ]; then
+    st=ok
+    [[ $line =~ \(([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z)\) ]] && end="$(iso_epoch "${BASH_REMATCH[1]}")"
+    [[ $end =~ ^[0-9]+$ ]] || end=0
+    early="$end"
+    if [[ $line =~ between\ ([0-9]{4}-[0-9]{2}-[0-9]{2})\  ]]; then d="$(iso_epoch "${BASH_REMATCH[1]}T00:00:00Z")"; [[ $d =~ ^[0-9]+$ ]] && early="$d"
+    elif [[ $line == *"any day now"* ]]; then early="$now_s"; fi
+  elif grep -q '^Not logged in' <<<"$out"; then
+    [ -n "$was" ] || return 0   # never seen signed in here: an API key or a token of the lanes' own, so no news
+    st=out; outs=$((w_outs + 1)); since="$w_since"; [ "$was" = out ] || since="$now_s"
+  elif grep -q '^Login method:' <<<"$out"; then st=ok   # signed in, no end known (an older Claude Code, or another kind)
+  else return 1; fi   # no answer: what was known stands
+  mkdir -p "$STATE_DIR"
+  printf '%s %s %s %s %s %s\n' "$st" "$now_s" "$early" "$end" "$outs" "$since" >"$SIGNIN_FILE.$$" && mv -f -- "$SIGNIN_FILE.$$" "$SIGNIN_FILE"
+  [ "$st $end" = "$was $w_end" ] || blog "SIGNIN $(signin_words)"
+}
+signin_words() {
+  local st at early end; [ -f "$SIGNIN_FILE" ] || { printf 'not asked yet'; return 0; }
+  read -r st at early end _ <"$SIGNIN_FILE"
+  if [ "$st" = out ]; then printf 'signed out (claude auth login)'
+  elif [ "${end:-0}" -eq 0 ]; then printf 'signed in, no end date known (Claude Code 2.1.318 or later tells it)'
+  elif [ "$end" -le "$(date +%s)" ]; then printf 'may have ended on %s (claude auth login)' "$(ep_day "$end")"
+  else printf 'ends between %s and %s' "$(ep_day "$early")" "$(ep_day "$end")"; fi
+}
+signin_tick() { # the relay, each poll: ask when the last try is an hour old, or ten minutes after "signed out"
+  on_val "$SIGNIN_CHECK" && { ntfy_on || dash_on; } && signin_used || return 0
+  local gap=3600 st=""; [ -f "$SIGNIN_FILE" ] && read -r st _ <"$SIGNIN_FILE"; [ "$st" != out ] || gap=600
+  [ $(( $(date +%s) - ${SIGNIN_AT:-0} )) -ge "$gap" ] || return 0
+  SIGNIN_AT="$(date +%s)"; detach "$SELF" signin check
+}
+signin_doctor() { # doctor's line (read-only: from the relay's last check)
+  on_val "$SIGNIN_CHECK" && { ntfy_on || dash_on; } && signin_used || return 0
+  local t; t="$(needs_signin | cut -f4)"
+  if [ -n "$t" ]; then d_warn "$t"; else d_ok "the Claude sign-in: $(signin_words)"; fi
+}
+cmd_signin() {
+  case "${1:-}" in
+    "") echo "signin: $(signin_words)" ;;
+    check) signin_check || die "signin: $CLAUDE_BIN auth status gave no answer"; echo "signin: $(signin_words)" ;;
+    *) die "signin: usage: cc-parallel signin [check]" ;;
   esac
 }
 
@@ -5578,6 +5703,7 @@ cmd_relay() {
     [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % CONFLICT_EVERY)) -eq 1 ] && conflict_scan
     [ $((t - BT)) -ge "$BUDGET_CHECK" ] && { budget_watch; BT="$t"; }
     if issues_on && [[ $ISSUES_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((t - IT)) -ge "$ISSUES_EVERY" ]; then IT="$t"; detach "$SELF" issues sync; fi   # gh calls run detached: a slow GitHub never stalls a poll
+    signin_tick
     ntfy_on && ntfy_tick
     if dash_on; then mkdir -p "$DASH_DIR"; dash_tick; fi
     now >"$RELAY/log/heartbeat"
@@ -6199,6 +6325,7 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
   cc-parallel dash render|serve|url|token   the wall as a web page (DASH=on: the relay keeps it up); loopback by
                                          default, a LAN bind needs the token that "dash url" includes;
                                          DASH_CONTROLS=on adds pause/hold/lift buttons, token needed (docs/CONTROLS.md)
+  cc-parallel signin [check]             when the Claude Code sign-in on this machine ends (check: ask it now)
   cc-parallel ntfy [test | revoke]       your phone: NTFY_URL sends what needs you (stop, waiting, caps, holds,
                                          reviews), with one-use buttons through the dash (docs/PHONE.md)
   cc-parallel send LANE FILE             relay: type "read FILE and follow it" into a lane's running session
@@ -6252,6 +6379,7 @@ case "$sub" in
   doctor) cmd_doctor "$@" ;;
   dash) cmd_dash "$@" ;;
   ntfy) cmd_ntfy "$@" ;;
+  signin) cmd_signin "$@" ;;
   done) cmd_done "$@" ;;
   lesson) cmd_lesson "$@" ;;
   lessons) cmd_lessons "$@" ;;

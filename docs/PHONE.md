@@ -25,6 +25,9 @@ The dash's **Needs you** box and the notifications read the same list:
 | `gate` | A lane's next task waits on its review or the merge queue (on the dash; not sent by default) | Let next task start |
 | `review` | A review asked for changes, or could not finish | Let next task start |
 | `merge` | Work conflicted or failed `MERGE_TEST` and did not land | none |
+| `signin` | The Claude Code sign-in on the relay's machine ends soon, can end any time, may have ended, or is gone ([below](#warnings-before-lanes-break)) | none: sign in there |
+| `reviews` | Three or more reviews in a row failed, so nothing is being reviewed | none |
+| `offline` | A lane's machine ([REMOTE.md](REMOTE.md)) has been unreachable `NTFY_OFFLINE_MIN` minutes while work of its lanes waits | Pause the lane, when it is one |
 | `merged`, `approved` | Work landed; a review approved (not sent by default) | none |
 
 Each is sent **once**. A notification is sent again only when the thing happens again (a newer STOP file, a new wait,
@@ -33,6 +36,23 @@ per poll; more than that become one "N more need you".
 
 **Let next task start** is what `cc-parallel review release LANE` does: a launch queued `--after-done` for that lane
 starts without waiting for the review's fix or the merge queue. It does not land anything.
+
+## Warnings before lanes break
+
+**`signin`.** Lanes, reviews and wake rounds all stop when the Claude Code sign-in ends, and using Claude Code does not
+extend it. The relay asks Claude Code itself once an hour (`claude auth status --text`, 2.1.318 or later): it reads no
+credential file, and neither keeps nor logs the account. You hear `SIGNIN_WARN_DAYS` days before the earliest date
+it can end, again when it can end any day, and if it has ended or is gone. Run `claude auth login` on that machine.
+`cc-parallel signin` says what was last found, `cc-parallel signin check` asks now, and `status` and `doctor` show it.
+"Signed out" needs two answers ten minutes apart, on a machine that was seen signed in. It covers the relay's machine,
+not the hosts of remote lanes.
+
+**`reviews`.** A failed review is sent as `review`. From the third in a row there is one `reviews` notification
+for the whole run of failures instead of one each; a review that works ends the run.
+
+**`offline`.** A machine closed with nothing to do is no news. You hear only when a lane there was mid-task, or has a
+launch or relay queued, once per outage and at most once in 12 hours for a machine that comes and goes. Closed it on
+purpose? Pause the lane and it stays quiet. While a machine is off, launches for it are told as `offline`, not also as `held`.
 
 ## Setting it up
 
@@ -115,8 +135,11 @@ Never a prompt, a task file's text, a pane's screen, a path under `~/.config`, t
 |---|---|---|
 | `NTFY_URL` | empty | The topic's url. Empty: no notifications. |
 | `NTFY_TOKEN_FILE` | empty | A file holding an ntfy access token. |
-| `NTFY_EVENTS` | `stop waiting capped held hold review merge` | What is sent. Add `merged`, `approved`, `machine`, `paused` or `gate`. |
+| `NTFY_EVENTS` | `stop waiting capped held hold review merge signin reviews offline` | What is sent. Add `merged`, `approved`, `machine`, `paused` or `gate`. |
 | `NTFY_HELD_MIN` | `10` | A launch held this many minutes is sent (`held`). |
+| `NTFY_OFFLINE_MIN` | `15` | A lane's machine unreachable this many minutes, with work waiting, is sent (`offline`). |
+| `SIGNIN_CHECK` | `on` | Ask Claude Code hourly when its sign-in ends (only with `NTFY_URL` or `DASH=on`). |
+| `SIGNIN_WARN_DAYS` | `3` | Warn this many days before the earliest date it can end. |
 | `NTFY_ACTIONS` | `on` | Buttons, when `DASH_CONTROLS=on` and the dash can be reached. |
 | `NTFY_ACTION_TTL` | `3600` | Seconds a button works (once). |
 | `NTFY_DASH_URL` | empty | The dash's address as the phone reaches it. Empty: `cc-parallel dash url`'s, for a bind off loopback. |
