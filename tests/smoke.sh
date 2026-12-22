@@ -736,7 +736,7 @@ n_inbox=$(ls "$PS"/relay/inbox/*.txt | wc -l)
 CC_PARALLEL_CONF="$PC2" "$CCP" plan new GOAL_G1.md >"$WORK/plan-new.out" 2>&1
 check "plan new: the planner round writes the plan, and plan new shows it" bash -c "[ -f '$PS/plans/G1/goal.md' ] && grep -q 'checks pass: cc-parallel plan go G1' '$WORK/plan-new.out'"
 check "plan new: the planner is told the free lanes and the busy ones" bash -c "grep -q '^Free lanes: C D E F\$' '$HOME/planner-stdin' && grep -q '^Busy lanes.*: A (.*inbox' '$HOME/planner-stdin'"
-check "plan new: the planner runs headless on PLAN_MODEL, allowed to write only the plan's directory" bash -c "grep -qx -- '-p' '$HOME/planner-args' && grep -A1 -x -- '--model' '$HOME/planner-args' | grep -qx opus && grep -A1 -x -- '--permission-mode' '$HOME/planner-args' | grep -qx dontAsk && grep -qx 'Read,Grep,Glob,Edit(/$PS/plans/G1/\*\*),Write(/$PS/plans/G1/\*\*)' '$HOME/planner-args'"
+check "plan new: the planner runs headless on PLAN_MODEL, allowed to write only the plan's directory" bash -c "grep -qx -- '-p' '$HOME/planner-args' && grep -A1 -x -- '--model' '$HOME/planner-args' | grep -qx opus && grep -A1 -x -- '--permission-mode' '$HOME/planner-args' | grep -qx dontAsk && grep -qx 'Read,Grep,Glob,Edit(/$PS/plans/G1/\*\*)' '$HOME/planner-args'"
 check "plan new: launches nothing" test "$(ls "$PS"/relay/inbox/*.txt | wc -l)" -eq "$n_inbox"
 check "plan new: never writes over a plan" bash -c "! CC_PARALLEL_CONF='$PC2' '$CCP' plan new GOAL_G1.md 2>/dev/null"
 # A plan whose every sprint landed is finished: the relay logs it, gives the wake a PLAN_DONE event, and starts the
@@ -755,7 +755,7 @@ CC_PARALLEL_CONF="$PC3" "$CCP" plan watch
 check "plan watch: a plan finishes once" test "$(grep -c 'PLAN P1 finished' "$PS/relay/log/relay.log")" -eq 1
 CC_PARALLEL_CONF="$PC2" "$CCP" plan close P1 >"$WORK/plan-close.out" 2>&1
 check "plan close: the closing round writes the plan's report" bash -c "[ -f '$PS/plans/P1/P1_REPORT.md' ] && grep -q 'P1-A2 (P1-A2.md): lane A, .*, done' '$PS/plans/P1/close-prompt.txt'"
-check "plan close: it may write only the report" grep -qx "Read,Grep,Glob,Bash(git log \*),Bash(git show \*),Write(/$PS/plans/P1/P1_REPORT.md)" "$HOME/planner-args"
+check "plan close: it may write only the report" grep -qx "Read,Grep,Glob,Bash(git log \*),Bash(git show \*),Edit(/$PS/plans/P1/P1_REPORT.md)" "$HOME/planner-args"
 # Adaptive check-ins: a lane that keeps landing is trusted, and its DONE waits quietly (WAKE_TRUSTED_QUIET).
 CS="$WORK/cad-state"; mkdir -p "$CS/status" "$CS/wake"; CC3="$XDG_CONFIG_HOME/cc-parallel/config-cad"
 cp "$XDG_CONFIG_HOME/cc-parallel/config" "$CC3"

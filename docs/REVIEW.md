@@ -40,8 +40,11 @@ Every step is a line in `relay.log` (`REVIEW`, `SEND-BACK`, `MERGE`, `GATE`) and
 
 ## Review
 
-What counts: the lane's commits since it branched from the target (`git merge-base`). Uncommitted changes do not; the
-relay logs that they were left. A `done` with no commits ahead (a read-only task) is noted and skipped. Dones from
+What counts: the commits the lane made since it was launched on the task, as its worktree's reflog records them (made,
+amended, or replayed by its own rebase). Commits of other lanes that it pulled or rebased onto are left out, and work it
+has pushed itself still counts. When those lie between others' landings, the diff is one patch per commit. With no such
+record (no launch time, or commits made elsewhere), it is everything since the target branch, local or on
+`MERGE_REMOTE`, whichever is nearer. Uncommitted changes do not count; the relay logs that they were left. A `done` with no commits ahead (a read-only task) is noted and skipped. Dones from
 before `REVIEW` was turned on are never reviewed.
 
 The reviewer gets the task file the lane was launched on, the commit log and the whole diff (cut at
@@ -52,6 +55,8 @@ writes one file whose first line is `VERDICT: approve` or `VERDICT: changes`, wi
 - **`REVIEW_BY=round`**: `claude -p` in the author's worktree, `--permission-mode dontAsk`, allowed to read, run
   `git log`, `git show` and `git diff`, and write only its verdict file. One round at a time, oldest first, and only
   while `HOLD_FILE` and the machine-pressure checks say the machine is free. Stopped after `REVIEW_TIMEOUT` (1800 s).
+  A round that fails opens the gate: the work goes on unreviewed, with a `review-error` event. Three failures in a row
+  show in `status` and fail `doctor`; the reviewer's own words are in `$STATE_DIR/reviews/<id>/round.log`.
 - **`REVIEW_BY=lane`**: the relay picks a lane from `REVIEW_LANES` (empty: every local lane) that is not the author,
   is local, is not capped, has nothing queued, and is free (at a shell, or its task ran `done`). It writes
   `REVIEW-<lane>-<sha>.md` into `PROMPT_DIR` and queues it there as a read-only (`ground`) task with `REVIEW_MODEL`.
