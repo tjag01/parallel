@@ -46,7 +46,7 @@ printf '#!/bin/sh\n! grep -rqs BROKEN --include=*.txt .\n' >"$R/check.sh"; print
 G -C "$R" add -A && G -C "$R" commit -q -m init
 "$CCP" init --repo "$R" --lanes 3 >/dev/null
 C="$XDG_CONFIG_HOME/cc-parallel/config"
-printf 'POLL=1\nCLAUDE_BIN=%q\nREVIEW=on\nMERGE_QUEUE=on\nMERGE_TEST="sh check.sh"\nMODEL_FLOOR=opus\nREVIEW_RETRIES=0\n' "$WORK/bin/claude" >>"$C"
+printf 'POLL=1\nCLAUDE_BIN=%q\nREVIEW=on\nMERGE_QUEUE=on\nMERGE_TEST="sh check.sh"\nMODEL_FLOOR=opus\n' "$WORK/bin/claude" >>"$C"
 S="$XDG_STATE_HOME/cc-parallel"; ST="$S/status"; LOG="$S/relay/log/relay.log"; mkdir -p "$ST"
 B="$R-lanes/b"; CL="$R-lanes/c"
 task() { printf '%s %s opus task -\n' "$(date +%s)" "$2" >"$ST/$1.sprint"; printf '%s.md\n' "$2" >"$ST/$1.file"; printf '# %s · a task\n' "$2" >"$HOME/Downloads/$2.md"; }   # LANE CODE: as launch records it
