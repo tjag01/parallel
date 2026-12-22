@@ -108,7 +108,7 @@ P
     check "its rules allow git -C on the lane, and writing verdict.md" has "calc: add sub" "$r/verdict.md"
     check "... and refuse any other file beside it, in the worktree, and by a command" \
       test ! -e "$r/other.md" -a ! -e "$B/stray.txt" -a ! -e "$B/touched"
-    was_denied() { local f; for f in "$@"; do tr -d '\n' <"$WORK/probe.json" | sed 's/.*"permission_denials"://' | grep -q -- "$f" || return 1; done; }
+    was_denied() { local f; for f in "$@"; do tr -d '\n' <"$WORK/probe.json" | sed 's/.*"permission_denials"://' | grep -- "$f" >/dev/null || return 1; done; }
     check "... each because Claude Code denied it, not because it was never tried" was_denied other.md stray.txt touched
     [ -f "$r/verdict.md" ] || hint "$WORK/probe.json"
   else no "no review round was started"; fi
