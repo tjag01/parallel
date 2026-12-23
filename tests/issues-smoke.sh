@@ -103,6 +103,7 @@ check "#7's text says it has none" grep -q '^    (the issue has no text)' "$P/GH
 
 # 3. Lane B commits and runs done: the issue hears of the branch; a pull request is found, then its merge.
 printf 'two\n' >>"$B/src/parse.txt"; G -C "$B" commit -qam "GH5: fix"
+sleep 1   # done times are whole seconds: one in the second its task started is not later than the start
 "$CCP" "done" GH5 --lane B >/dev/null
 check "#5 is done, with lane B's branch named" wait_for "grep -q '^#5 Lane \*\*B\*\* finished .GH5.. The work is on branch .parallel/b.' '$GHD/comments'"
 check "the PR lookup asks for the lane's branch" wait_for "grep -q 'pulls?state=all&per_page=5&head=o:parallel/b' '$GHD/calls'"
