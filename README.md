@@ -98,7 +98,7 @@ looks around your repo and writes a short report. Then `cc-parallel wall` shows 
 - **Review and a merge queue (optional):** with `REVIEW=on`, a lane's finished branch is reviewed before anyone
   else reads it, by a headless Opus round or by another free lane (a Codex lane can review Claude Code's work). A
   "changes" verdict goes back to the lane that wrote the code, which fixes it and runs `done` again. With
-  `MERGE_QUEUE=on`, approved branches land one at a time, in the order they finished: rebased onto `main` in a
+  `MERGE_QUEUE=on`, approved branches land in the order they finished, one at a time or several tested together (`MERGE_BATCH`): rebased onto `main` in a
   worktree of their own, tested with `MERGE_TEST`, then fast-forwarded; a conflict or a failing test goes back to the
   lane, and the conflict radar names the lanes that should rebase. See [docs/REVIEW.md](docs/REVIEW.md).
 - **Keeping lanes off each other's files (optional):** a task's `**Files:**` line claims what it will change, and the
@@ -266,6 +266,13 @@ cc-parallel budget          # BUDGET_TOKENS="8M" and BUDGET_DAY_USD="40" in the 
 cc-parallel budget lift C
 ```
 
+Keep important work going as your Claude limit nears: less important launches wait, and start by themselves once there
+is room again ([docs/PACING.md](docs/PACING.md)):
+
+```
+cc-parallel pace            # PACE="on" in the config, "**Priority:** low" in a task file
+```
+
 Have finished work reviewed and landed in order ([docs/REVIEW.md](docs/REVIEW.md)):
 
 ```
@@ -279,6 +286,13 @@ See what got done and what it cost, over a week or for one plan, as text or Mark
 ```
 cc-parallel report                  # totals, by lane, by model, by day, each task: landed rate and $ per landed task
 cc-parallel report Q910 --md        # one plan's sprints against its budget
+```
+
+See what slows the lanes down: how much of their time is work, tests and builds, and what the rest waits for
+([docs/BOTTLENECK.md](docs/BOTTLENECK.md)):
+
+```
+cc-parallel bottleneck              # the biggest wait first, by lane, and the longest single waits
 ```
 
 Hold every launch, or pause one lane, without touching a running session; lift it again when you are ready
@@ -365,19 +379,24 @@ change:
 | `PLAN_REPORT` | `on` | `on`: when every sprint of a plan has landed, the relay starts its closing round, which writes the plan's report. |
 | `METRICS_DAYS` | `30` | `status` counts the sprints that ended in the last N days. |
 | `REVIEW`, `REVIEW_BY`, `REVIEW_MODEL` | `off`, `round`, `opus` | Review a lane's finished branch (it ran `done` with commits ahead of the target) before it lands: by a headless round or by another free lane (`lane`). "Changes" go back to the lane (`REVIEW_SEND_BACK`, at most `REVIEW_MAX_ROUNDS` rounds). See [docs/REVIEW.md](docs/REVIEW.md). |
+| `HANDOVER` | `off` | `on`: lanes commit and run `done` but push nothing (a push from a lane fails); Parallel pushes the work once its review approves it. Turns on `REVIEW`, `MERGE_QUEUE` and `MERGE_LAND=push`. See [docs/REVIEW.md](docs/REVIEW.md#hand-over-review-before-anything-is-pushed). |
+| `REVIEW_RETRIES`, `REVIEW_RETRY_WAIT` | `1`, `60` | How often, and after how many seconds, a review that could not run is tried again. |
 | `MERGE_QUEUE`, `MERGE_TARGET`, `MERGE_TEST`, `MERGE_LAND` | `off`, `main`/`master`, empty, `local` | Land approved (or, without `REVIEW`, finished) branches in order: rebased onto the target in a worktree of its own, tested with `MERGE_TEST`, then fast-forwarded locally or pushed (`push`, never forced). `LAND_GATE` (on) holds a lane's `--after-done` launch until its work landed. See [docs/REVIEW.md](docs/REVIEW.md). |
 | `CONFLICT_RADAR` | `on` | The relay notes files two lanes have both changed, every `CONFLICT_EVERY` (6) polls, and shows them in `status`, the wall and `relay.log`; with `WAKE_CMD`, a new pair is a `CONFLICT` event (`CONFLICT_WAKE`, on). `off`: it never looks. See [docs/RELAY.md](docs/RELAY.md#the-conflict-radar). |
 | `CONFLICT_BASE` | empty | The ref lanes are measured against. Empty: `main` or `master`, or `origin/HEAD` when that is newer. |
 | `CONFLICT_IGNORE` | empty | Globs of files an overlap never counts, e.g. `"Cargo.lock *.snap"`. |
 | `CLAIMS`, `CLAIMS_UNDECLARED` | `off`, `run` | `on`: a task's `**Files:**` line claims what it will change; the relay holds a launch whose claims meet another lane's open claim or a change not on the base yet. `reject`: a task with no Files line is refused. See [docs/CONFLICTS.md](docs/CONFLICTS.md). |
 | `CONFLICT_ACT` | `off` | A new overlap sends the lane that started later a note: `tell` (keep it small, rebase when the other lands) or `pause` (commit and wait); then a rebase note when the other lands. See [docs/CONFLICTS.md](docs/CONFLICTS.md). |
+| `MERGE_BATCH` | `1` | How many waiting branches are tested together and landed at once. A batch that fails is split: the branch that breaks it goes back to its lane, the others land ([docs/REVIEW.md](docs/REVIEW.md)). |
 | `MERGE_BUMP`, `MERGE_VERSION_FILE`, `MERGE_CHANGELOG`, `MERGE_CHANGES_DIR` | `off`, empty, `CHANGELOG.md`, `changes` | `on`: the merge queue raises the version and writes the changelog section as each branch lands; lanes write entries to `changes/<code>.md`. `MERGE_BUMP_CMD`: your own step. See [docs/CONFLICTS.md](docs/CONFLICTS.md#3-the-version-and-changelog-at-merge-time). |
 | `TASK_LANES` | empty | The lanes that take tasks from the shared queue (`cc-parallel tasks add FILE`); `all`: every lane. Empty: off. See [docs/TASKS.md](docs/TASKS.md). |
 | `ISSUES`, `ISSUES_LABEL`, `ISSUES_AUTHORS`, `ISSUES_LANES` | `off`, `parallel`, empty, empty | `on`: open issues with the label, opened by an allowed author (empty: gh's own account), are queued to a free lane as `GH<n>.md`; a `lane:C` label picks the lane. Progress is commented on the issue (`ISSUES_COMMENT`), with the branch and pull request. See [docs/ISSUES.md](docs/ISSUES.md). |
 | `BUDGET_TOKENS`, `BUDGET_USD`, `BUDGET_DAY_TOKENS`, `BUDGET_DAY_USD` | empty | Spend caps: a lane's current task, and the lane over any 24 h, in tokens (fresh input + cache writes + output) or estimated dollars (at `PRICE_<model>`). `NAME_<lane>` sets one lane's. A lane over a cap gets no launch or relay until `cc-parallel budget lift`, and the wake a `CAP` event. A plan's cap is a `budget tokens=... usd=...` line in its `plan.md`. See [docs/BUDGETS.md](docs/BUDGETS.md). |
 | `BUDGET_ACTION` | `hold` | `block`: a capped lane's hooks also refuse its tool calls, so its turn winds down. |
+| `PACE`, `PACE_LOW`, `PACE_NORMAL`, `PACE_HIGH` | `off`, `75`, `90`, `100` | `on`: near the 5-hour or weekly Claude limit the relay holds low, then normal, then all launches (percent used), and starts them again when there is room. `PACE_<lane>` sets one lane's. See [docs/PACING.md](docs/PACING.md). |
+| `PRIORITY_TAGS` | empty | `tag=high\|normal\|low` pairs that give a task its priority when it has no `**Priority:**` line. |
 | `DASH`, `DASH_BIND`, `DASH_PORT` | `off`, `127.0.0.1`, `8765` | `on`: the relay keeps a read-only web page of the wall and serves it (needs `python3`). Loopback by default; `DASH_BIND=0.0.0.0` opens it to your network behind a token (`cc-parallel dash url`). See [docs/DASH.md](docs/DASH.md). |
-| `NTFY_URL`, `NTFY_TOKEN_FILE`, `NTFY_EVENTS` | empty, empty, `stop waiting capped held hold review merge rollback signin reviews offline disk` | Notifications to your phone through ntfy, with one-use buttons when `DASH_CONTROLS=on` (needs `curl`). See [docs/PHONE.md](docs/PHONE.md). |
+| `NTFY_URL`, `NTFY_TOKEN_FILE`, `NTFY_EVENTS` | empty, empty, `stop waiting capped held hold review merge rollback signin reviews offline disk memory` | Notifications to your phone through ntfy, with one-use buttons when `DASH_CONTROLS=on` (needs `curl`). See [docs/PHONE.md](docs/PHONE.md). |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. A launch queued for a resumed session nobody has given work to replaces it with a fresh session. |
 | `AUTOSTART_POLL` | `30` | Seconds between two looks at `HOLD_FILE` while `autostart run` waits at boot ([docs/AUTOSTART.md](docs/AUTOSTART.md)). |
 | `HELD_WARN_MIN` | 15 | The relay logs one `WARN HELD` line for an inbox file it has held this many minutes. `0`: no warning. |
@@ -387,6 +406,7 @@ change:
 | `LOCKS`, `LOCK_WARN_MIN`, `LOCK_ARCHIVE_HOURS` | empty, `90`, `24` | `NAME=DIR` lock directories your agents take with `mkdir`: status shows the holder and age; old locks are logged; released copies are archived, never deleted. |
 | `AUTO_UPDATE`, `AUTO_UPDATE_EVERY`, `AUTO_UPDATE_CI` | `restart`, `600`, `on` | `restart`: the relay restarts itself into a newer installed version. `pull`: it also fast-forwards its own checkout to a newer upstream version once that commit's CI has passed and the machine is free. `off`: neither. See [docs/UPDATE.md](docs/UPDATE.md). |
 | `AUTO_UPDATE_ROLLBACK`, `AUTO_UPDATE_WATCH`, `AUTO_UPDATE_STALL` | `on`, `600`, `240` | A version the relay pulled is watched for `AUTO_UPDATE_WATCH` seconds. If the relay stops, finishes no poll for `AUTO_UPDATE_STALL` seconds or logs script errors, the checkout goes back to the version before, the relay starts on it, and you are told. See [docs/UPDATE.md](docs/UPDATE.md#when-a-new-version-is-bad). |
+| `SCALE`, `SCALE_MAX`, `SCALE_LANE_MB`, `SCALE_KEEP_MB`, `MACHINES` | `off`, `2`, `6144`, `4096`, empty | Extra lanes that follow free memory: added when a queued task has no lane and a machine has room (this one, or any in `MACHINES` over SSH), parked when idle and landed. `watch`: only log what it would do. Parking never removes a worktree. See [docs/CAPACITY.md](docs/CAPACITY.md). |
 | `LANE_HOST_<X>` | — | Run lane X on another machine over SSH (`user@host`); its `LANE_DIR_<X>` is then a path on that host, where you keep a clone. One relay, one wall and one inbox stay here. Off unless set. See [docs/REMOTE.md](docs/REMOTE.md). |
 | `SSH_OPTS`, `SSH_CONTROL`, `REMOTE_PROMPT_DIR`, `REMOTE_CLAUDE_BIN`, `REMOTE_HOLD_FILE`, `REMOTE_PULL_GLOBS` | empty, `on`, empty, `claude`, empty, `*.md` | For lanes on other machines: extra ssh options, one shared connection per host, the host's prompt dir (default: `PROMPT_DIR`'s place under the home there), Claude Code's command there, a hold file read on each host (HOLD/FREE, fail-closed), and which new files in the host's prompt dir come back to `PROMPT_DIR`. See [docs/REMOTE.md](docs/REMOTE.md). |
 | `GC_GLOBS` | empty | Build caches the relay may remove, as globs under each lane, e.g. `target/*-scratch/clone/target`. It runs after a lane says done, and whenever free disk falls below `GC_MIN_FREE_GB` (100). It never touches a lane's current task, a cache of a lane that is working, a cache with any file (at any depth) changed in the last `GC_MIN_AGE_MIN` (60) minutes, a cache any process holds (working directory, open file, running program; read from `/proc` on Linux, `lsof` elsewhere, kept when neither can tell), or a lane's own `target/`. `cc-parallel gc --dry-run` shows what it would remove. When the disk is still under `GC_MIN_FREE_GB` afterwards, you are warned, with the lanes that hold the most ([docs/RELAY.md](docs/RELAY.md#low-disk)). `GC_EVERY` (30) is the polls between two looks at the free space. |
@@ -409,6 +429,8 @@ change:
 
 The kickoff templates are in `~/.config/cc-parallel/kickoff/*.txt`, with `{path}`, `{file}`, `{lane}` and `{code}`
 filled in. The code is the first word of the task file's `# ` title line, so `# T12 · Fix login` gives `T12`.
+After `Sprint`, `Task`, `Grounding` or `Ground` it is the next word, when that has a digit: `# Sprint Q12 login` gives
+`Q12`, `# Task 3` gives `Task-3`.
 
 ## Permissions: read this
 
@@ -469,6 +491,21 @@ This checks review and the merge queue with a stub reviewer: approve, land and r
 and reviewed again; a rebased landing; a rebase conflict and a failing `MERGE_TEST` that do not land; `MERGE_LAND=push`
 to a bare remote; and `REVIEW_BY=lane` through the relay, with the author's `--after-done` launch held until the
 verdict.
+
+```
+bash tests/handover-smoke.sh
+```
+
+This checks `HANDOVER=on`: a lane's own push fails while its fetch works; approved work is pushed; refused, untested and
+unreviewed work is not, and joins the lane's next review; and a review with no verdict is tried once more.
+
+```
+bash tests/batch-smoke.sh
+```
+
+This checks batch landing: several branches tested once and landed together; a failing batch split until the branch that
+breaks it is found and sent back while the others land; branches that conflict with each other; a machine hold and a
+removal in the middle; one push per batch.
 
 ```
 bash tests/claims-smoke.sh

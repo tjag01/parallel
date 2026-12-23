@@ -63,8 +63,9 @@ keeps the record going if the floor is ever lowered.
 
 ## The record
 
-Every task's line in `status/sprints.log` ends with its tag (`-` for none; lines written before 0.2.23 have no
-field). `cc-parallel status` adds a table of the last `METRICS_DAYS` days:
+Every task's line in `status/sprints.log` has its tag (`-` for none; lines written before 0.2.23 have no
+field), then how many lessons it was given and, since 0.2.60, the model id its answers name (`claude-opus-5-6`): what
+`opus` stood for that day. `cc-parallel status` adds a table of the last `METRICS_DAYS` days:
 
 ```
 by tag and model (MODEL_TAGS picks the model; tokens per done: fresh input + cache writes / cache reads / output)

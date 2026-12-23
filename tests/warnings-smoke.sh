@@ -31,6 +31,9 @@ auth() { # DAYS: the sign-in's latest end, that many days from now
     elif [ "$1" -lt 3 ]; then echo "Sign-in ends: any day now, by $e ($i)"
     else echo "Sign-in ends: between $(day $(($1 - 3)) %Y-%m-%d) and $e ($i)"; fi; } >"$WORK/auth"; }
 
+mem() { printf 'MemTotal: 32000000 kB\nMemAvailable: %s kB\nSwapTotal: 8000000 kB\nSwapFree: %s kB\n' "$1" "$2" >"$WORK/meminfo.new"; mv "$WORK/meminfo.new" "$WORK/meminfo"; }   # KB available, KB swap free
+mem 20000000 8000000
+
 R="$WORK/repo"; git init -q -b main "$R"; git -C "$R" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m init
 "$CCP" init --repo "$R" --lanes 1 >/dev/null
 C="$XDG_CONFIG_HOME/cc-parallel/config"
@@ -55,6 +58,7 @@ DASH_CONTROLS=on
 DASH_TOKEN_FILE="$WORK/dash.token"
 NTFY_URL="http://127.0.0.1:$NP/parallel-smoke-topic-abcdef"
 NTFY_DASH_URL="http://127.0.0.1:$DP/"
+MEMINFO="$WORK/meminfo"
 EOF
 cat >"$WORK/ntfy-stub.py" <<'EOF'
 import http.server, json, sys
@@ -140,7 +144,25 @@ rm -f "$S"/relay/inbox/*.txt "$S"/ntfy/offline.*; echo "working $NOW hook" >"$ST
 check "offline: a short outage is not sent, even mid-task" test "$(cnt 'lane K is offline')" -eq 2
 again $((NOW - 1600))
 check "offline: a longer one mid-task is" wait_for "[ \"\$(cnt 'lane K is offline')\" = 3 ]"
+
+# Memory: swap nearly full and little RAM left, both at once.
+mem 14000000 1000; polls; mem 2000000 7000000; polls
+check "memory: full swap with RAM to spare, or little RAM with swap to spare, is no news" test "$(cnt 'memory is nearly used up"')" -eq 0
+mem 2000000 1000
+check "memory: both at once are sent" wait_for "[ \"\$(cnt 'memory is nearly used up\"')\" = 1 ]"
+check "memory: the dash's Needs you box has it" wait_for "grep -q 'class=\"k-memory\"' '$S/dash/index.html'"
+mem 20000000 8000000; polls; mem 2000000 1000; polls
+check "memory: back within 12 hours, it is not sent again" test "$(cnt 'memory is nearly used up"')" -eq 1
+echo "$((NOW - 50000))" >"$S/ntfy/memory.at"; mem 20000000 8000000; polls; mem 2000000 1000
+check "memory: ... and after them it is" wait_for "[ \"\$(cnt 'memory is nearly used up\"')\" = 2 ]"
 stop
+
+# The launch guard: doctor says when many lanes run here without one.
+check "memory: doctor is quiet with few lanes" bash -c "! '$CCP' doctor 2>/dev/null | grep -q 'HOLD_MIN_FREE_MB is not set'"
+echo 'LANES="A B C D E K"' >>"$C"
+check "memory: doctor warns with five lanes here and no HOLD_MIN_FREE_MB, and names a value" bash -c "'$CCP' doctor 2>/dev/null | grep -q '^warn  5 lanes run on this machine and HOLD_MIN_FREE_MB is not set.*HOLD_MIN_FREE_MB=7680)'"
+echo 'HOLD_MIN_FREE_MB=4096' >>"$C"
+check "memory: ... until it is set" bash -c "! '$CCP' doctor 2>/dev/null | grep -q 'HOLD_MIN_FREE_MB is not set'"
 
 echo; echo "warnings smoke: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
