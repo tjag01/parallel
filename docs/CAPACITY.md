@@ -87,7 +87,7 @@ not while it runs on battery (`MACHINE_BATTERY_<m>=on` allows it). If it goes to
 tag from a `MACHINE_TAGS_<m>`. Otherwise the machine with the most memory left over wins, counted down by its load;
 `MACHINE_ORDER="local mac"` makes it the first with room instead.
 
-**Review.** Review and the merge queue cover lanes on this machine only. While either is on, a task that changes code
+**Review.** Review, hand-over and the merge queue cover lanes on this machine only. While one is on, a task that changes code
 goes to another machine only when you bound it there; read-only (`ground`) tasks may go anywhere.
 `SCALE_UNREVIEWED=on` lifts that.
 

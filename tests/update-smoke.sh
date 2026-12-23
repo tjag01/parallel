@@ -38,7 +38,7 @@ bump() { # VERSION [extra line]: a new upstream commit with that version
 R="$WORK/repo"; git init -q -b main "$R"; G -C "$R" commit -q --allow-empty -m init
 "$CCP" init --repo "$R" --lanes 2 >/dev/null
 CONF="$XDG_CONFIG_HOME/cc-parallel/config"
-printf 'POLL=1\nCLAUDE_BIN=%q\nBUDGET_CHECK=100000\nAUTO_UPDATE="pull"\nAUTO_UPDATE_EVERY=0\nAUTO_UPDATE_CI="off"\nHOLD_FILE=%q\n' \
+printf 'POLL=1\nCLAUDE_BIN=%q\nBUDGET_CHECK=100000\nAUTO_UPDATE="pull"\nAUTO_UPDATE_EVERY=0\nAUTO_UPDATE_CI="off"\nAUTO_UPDATE_WATCH=2\nHOLD_FILE=%q\n' \
   "$WORK/bin/claude" "$WORK/hold" >>"$CONF"
 echo FREE >"$WORK/hold"
 RL="$XDG_STATE_HOME/cc-parallel/relay/log/relay.log"

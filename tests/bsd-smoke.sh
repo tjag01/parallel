@@ -72,4 +72,5 @@ echo "bsd-smoke: tools in $SHIM"
 rc=0
 PATH="$SHIM" "$SHIM/bash" "$ROOT/tests/smoke.sh" || rc=1
 PATH="$SHIM" "$SHIM/bash" "$ROOT/tests/gc-smoke.sh" || rc=1
+PATH="$SHIM" "$SHIM/bash" "$ROOT/tests/trim-smoke.sh" || rc=1
 exit "$rc"

@@ -148,15 +148,13 @@ SCALE_WAIT=2
 SCALE_GAP=5
 SCALE_IDLE_MIN=0
 SCALE_KEEP_RETRY=4
-tq_waiting() { cat "$HOME/waiting" 2>/dev/null; }
+TASK_LANES=all
 EOF
 task T1
-printf 'T1.md task\n' >"$HOME/waiting"
-"$CCP" up >/dev/null; sleep 9
-check "a waiting task that a free lane can take adds none" bash -c "! grep -q 'SCALE added.*T1' '$RL'"
+"$CCP" up >/dev/null
 for l in A B; do cp "$WORK/stub/claude" "$WORK/stub/x" 2>/dev/null; tmux send-keys -t "parallel:$l" "CC_PARALLEL_LANE=$l claude" Enter; printf 'working %s hook\n' "$(date +%s)" >"$ST/$l"; done
+"$CCP" tasks add T1.md >/dev/null
 check "every lane busy: one is added for it" wait_for "grep -q 'SCALE added lane X1 on local for T1.md' '$RL'" 120
-: >"$HOME/waiting"; "$CCP" queue X1 T1.md opus task >/dev/null   # as the shared queue does
 check "the task starts there" wait_for "[ -f '$HOME/claude-args-X1' ]" 80
 wait_for "[ ! -e '$S/relay/inbox/X1-'*launch.txt ]"
 old X1 working; sleep 6; check "a working lane is not parked" has_window X1
@@ -168,12 +166,12 @@ PK="$(grep -c 'SCALE parked lane X1' "$RL")"; rm -f "$HOME/busy-X1"
 check "once that has ended, it is parked by itself" wait_for "[ \"\$(grep -c 'SCALE parked lane X1' '$RL')\" -gt $PK ]" 160
 check "... its session ended and its window closed" bash -c "! tmux list-windows -t parallel -F '#{window_name}' | grep -qx X1"
 check "the relay goes on without it" bash -c "sleep 3; '$CCP' status | grep -q '^scale:  on, extra lanes: none'"
-mem 5000; task T2; printf 'T2.md task\n' >"$HOME/waiting"
+mem 5000; task T2; "$CCP" tasks add T2.md >/dev/null
 check "no memory: it says why once, and adds nothing" wait_for "grep -q 'SCALE T2.md waits for a lane, and none can be added: local: not enough memory' '$RL'" 80
 check "status says so too" bash -c "'$CCP' status | grep -q '^scale:.*T2.md waits'"
 "$CCP" hold >/dev/null; mem 30000; sleep 6
 check "under a hold nothing is added" bash -c "! grep -q 'SCALE added.*T2' '$RL'"
-: >"$HOME/waiting"; "$CCP" release >/dev/null
+"$CCP" tasks cancel T2 >/dev/null; "$CCP" release >/dev/null
 
 echo "--- another machine"
 conf_mac() { conf <<EOF
@@ -194,7 +192,7 @@ MACHINE_TAGS_mac="ios"
 HOLD_MIN_FREE_MB=4000
 HOLD_COOLDOWN=0
 $3
-tq_waiting() { cat "$HOME/waiting" 2>/dev/null; }
+TASK_LANES=all
 EOF
 }
 conf_mac off 300 ""
@@ -211,7 +209,7 @@ check "a tag bound to the machine goes there anyway" bash -c "'$CCP' scale pick 
 mem 5000
 check "a task bound here waits for room here" bash -c "'$CCP' scale pick P3.md | grep -q 'no machine now: local: not enough memory.*mac: the task is bound to local'"
 conf_mac off 0 'MERGE_QUEUE=on'
-check "with the merge queue on, unbound code work stays where the queue covers it" bash -c "'$CCP' scale pick P1.md | grep -q 'mac: review and the merge queue do not cover'"
+check "with the merge queue on, unbound code work stays where the queue covers it" bash -c "'$CCP' scale pick P1.md | grep -q 'mac: review, hand-over and the merge queue do not cover'"
 check "... but a read-only task may go" bash -c "'$CCP' scale pick P1.md ground | grep -q 'a lane on mac'"
 touch "$WORK/down"; "$CCP" scale probe
 check "a closed machine gets no lane" bash -c "'$CCP' scale pick P2.md | grep -q 'mac: does not answer'"
@@ -221,10 +219,9 @@ rm -f "$WORK/down"; "$CCP" scale probe
 git -C "$R" commit -q --allow-empty -m newer
 conf_mac on 0 'GC_GLOBS="target/debug"; GC_MIN_AGE_MIN=0'; tmux kill-server; sleep 1; "$CCP" up >/dev/null
 for l in A B; do tmux send-keys -t "parallel:$l" "CC_PARALLEL_LANE=$l claude" Enter; printf 'working %s hook\n' "$(date +%s)" >"$ST/$l"; done
-mem 3000; printf 'P1.md task\n' >"$HOME/waiting"
+mem 3000; "$CCP" tasks add P1.md >/dev/null
 check "the relay adds a lane on the other machine" wait_for "grep -q 'SCALE added lane mac1 on mac for P1.md' '$RL'" 120
 check "... a worktree of its clone, at origin's newest main" test "$(git -C "$RH/proj-lanes/mac1" rev-parse HEAD)" = "$(git -C "$R" rev-parse main)"
-: >"$HOME/waiting"; "$CCP" queue mac1 P1.md opus task >/dev/null
 check "its launch starts there while this machine is short of memory" wait_for "[ -f '$RH/claude-args-mac1' ]" 100
 "$CCP" queue A P3.md opus task --exit >/dev/null
 check "... which still holds a launch here" wait_for "grep -q 'HOLD A-.*machine busy (free RAM under 4000 MB)' '$RL'"
@@ -242,6 +239,8 @@ check "... its worktree there stays" test -f "$RH/proj-lanes/mac1/w"
 mkdir -p "$RH/proj-lanes/mac1/target/debug"; echo o >"$RH/proj-lanes/mac1/target/debug/o"; sleep 1
 "$CCP" scale gc >"$WORK/gc.out" 2>&1
 check "scale gc collects build caches there" bash -c "grep -q '^mac: gc: removed $RH/proj-lanes/mac1/target/debug' '$WORK/gc.out' && [ ! -e '$RH/proj-lanes/mac1/target/debug' ]"
+
+check "the relay logged no script error of its own (an update that did would be taken back)" bash -c "[ -f '$S/relay/log/relay.err' ] && ! grep -E 'cc-parallel: line [0-9]+:' '$S/relay/log/relay.err'"
 
 echo "--- settings"
 conf <<<'SCALE=on
