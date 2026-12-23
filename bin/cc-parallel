@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.55"
+VERSION="0.2.56"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -247,6 +247,8 @@ HANDOVER="off"                     # on: lanes push nothing; they commit and run
 MERGE_QUEUE="off"                  # on: approved work (or, with REVIEW off, any finished work) lands in order: rebased, tested, fast-forwarded
 MERGE_TARGET=""                    # the branch it lands on; empty: main or master
 MERGE_TEST=""                      # a command (sh -c) run in the merge worktree before a branch lands, e.g. "make test"
+MERGE_BATCH=1                      # how many waiting branches are rebased and tested together, then landed at once (1: one by one); a failing
+                                   # batch is split to find the branch that breaks it, and the others still land
 MERGE_TIMEOUT=1800                 # MERGE_TEST is stopped (and the branch does not land) after this many seconds
 MERGE_LAND="local"                 # local: move the target branch in REPO; push: push it to MERGE_REMOTE (never forced)
 MERGE_REMOTE="origin"
@@ -3363,7 +3365,7 @@ overlap_landed() { # LANE LANDED-FILES: the merge queue landed LANE's work; lane
   done
   act_mode >/dev/null || return 0
   for o in $LANES; do
-    [ "$o" = "$l" ] && continue; [ -f "$STATUS/$o.files" ] || continue
+    [ "$o" = "$l" ] && continue; [ -f "$STATUS/$o.files" ] || continue; batch_mate "$o" && continue
     case "$told" in *" $o "*) continue ;; esac
     n="$(grep -Fx -f <(printf '%s\n' "$2") "$STATUS/$o.files" 2>/dev/null)"; [ -n "$n" ] || continue
     sprint_open "$o" || continue
@@ -4576,10 +4578,11 @@ cmd_queue() {
 # Review and the merge queue (docs/REVIEW.md). When a lane runs `cc-parallel done` with commits ahead of the target,
 # the relay has them reviewed (REVIEW=on) before anyone else reads them: by a headless round (REVIEW_BY=round) or by
 # another free lane (lane). A "changes" verdict goes back to the author lane to fix; an approved branch, or with REVIEW
-# off any finished one, joins the merge queue (MERGE_QUEUE=on). The queue lands branches one at a time, in the order
-# they finished: rebased onto MERGE_TARGET in a worktree of its own, tested with MERGE_TEST, then fast-forwarded. It
-# never touches a lane's worktree or branch. While a lane's work waits for its review or its landing, a launch queued
-# for it --after-done waits too (LAND_GATE), so a fix request reaches the session that wrote the code.
+# off any finished one, joins the merge queue (MERGE_QUEUE=on). The queue lands branches in the order they
+# finished, one at a time or up to MERGE_BATCH together: rebased onto MERGE_TARGET in a worktree of its own, tested with
+# MERGE_TEST, then fast-forwarded. A batch that fails is split, so only the branch that breaks it goes back. It never
+# touches a lane's worktree or branch. While a lane's work waits for its review or its landing, a launch queued for it
+# --after-done waits too (LAND_GATE), so a fix request reaches the session that wrote the code.
 #   $REVIEWS/<lane>-<sha12>/  info, state, diff.patch, log.txt, prompt.txt, verdict.md, round.log
 #   $REVIEWS/log              <epoch> <lane> <sha12> <code> <approve|changes|error> <round> <by>
 #   $MERGE/queue              <epoch> <lane> <sha> <code> <review id or ->, oldest first
@@ -4818,8 +4821,8 @@ review_add() { # LANE SHA CODE [STATE]: a review directory with the commits and 
   while read -r h; do own+=("$h"); done < <(if [ -n "$ho" ]; then handover_commits "$d" "$sha"; else review_own "$l" "$sha" "$code"; fi)
   if [ "${#own[@]}" -gt 0 ] && mb="$(cgit -C "$d" rev-parse -q --verify "${own[0]}^" 2>/dev/null)"; then
     for h in "${own[@]}"; do [ -z "$prev" ] || [ "$(cgit -C "$d" rev-parse "$h^" 2>/dev/null)" = "$prev" ] || gaps=1; prev="$h"; done
-    local new=(); for (( i = ${#own[@]} - 1; i >= 0; i-- )); do new+=("${own[i]}"); done
-    cgit -C "$d" log --no-walk=unsorted --stat --format="$fmt" "${new[@]}" >"$r/log.txt" 2>/dev/null
+    local ord=(); for (( i = ${#own[@]} - 1; i >= 0; i-- )); do ord+=("${own[i]}"); done
+    cgit -C "$d" log --no-walk=unsorted --stat --format="$fmt" "${ord[@]}" >"$r/log.txt" 2>/dev/null
     if [ -n "$gaps" ]; then   # others' landings lie between them: one patch per commit, so none of theirs is in it
       { printf 'The %s commits lane %s made for %s, oldest first, one patch each. Commits of others lie between them and are\nnot shown: review only these.\n\n' "${#own[@]}" "$l" "$code"
         cgit -C "$d" log --no-walk=unsorted -p --no-color --format="$fmt" "${own[@]}"; } >"$r/diff.patch" 2>/dev/null
@@ -4999,72 +5002,153 @@ merge_holder() { # BRANCH -> the worktree that has it checked out, if any
   cgit -C "$REPO" worktree list --porcelain 2>/dev/null | awk -v b="refs/heads/$1" '/^worktree / { w = substr($0, 10) } $0 == "branch " b { print w; exit }'
 }
 MERGE_SAID=""
-merge_say() { [ "$1" = "$MERGE_SAID" ] || { blog "MERGE $1"; MERGE_SAID="$1"; }; }
-merge_one() { # "epoch lane sha code review" -> 0: finished with it (landed or failed); 2: leave it for a later run
-  local _e l sha code rid t tsha w new rc files holder hl st lg tries rebased=""
-  read -r _e l sha code rid <<<"$1"
-  mkdir -p "$MERGE/runs"; lg="$MERGE/runs/$(date -u +%Y%m%dT%H%M%S)-$l-${sha:0:8}.log"
-  t="$(merge_target)" || { merge_result "$1" failed - "no target branch (set MERGE_TARGET)" "$lg"; return 0; }
-  if [ "$MERGE_LAND" = push ]; then
-    run_timeout 120 git -C "$REPO" fetch -q "$MERGE_REMOTE" "$t" >>"$lg" 2>&1 || { merge_say "fetch of $t from $MERGE_REMOTE failed; tried again later"; return 2; }
-    tsha="$(cgit -C "$REPO" rev-parse -q --verify "FETCH_HEAD^{commit}" 2>/dev/null)"
-  else tsha="$(cgit -C "$REPO" rev-parse -q --verify "refs/heads/$t^{commit}" 2>/dev/null)"; fi
-  [ -n "$tsha" ] || { merge_result "$1" failed - "target $t does not resolve" "$lg"; return 0; }
-  cgit -C "$REPO" cat-file -e "$sha^{commit}" 2>/dev/null || { merge_result "$1" failed - "commit ${sha:0:12} is gone" "$lg"; return 0; }
-  if cgit -C "$REPO" merge-base --is-ancestor "$sha" "$tsha"; then merge_result "$1" already "${tsha:0:12}" "already on $t" "$lg"; return 0; fi
-  w="$MERGE/work"
-  if ! git -C "$w" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-    rm -rf -- "${MERGE:?}/work"; git -C "$REPO" worktree prune 2>/dev/null
-    git -C "$REPO" worktree add -q --detach "$w" "$tsha" >>"$lg" 2>&1 || { merge_say "cannot make the merge worktree $w (see $lg)"; return 2; }
-  fi
-  git -C "$w" rebase --abort >/dev/null 2>&1; git -C "$w" reset -q --hard >>"$lg" 2>&1; git -C "$w" clean -fdq >>"$lg" 2>&1
-  git -C "$w" checkout -q --detach "$sha" >>"$lg" 2>&1 || { merge_result "$1" failed - "cannot check out ${sha:0:12}" "$lg"; return 0; }
-  if ! cgit -C "$w" merge-base --is-ancestor "$tsha" "$sha"; then
-    echo "== rebase ${sha:0:12} onto $t ${tsha:0:12}" >>"$lg"
-    rebased=1
+merge_say() { # why the queue waits: logged once until it changes or something is dealt with, also across runs of the runner
+  [ -n "$MERGE_SAID" ] || { [ -f "$MERGE/.said" ] && IFS= read -r MERGE_SAID <"$MERGE/.said"; }
+  [ "$1" = "$MERGE_SAID" ] && return 0
+  blog "MERGE $1"; MERGE_SAID="$1"; printf '%s\n' "$1" >"$MERGE/.said"
+}
+merge_batch_max() { if [[ $MERGE_BATCH =~ ^[1-9][0-9]{0,3}$ ]]; then echo "$MERGE_BATCH"; else echo 1; fi; }   # how many branches are tested together
+merge_checkout() { # COMMIT LOG: the merge worktree, clean, at COMMIT (ignored files, such as build caches, stay)
+  local w="$MERGE/work"
+  git -C "$w" rebase --abort >/dev/null 2>&1; git -C "$w" reset -q --hard >>"$2" 2>&1; git -C "$w" clean -fdq >>"$2" 2>&1
+  git -C "$w" checkout -q --detach "$1" >>"$2" 2>&1
+}
+merge_stack() { # ENTRY BASE ONTO LOG: the entry's commits on top of BASE (named ONTO in messages) in the merge worktree, bumped
+  # with MERGE_BUMP. 0: STACK_NEW, the commit, and STACK_HOW; 1: STACK_OUT (conflict, failed or already) and STACK_WHY.
+  local _e l sha code w="$MERGE/work" base="$2" onto="$3" lg="$4" files
+  read -r _e l sha code _ <<<"$1"; STACK_NEW=""; STACK_HOW=""; STACK_OUT=failed; STACK_WHY=""
+  merge_checkout "$sha" "$lg" || { STACK_WHY="cannot check out ${sha:0:12}"; return 1; }
+  if ! cgit -C "$w" merge-base --is-ancestor "$base" "$sha"; then
+    echo "== rebase ${sha:0:12} onto $onto ${base:0:12}" >>"$lg"
+    STACK_HOW=", rebased"
     [ -n "$(git -C "$w" config user.email)" ] || export GIT_COMMITTER_NAME="cc-parallel" GIT_COMMITTER_EMAIL="cc-parallel@localhost"
-    if ! git -C "$w" rebase -q "$tsha" >>"$lg" 2>&1; then
+    if ! git -C "$w" rebase -q "$base" >>"$lg" 2>&1; then
       files="$(git -C "$w" diff --name-only --diff-filter=U 2>/dev/null)"; git -C "$w" rebase --abort >/dev/null 2>&1
-      merge_result "$1" conflict - "rebase onto $t conflicts in $(conflict_list "$files")" "$lg"; return 0
+      STACK_OUT=conflict; STACK_WHY="rebase onto $onto conflicts in $(conflict_list "$files")"; return 1
     fi
+    [ "$(git -C "$w" rev-parse HEAD)" != "$base" ] || { STACK_OUT=already; STACK_WHY="its changes are already on $onto"; return 1; }
   fi
   BUMP_NEW=""
   if on_val "$MERGE_BUMP"; then
     echo "== MERGE_BUMP" >>"$lg"
-    merge_bump "$w" "$l" "$code" "$tsha" >>"$lg" 2>&1 || { merge_result "$1" failed - "MERGE_BUMP failed: $BUMP_WHY" "$lg"; return 0; }
+    merge_bump "$w" "$l" "$code" "$base" >>"$lg" 2>&1 || { STACK_WHY="MERGE_BUMP failed: $BUMP_WHY"; return 1; }
+    [ -n "$BUMP_NEW" ] && STACK_HOW="$STACK_HOW, as v$BUMP_NEW"
   fi
-  new="$(git -C "$w" rev-parse HEAD)"
-  if [ -n "$MERGE_TEST" ]; then
-    echo "== MERGE_TEST: $MERGE_TEST" >>"$lg"
-    ( cd "$w" && run_timeout "$MERGE_TIMEOUT" sh -c "$MERGE_TEST" ) >>"$lg" 2>&1; rc=$?
-    [ "$rc" = 0 ] || { merge_result "$1" failed - "MERGE_TEST failed (rc=$rc)" "$lg"; return 0; }
-  fi
-  echo "== land ${new:0:12} on $t ($MERGE_LAND)" >>"$lg"
+  STACK_NEW="$(git -C "$w" rev-parse HEAD)"
+}
+merge_test() { # COMMIT LOG: MERGE_TEST in the merge worktree at COMMIT -> its exit code
+  merge_checkout "$1" "$2" || return 1
+  echo "== MERGE_TEST: $MERGE_TEST" >>"$2"
+  ( cd "$MERGE/work" && run_timeout "$MERGE_TIMEOUT" sh -c "$MERGE_TEST" ) >>"$2" 2>&1
+}
+merge_queued() { awk -v s="$1" '$3 == s { f = 1 } END { exit !f }' "$MERGE/queue" 2>/dev/null; }   # SHA -> 0 while it is in the queue
+merge_busy() { # TARGET -> 0, with BUSY_WHY, while it is checked out somewhere it cannot be moved now; sets HOLDER, that worktree
+  local x hl="" st=""; HOLDER="$(merge_holder "$1")"
+  [ "$MERGE_LAND" != push ] && [ -n "$HOLDER" ] || return 1
+  for x in $LANES; do [ "$(lane_dir "$x")" = "$HOLDER" ] && hl="$x"; done
+  [ -n "$hl" ] && [ -f "$STATUS/$hl" ] && read -r st _ <"$STATUS/$hl"
+  [ -n "$(cgit -C "$HOLDER" status --porcelain --untracked-files=no 2>/dev/null)" ] || [ "$st" = working ] || [ "$st" = starting ] || return 1
+  BUSY_WHY="$1 is checked out in $HOLDER${hl:+ (lane $hl, ${st:-?})} with work going on; the queue lands once it is clean and not working"
+}
+merge_land() { # TARGET OLD NEW LOG ENTRY...: move the target from OLD to NEW, which holds the entries
+  # 0: landed; 1: given up on an entry whose push keeps failing; 2: nothing moved, try again later
+  local t="$1" old="$2" to="$3" lg="$4" e l sha code tries gave=2; shift 4
+  for e in "$@"; do   # taken off the queue (merge remove) while the tests ran
+    read -r _ l sha code _ <<<"$e"
+    merge_queued "$sha" || { merge_say "$l: $code ${sha:0:8} left the queue while it was tested; the rest is tried again without it"; return 2; }
+  done
+  echo "== land ${to:0:12} on $t ($MERGE_LAND)" >>"$lg"
   if [ "$MERGE_LAND" = push ]; then
-    tries="$(grep -c " ${sha:0:12} [^ ]* push-fail " "$MERGE/log" 2>/dev/null)"
-    if ! run_timeout 300 git -C "$w" push -q "$MERGE_REMOTE" "$new:refs/heads/$t" >>"$lg" 2>&1; then
-      [ "${tries:-0}" -ge 4 ] && { merge_result "$1" failed - "push to $MERGE_REMOTE $t failed 5 times" "$lg"; return 0; }
-      printf '%s %s %s %s push-fail - see %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$lg" >>"$MERGE/log"
-      merge_say "push of $l ${sha:0:8} to $MERGE_REMOTE $t failed; tried again later"; return 2
+    if ! run_timeout 300 git -C "$MERGE/work" push -q "$MERGE_REMOTE" "$to:refs/heads/$t" >>"$lg" 2>&1; then
+      for e in "$@"; do
+        read -r _ l sha code _ <<<"$e"; tries="$(grep -c " ${sha:0:12} [^ ]* push-fail " "$MERGE/log" 2>/dev/null)"
+        if [ "${tries:-0}" -ge 4 ]; then merge_result "$e" failed - "push to $MERGE_REMOTE $t failed 5 times" "$lg"; gave=1
+        else printf '%s %s %s %s push-fail - see %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$lg" >>"$MERGE/log"; fi
+      done
+      [ "$gave" = 1 ] || merge_say "push of ${to:0:8} to $MERGE_REMOTE $t failed; tried again later"
+      return "$gave"
     fi
-    holder="$(merge_holder "$t")"   # keep the local branch in step when nothing has it checked out
-    [ -z "$holder" ] && cgit -C "$REPO" merge-base --is-ancestor "refs/heads/$t" "$new" 2>/dev/null && git -C "$REPO" update-ref "refs/heads/$t" "$new" 2>/dev/null
-  else
-    holder="$(merge_holder "$t")"
-    if [ -z "$holder" ]; then
-      git -C "$REPO" update-ref "refs/heads/$t" "$new" "$tsha" >>"$lg" 2>&1 || { merge_say "$t moved while ${sha:0:8} was tested; tried again"; return 2; }
-    else   # the target is checked out (often in the main checkout, the first lane's): move it only while clean and that lane not working
-      hl=""; for st in $LANES; do [ "$(lane_dir "$st")" = "$holder" ] && hl="$st"; done; st=""
-      [ -n "$hl" ] && [ -f "$STATUS/$hl" ] && read -r st _ <"$STATUS/$hl"
-      if [ -n "$(cgit -C "$holder" status --porcelain --untracked-files=no 2>/dev/null)" ] || [ "$st" = working ] || [ "$st" = starting ]; then
-        merge_say "$t is checked out in $holder${hl:+ (lane $hl, ${st:-?})} with work going on; ${sha:0:8} lands once it is clean and not working"; return 2
-      fi
-      git -C "$holder" merge -q --ff-only "$new" >>"$lg" 2>&1 || { merge_say "$t in $holder did not fast-forward to ${new:0:8}; tried again"; return 2; }
-    fi
+    # keep the local branch in step when nothing has it checked out
+    [ -z "$(merge_holder "$t")" ] && cgit -C "$REPO" merge-base --is-ancestor "refs/heads/$t" "$to" 2>/dev/null && git -C "$REPO" update-ref "refs/heads/$t" "$to" 2>/dev/null
+    return 0
   fi
-  local how="on $t"; [ -n "$rebased" ] && how="$how, rebased"; [ -n "$BUMP_NEW" ] && how="$how, as v$BUMP_NEW"
-  if [ -n "$MERGE_TEST" ]; then how="$how, tests passed"; else how="$how, untested (no MERGE_TEST)"; fi
-  merge_result "$1" landed "${new:0:12}" "$how" "$lg" "$tsha" "$new"
+  merge_busy "$t" && { merge_say "$BUSY_WHY"; return 2; }
+  if [ -z "$HOLDER" ]; then git -C "$REPO" update-ref "refs/heads/$t" "$to" "$old" >>"$lg" 2>&1 || { merge_say "$t moved while ${to:0:8} was tested; tried again"; return 2; }
+  else git -C "$HOLDER" merge -q --ff-only "$to" >>"$lg" 2>&1 || { merge_say "$t in $HOLDER did not fast-forward to ${to:0:8}; tried again"; return 2; }; fi
+}
+merge_batch() { # up to MERGE_BATCH branches from the head of the queue, stacked in order on the target, tested once, landed
+  # together. -> 0: at least one is dealt with; 2: leave them all for a later run.
+  # Entry i is rebased onto entry i-1, so every prefix of the stack is a commit of its own. When the whole stack fails, a
+  # binary search over the prefixes finds the first branch that breaks it; those before it land at once, it goes back to
+  # its lane, and those after it are stacked again without it. Only the head of a stack, which sits on the target itself,
+  # is ever judged on a conflict: a later one may conflict with work that never lands, so it waits for its turn.
+  local t tsha w="$MERGE/work" max stamp e l sha code lg tip n=0 i k lo=0 bad=0 rc=0 bad_rc=0 acted=2 skip=" " names="" how old
+  local -a ent=() tips=() hows=() logs=() codes=()
+  mkdir -p "$MERGE/runs"; max="$(merge_batch_max)"; stamp="$(date -u +%Y%m%dT%H%M%S)"
+  IFS= read -r e <"$MERGE/queue" || return 2
+  read -r _ l sha _ <<<"$e"; lg="$MERGE/runs/$stamp-$l-${sha:0:8}.log"
+  t="$(merge_target)" || { merge_result "$e" failed - "no target branch (set MERGE_TARGET)" "$lg"; return 0; }
+  merge_busy "$t" && { merge_say "$BUSY_WHY"; return 2; }   # before the tests, not only after them
+  if [ "$MERGE_LAND" = push ]; then
+    run_timeout 120 git -C "$REPO" fetch -q "$MERGE_REMOTE" "$t" >>"$lg" 2>&1 || { merge_say "fetch of $t from $MERGE_REMOTE failed; tried again later"; return 2; }
+    tsha="$(cgit -C "$REPO" rev-parse -q --verify "FETCH_HEAD^{commit}" 2>/dev/null)"
+  else tsha="$(cgit -C "$REPO" rev-parse -q --verify "refs/heads/$t^{commit}" 2>/dev/null)"; fi
+  [ -n "$tsha" ] || { merge_result "$e" failed - "target $t does not resolve" "$lg"; return 0; }
+  if ! git -C "$w" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+    rm -rf -- "${MERGE:?}/work"; git -C "$REPO" worktree prune 2>/dev/null
+    git -C "$REPO" worktree add -q --detach "$w" "$tsha" >>"$lg" 2>&1 || { merge_say "cannot make the merge worktree $w (see $lg)"; return 2; }
+  fi
+
+  tip="$tsha"
+  while read -r e; do   # stack them
+    [ "$n" -lt "$max" ] || break
+    read -r _ l sha code _ <<<"$e"; [ -n "$code" ] || continue
+    case "$skip" in *" $l "*) continue ;; esac   # a lane's later work holds its earlier work
+    lg="$MERGE/runs/$stamp-$l-${sha:0:8}.log"
+    cgit -C "$REPO" cat-file -e "$sha^{commit}" 2>/dev/null || { merge_result "$e" failed - "commit ${sha:0:12} is gone" "$lg"; acted=0; continue; }
+    if cgit -C "$REPO" merge-base --is-ancestor "$sha" "$tsha"; then merge_result "$e" already "${tsha:0:12}" "already on $t" "$lg"; acted=0; continue; fi
+    if merge_stack "$e" "$tip" "$([ "$n" = 0 ] && echo "$t" || echo "$t with ${names#, }")" "$lg"; then
+      tip="$STACK_NEW"; ent[n]="$e"; tips[n]="$tip"; hows[n]="on $t$STACK_HOW"; logs[n]="$lg"; codes[n]="$code"
+      names="$names, $code"; n=$((n + 1))
+    elif [ "$n" = 0 ]; then merge_result "$e" "$STACK_OUT" "$([ "$STACK_OUT" = already ] && echo "${tsha:0:12}" || echo -)" "$STACK_WHY" "$lg"; acted=0
+    else skip="$skip$l "; echo "== not in this batch: $STACK_WHY; it is tried on its own turn" >>"$lg"; blog "MERGE batch: $code (lane $l) waits for its own turn: $STACK_WHY"; fi
+  done < <(cat -- "$MERGE/queue")
+  [ "$n" -gt 0 ] || return "$acted"
+
+  if [ -z "$MERGE_TEST" ]; then lo="$n"
+  else
+    [ "$n" = 1 ] || blog "MERGE batch: ${names#, } tested together"
+    k="$n"
+    while :; do   # the first lo branches pass together; the first bad do not (0: none known)
+      merge_test "${tips[k - 1]}" "${logs[k - 1]}"; rc=$?
+      if [ "$rc" = 0 ]; then lo="$k"; else bad="$k"; bad_rc="$rc"; fi
+      [ "$bad" != 0 ] && [ $((bad - lo)) -gt 1 ] || break
+      [ "$bad" = "$n" ] && [ "$lo" = 0 ] && blog "MERGE batch: ${names#, } failed together (rc=$bad_rc); splitting it to find which one"
+      machine_hold && break   # what passed lands; the rest is tried again when the machine is free
+      k=$(( (lo + bad) / 2 ))
+    done
+  fi
+
+  if [ "$lo" -gt 0 ]; then
+    merge_land "$t" "$tsha" "${tips[lo - 1]}" "${logs[lo - 1]}" "${ent[@]:0:lo}"; rc=$?
+    [ "$rc" = 1 ] && return 0; [ "$rc" = 0 ] || return "$acted"
+    MERGE_MATES=" "; for ((i = 0; i < lo; i++)); do read -r _ l _ code _ <<<"${ent[i]}"; MERGE_MATES="$MERGE_MATES$l:$code "; done
+    names="$(printf ', %s' "${codes[@]:0:lo}")"; old="$tsha"
+    for ((i = 0; i < lo; i++)); do
+      if [ -n "$MERGE_TEST" ]; then how="${hows[i]}, tests passed"; else how="${hows[i]}, untested (no MERGE_TEST)"; fi
+      [ "$lo" = 1 ] || how="$how, in a batch of $lo (${names#, })"
+      [ "$i" = $((lo - 1)) ] || echo "== tested and landed as part of a batch; its log is ${logs[lo - 1]}" >>"${logs[i]}"
+      merge_result "${ent[i]}" landed "${tips[i]:0:12}" "$how" "${logs[i]}" "$old" "${tips[i]}"
+      old="${tips[i]}"
+    done
+    MERGE_MATES=""; acted=0
+  fi
+  if [ "$bad" != 0 ] && [ $((bad - lo)) = 1 ]; then   # it breaks what is on the target now
+    how="MERGE_TEST failed (rc=$bad_rc)"; [ "$lo" = 0 ] || how="$how on top of ${names#, }, which landed"
+    read -r _ _ sha _ <<<"${ent[bad - 1]}"; merge_queued "$sha" || return 0   # replaced or taken off meanwhile: nothing to send back
+    merge_result "${ent[bad - 1]}" failed - "$how" "${logs[bad - 1]}"; acted=0
+  fi
+  return "$acted"
 }
 merge_bump() { # WORKTREE LANE CODE TARGET-SHA: the version and changelog, set as the branch lands (MERGE_BUMP=on); sets
   # BUMP_NEW (the new version, if any) or BUMP_WHY (why it failed). One commit on top of the rebased branch.
@@ -5110,10 +5194,12 @@ bump_note() { # CODE -> the kickoff's sentence on the version and changelog when
   if [ -n "$MERGE_BUMP_CMD" ]; then printf ' Do not change %s: the merge queue sets them when your work lands.' "$what"
   else printf ' Do not change %s: the merge queue sets them when your work lands. Write your changelog entry (markdown bullet lines) to %s/%s.md instead.' "$what" "$MERGE_CHANGES_DIR" "$1"; fi
 }
+MERGE_MATES=""   # " LANE:CODE ..." landed together, while merge_batch records them
+batch_mate() { [ -n "$MERGE_MATES" ] && sprint_open "$1" && [[ $MERGE_MATES = *" $1:$SP_CODE "* ]]; }   # LANE: its work just landed in the same batch, on top of or under this one
 merge_result() { # ENTRY OUTCOME NEW12 DETAIL LOG [OLD NEW]: record it, tell the wake and the lanes, take it off the queue
   local _e l sha code rid out="$2" detail="$4" lg="$5" f files o ov="" n
   read -r _e l sha code rid <<<"$1"
-  merge_drop "$sha"
+  merge_drop "$sha"; rm -f -- "${MERGE:?}/.said"; MERGE_SAID=""
   printf '%s %s %s %s %s %s %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$out" "$3" "$detail" >>"$MERGE/log"
   echo "== $out: $detail" >>"$lg"
   blog "MERGE $l: $code ${sha:0:8} $out: $detail"
@@ -5123,7 +5209,7 @@ merge_result() { # ENTRY OUTCOME NEW12 DETAIL LOG [OLD NEW]: record it, tell the
       if [ -n "${6:-}" ]; then   # the radar: who else is changing what just landed
         files="$(cgit -C "$REPO" diff --name-only "$6" "$7" 2>/dev/null)"
         for o in $LANES; do
-          [ "$o" = "$l" ] && continue; [ -f "$STATUS/$o.files" ] || continue
+          [ "$o" = "$l" ] && continue; [ -f "$STATUS/$o.files" ] || continue; batch_mate "$o" && continue
           n="$(grep -Fx -f <(printf '%s\n' "$files") "$STATUS/$o.files" 2>/dev/null)"; [ -n "$n" ] && ov="$ov; lane $o: $(conflict_list "$n")"
         done
         [ -z "$ov" ] || { blog "MERGE note: other lanes are changing files that just landed, and should rebase onto $(merge_target): ${ov#; }"; printf 'overlaps: %s\n' "${ov#; }" >>"$lg"; }
@@ -5150,16 +5236,14 @@ merge_result() { # ENTRY OUTCOME NEW12 DETAIL LOG [OLD NEW]: record it, tell the
       else gate_clear "$l" "it did not land ($out) and waits for you"; fi ;;
   esac
 }
-cmd_merge_run() { # the runner: the queue's entries in order, one at a time, while the machine is free
+cmd_merge_run() { # the runner: the queue's entries in order, up to MERGE_BATCH at a time, while the machine is free
   need_repo; mkdir -p "$MERGE"
   [ -z "${CC_PARALLEL_LANE:-}" ] || unset GIT_CONFIG_COUNT   # typed in a lane: its no-push guard is not for the queue
   mk_lock "$MERGE/run.d" || { echo "merge: a run is going already (pid $(cat "$MERGE/run.d/pid" 2>/dev/null))"; return 0; }
   trap 'rm -rf -- "${MERGE:?}/run.d"' EXIT
-  local e rc
-  while :; do
-    e=""; [ -s "$MERGE/queue" ] && IFS= read -r e <"$MERGE/queue"; [ -n "$e" ] || break
+  while [ -s "$MERGE/queue" ]; do
     machine_hold && { merge_say "waits: $HOLD_WHY"; break; }
-    merge_one "$e"; rc=$?; [ "$rc" = 0 ] || break
+    merge_batch || break
   done
 }
 
@@ -5182,6 +5266,7 @@ merge_status() { # status's merge queue line (read-only)
   [ -f "$MERGE/queue" ] && while read -r e l s c _; do [ -n "$s" ] || continue; n=$((n + 1)); w="$w, $l $c"; done <"$MERGE/queue"
   last="$([ -f "$MERGE/log" ] && grep -v ' push-fail ' "$MERGE/log" | tail -n 1)"
   printf 'merge queue: on, to %s (%s, %s): %s waiting%s' "$(merge_target 2>/dev/null || echo '?')" "$MERGE_LAND" "$([ -n "$MERGE_TEST" ] && echo tested || echo untested)" "$n" "${w:+ (${w#, })}"
+  [ "$(merge_batch_max)" = 1 ] || printf ', up to %s at a time' "$(merge_batch_max)"
   lock_held "$MERGE/run.d" && printf ', landing now'
   [ -n "$last" ] && { read -r e l s c o _ <<<"$last"; printf '; last: %s %s %s, %s ago' "$l" "$c" "$o" "$(ago_of "$e")"; }
   echo
@@ -5290,6 +5375,8 @@ review_doctor() { # doctor's lines on review and the merge queue
     *) d_fail "MERGE_LAND $MERGE_LAND is not local or push" ;;
   esac
   [ -n "$MERGE_TEST" ] || d_warn "MERGE_TEST is empty: branches land after a clean rebase, untested"
+  if ! [[ $MERGE_BATCH =~ ^[1-9][0-9]{0,3}$ ]]; then d_fail "MERGE_BATCH $MERGE_BATCH is not a number from 1: branches land one at a time"
+  elif [ "$MERGE_BATCH" != 1 ]; then d_ok "up to $MERGE_BATCH waiting branches are tested and landed together (MERGE_BATCH)"; fi
   review_on || d_warn "REVIEW is off: every finished branch joins the merge queue unreviewed"
 }
 

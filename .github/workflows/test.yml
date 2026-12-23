@@ -29,6 +29,8 @@ jobs:
         run: bash tests/resume-locks-smoke.sh
       - name: review and the merge queue
         run: bash tests/review-merge-smoke.sh
+      - name: batch landing smoke test (several branches tested and landed together)
+        run: bash tests/batch-smoke.sh
       - name: hand-over (lanes push nothing) and the review retry
         run: bash tests/handover-smoke.sh
       - name: claims, acting on overlaps, version at merge time
@@ -78,6 +80,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/resume-locks-smoke.sh
       - name: review and the merge queue
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/review-merge-smoke.sh
+      - name: batch landing smoke test (several branches tested and landed together)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/batch-smoke.sh
       - name: hand-over (lanes push nothing) and the review retry
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/handover-smoke.sh
       - name: claims, acting on overlaps, version at merge time
