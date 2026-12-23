@@ -41,7 +41,11 @@ in the last `GC_MIN_AGE_MIN` minutes and folders a process uses.
 
 Sizes are what `du` says. On a compressed disk (btrfs, ZFS) the space you get back is smaller.
 
+Name lanes to trim only those: `cc-parallel trim E G`.
+
 ### From the relay
+
+A lane that is building when the relay trims is tried again every five minutes until it isn't.
 
 | Setting | Default | |
 |---|---|---|

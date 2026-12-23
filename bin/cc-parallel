@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.50"
+VERSION="0.2.51"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -5775,6 +5775,7 @@ cmd_relay() {
     fi
     # Trim first: it runs in the background, and gc's low-disk look comes again 30 polls later, so whole caches go only
     # if the leftovers were not enough.
+    trim_retry
     if trim_due; then trim_start
     elif [ -n "$GC_GLOBS" ] && { [ "${GC_DUE:-0}" = 1 ] || { [ $((n % 30)) -eq 0 ] && [ "$(free_gb)" -lt "$GC_MIN_FREE_GB" ]; }; }; then
       log "GC start (free $(free_gb) GB)"; cmd_gc 2>&1 | while IFS= read -r line; do log "$line"; done; log "GC end (free $(free_gb) GB)"; GC_DUE=0
@@ -6204,8 +6205,12 @@ trim_lock() { # LANE PROFILE-DIR -> 0 holding cargo's locks on it (or, without f
 }
 trim_mb() { printf '%d.%d GB' "$(($1 / 1048576))" "$(($1 % 1048576 * 10 / 1048576))"; }
 cmd_trim() {
-  local dry=0 l d i prof bin s kb what freed=0 n=0 lock="$STATE_DIR/trim.lock"
-  case "${1:-}" in --dry-run) dry=1 ;; "") ;; *) die "usage: cc-parallel trim [--dry-run]" ;; esac
+  local dry=0 l d i prof bin s kb what freed=0 n=0 busy="" lanes="$LANES" lock="$STATE_DIR/trim.lock"
+  if [ "${1:-}" = --dry-run ]; then dry=1; shift; fi
+  if [ $# -gt 0 ]; then
+    lanes="$*"
+    for l in "$@"; do case " $LANES " in *" $l "*) ;; *) die "usage: cc-parallel trim [--dry-run] [LANE...] (no lane $l)" ;; esac; done
+  fi
   mkdir -p "$STATE_DIR"
   if [ "$dry" = 0 ]; then   # one trim at a time; a lock whose holder is gone, or six hours old, is taken over
     if ! mkdir "$lock" 2>/dev/null; then
@@ -6217,7 +6222,7 @@ cmd_trim() {
     # shellcheck disable=SC2064  # the path as it is now
     trap "rm -rf -- '${lock//\'/\'\\\'\'}'" EXIT
   fi
-  for l in $LANES; do
+  for l in $lanes; do
     is_remote "$l" && continue
     d="$(lane_dir "$l")"; [ -d "$d" ] || continue
     d="$(abs_dir "$d")" || continue
@@ -6229,7 +6234,11 @@ cmd_trim() {
           [ -d "$bin" ] && [ ! -L "$bin" ] && rm -rf -- "$bin" && echo "trim: finished removing $bin (left by an earlier trim)"
         done
       fi
-      trim_lock "$l" "$prof" || { echo "trim: skip $i ($TRIM_WHY)"; continue; }
+      if ! trim_lock "$l" "$prof"; then
+        echo "trim: skip $i ($TRIM_WHY)"
+        case " $busy " in *" $l "*) ;; *) busy="${busy:+$busy }$l" ;; esac
+        continue
+      fi
       if [ "$dry" = 1 ]; then trim_unlock; trim_scan "$i" size; else trim_scan "$i"; fi
       if [ $((${#TRIM_OLD[@]} + ${#TRIM_STALE[@]})) -eq 0 ]; then trim_unlock; continue; fi
       what="${#TRIM_OLD[@]} old session(s), ${#TRIM_STALE[@]} crate folder(s) not written for ${GC_TRIM_HOURS:-any} h"
@@ -6244,19 +6253,33 @@ cmd_trim() {
       echo "trim: freed up to $(trim_mb "$kb") in $i ($what)"; freed=$((freed + kb)); n=$((n + 1))
     done < <(trim_dirs "$d")
   done
+  # The relay tries these lanes again soon (trim_retry): the lane that builds the most has the most to give back.
+  if [ "$dry" = 0 ] && [ -d "$RELAY/log" ]; then
+    if [ -n "$busy" ]; then printf '%s\n' "$busy" >"$RELAY/log/trim.retry"; else rm -f -- "$RELAY/log/trim.retry"; fi
+  fi
   echo "trim: $n folder(s), up to $(trim_mb "$freed")$([ "$dry" = 1 ] && echo " (dry run)")"
 }
+TRIM_RETRY="${CC_PARALLEL_TRIM_RETRY:-300}"   # seconds before a lane that was building is tried again
 trim_due() { # the relay: 0 when GC_TRIM is on and the last trim began GC_TRIM_EVERY s ago or more
   on_val "$GC_TRIM" || return 1
   local last every="$GC_TRIM_EVERY"; [[ $every =~ ^[1-9][0-9]*$ ]] || every=3600
   last="$(mtime "$RELAY/log/trim.at" 2>/dev/null)"
   [ $(($(date +%s) - ${last:-0})) -ge "$every" ]
 }
-trim_start() { # the relay: trim in the background (deleting tens of GB must not hold up a poll); its lines go to the relay log
-  : >"$RELAY/log/trim.at"
-  log "TRIM start (free $(free_gb) GB)"
+trim_retry() { # the relay: every 5 minutes, trim the lanes the last trim skipped because they were building
+  on_val "$GC_TRIM" && [ -s "$RELAY/log/trim.retry" ] || return 0
+  local at l lanes=""; at="$(mtime "$RELAY/log/trim.retry")"
+  [ -n "$at" ] && [ $(($(date +%s) - at)) -ge "$TRIM_RETRY" ] || return 0
+  for l in $(cat "$RELAY/log/trim.retry"); do case " $LANES " in *" $l "*) lanes="$lanes $l" ;; esac; done
+  rm -f -- "$RELAY/log/trim.retry"
+  # shellcheck disable=SC2086  # lane names, one word each
+  [ -z "$lanes" ] || trim_start $lanes
+}
+trim_start() { # [LANE...] the relay: trim in the background (deleting tens of GB must not hold up a poll); its lines go to the relay log
+  [ $# -gt 0 ] || : >"$RELAY/log/trim.at"
+  log "TRIM start${*:+, again for $*} (free $(free_gb) GB)"
   # shellcheck disable=SC2016  # expanded by that shell
-  detach bash -c '"$0" trim 2>&1 | while IFS= read -r line; do printf "%s %s\n" "$(date -u +%FT%TZ)" "$line"; done >>"$1"' "$SELF" "$RELAY/log/relay.log"
+  detach bash -c 'log="$1"; shift; "$0" trim "$@" 2>&1 | while IFS= read -r line; do printf "%s %s\n" "$(date -u +%FT%TZ)" "$line"; done >>"$log"' "$SELF" "$RELAY/log/relay.log" "$@"
 }
 free_gb() { df -Pk -- "$(lane_dir "$(first_lane)")" 2>/dev/null | awk 'NR==2 { print int($4 / 1048576) }'; }
 
@@ -6549,7 +6572,7 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          docs/LESSONS.md)
   cc-parallel relay                      the watcher (cc-parallel up runs it in the relay window)
   cc-parallel gc [--dry-run]             remove old build caches named by GC_GLOBS (the relay also runs it when disk is low)
-  cc-parallel trim [--dry-run]           remove only the leftovers in cargo's incremental folders (docs/DISK.md)
+  cc-parallel trim [--dry-run] [LANE...] remove only the leftovers in cargo's incremental folders (docs/DISK.md)
   cc-parallel install-app                a desktop launcher that opens the wall
   cc-parallel autostart install [--now] [--linger] | remove | status
                                          bring this session back after a boot (a systemd user service; a LaunchAgent
