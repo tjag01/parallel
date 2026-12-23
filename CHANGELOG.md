@@ -17,6 +17,23 @@ were each found only by reading logs. Three new kinds in the dash's **Needs you*
 - A config that sets its own `NTFY_EVENTS` gets the new kinds once it names them. They show on the dash either way.
 - Tests: `tests/warnings-smoke.sh`.
 
+## 0.2.52 (23 Dec 2026)
+
+One shared task queue. Add tasks without naming a lane (`cc-parallel tasks add FILE...`), and any free lane named in
+`TASK_LANES` takes the next one it may start. Off by default; lanes not named there work as before. See
+[docs/TASKS.md](docs/TASKS.md).
+
+- **Order.** `**Priority:** high | normal | low`, then oldest first. A task that must wait doesn't hold up the rest.
+- **Dependencies.** `**After:** T41` waits until T41's work has landed: by the merge queue, or found on the base as it
+  was, rebased or squashed. Until then only a lane whose branch has that work may take the task.
+- **Files.** A task waits while its `**Files:**` meet another lane's open task or unlanded change, with `CLAIMS` off too.
+- **Assigned work goes first.** A lane with its own launch or relay waiting, a pause, a cap, an open review, a STOP or an
+  unfinished task is given nothing. `cc-parallel tasks lanes` says why.
+- **Warns when it runs low.** With `TASK_LOW` (1) or fewer tasks waiting, or a lane free and nothing it can start, the wake
+  gets a `TASKS_LOW` event, once until that is over.
+- GitHub issues for those lanes join the same line.
+- Tests: `tests/tasks-smoke.sh` (50 checks), on Linux and macOS.
+
 ## 0.2.51 (23 Dec 2026)
 
 Trim tries a lane that was building again within minutes.

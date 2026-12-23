@@ -82,6 +82,10 @@ A 120-line change took about 17 minutes and came back sharper than a 700-line on
 holds two design problems, or when one half is mechanical and the other needs judgement. A queue of small tasks
 across four to eight lanes beats a few large ones.
 
+With a shared queue ([TASKS.md](TASKS.md)), keep more tasks in it than there are lanes: give each its `**Files:**` and
+`**After:**` lines and add them in one go. On a `TASKS_LOW` wake event, write and add the next ones; `cc-parallel tasks`
+shows what waits and why, and a task that waits for a ruling elsewhere is yours to unblock.
+
 ## 8. Reaching a supervisor on another device
 
 A lane can also talk to its supervisor directly with Claude Code's cross-session messaging (`ListAgents` and

@@ -136,7 +136,7 @@ Never a prompt, a task file's text, a pane's screen, a path under `~/.config`, t
 |---|---|---|
 | `NTFY_URL` | empty | The topic's url. Empty: no notifications. |
 | `NTFY_TOKEN_FILE` | empty | A file holding an ntfy access token. |
-| `NTFY_EVENTS` | `stop waiting capped held hold review merge rollback signin reviews offline` | What is sent. Add `merged`, `approved`, `machine`, `paused` or `gate`. |
+| `NTFY_EVENTS` | `stop waiting capped held hold review merge rollback signin reviews offline` | What is sent. Add `merged`, `approved`, `machine`, `paused`, `gate` or `tasks` (the shared task queue runs low). |
 | `NTFY_HELD_MIN` | `10` | A launch held this many minutes is sent (`held`). |
 | `NTFY_OFFLINE_MIN` | `15` | A lane's machine unreachable this many minutes, with work waiting, is sent (`offline`). |
 | `SIGNIN_CHECK` | `on` | Ask Claude Code hourly when its sign-in ends (only with `NTFY_URL` or `DASH=on`). |
