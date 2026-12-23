@@ -45,6 +45,8 @@ jobs:
         run: bash tests/gc-smoke.sh
       - name: trim removes only the leftovers of cargo builds
         run: bash tests/trim-smoke.sh
+      - name: a low disk that cleanup cannot fix
+        run: bash tests/disk-smoke.sh
       - name: smoke test with BSD-style tools (a GNU-only flag fails here before it reaches a Mac)
         run: bash tests/bsd-smoke.sh
 
@@ -90,6 +92,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/gc-smoke.sh
       - name: trim removes only the leftovers of cargo builds
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/trim-smoke.sh
+      - name: a low disk that cleanup cannot fix
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/disk-smoke.sh
 
   windows-wsl:
     runs-on: windows-latest

@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.53"
+VERSION="0.2.54"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -111,6 +111,7 @@ ON_CHANGE=""                       # run when a lane turns idle or waiting; gets
 POLL=10                            # relay poll, seconds
 GC_GLOBS=""                        # build caches the relay may remove, as globs under each lane dir, e.g. "target/*-scratch/clone/target"
 GC_MIN_FREE_GB=100                 # the relay collects when the lanes' disk has less free than this (and after any lane says done)
+GC_EVERY=30                        # polls between two looks at the free space (30: every 5 minutes with POLL=10)
 GC_MIN_AGE_MIN=60                  # never remove a cache with any file changed in the last N minutes (nor one a working lane or a process uses)
 # Trim (docs/DISK.md): remove only what cargo no longer needs from the lanes' incremental folders. The build cache stays usable.
 GC_TRIM="off"                      # on: the relay trims every GC_TRIM_EVERY s, and when the disk is low before gc removes whole caches
@@ -159,6 +160,8 @@ HOLD_FILE=""                       # a file whose first line says HOLD or FREE; 
 HOLD_MIN_FREE_MB=""                # hold while available RAM is under this many MB, e.g. 4096
 HOLD_MAX_LOAD=""                   # hold while the 1-minute load average per CPU core is over this, e.g. 1.5
 HOLD_MAX_TEMP_C=""                 # hold while the hottest CPU temperature sensor reads over this many °C, e.g. 90
+HOLD_MIN_FREE_GB=""                # hold while the lanes' disk has under this many GB free, e.g. 25. Keep it well under
+                                   # GC_MIN_FREE_GB: cleanup and the low-disk warning come first, this pause last
 HOLD_COOLDOWN=120                  # after the last reading over a threshold, keep holding this many seconds (no flapping)
 HOLD_LAUNCH_GAP=30                 # with any threshold set: at least this many seconds between two launches, so the
                                    # next reading sees the last one's Claude Code loaded before another starts
@@ -317,7 +320,7 @@ DASH_CONTROLS="off"                # on: the page gets buttons (pause/resume a l
 # Your phone (docs/PHONE.md): ntfy notifications when something needs you, with buttons that go through the relay.
 NTFY_URL=""                        # the ntfy topic's url, e.g. https://ntfy.sh/<a long random topic>; empty: no notifications
 NTFY_TOKEN_FILE=""                 # a file holding an ntfy access token (sent as a header, never on a command line); empty: none
-NTFY_EVENTS="stop waiting capped held hold review merge rollback signin reviews offline"   # what notifies you; also: merged approved machine tasks
+NTFY_EVENTS="stop waiting capped held hold review merge rollback signin reviews offline disk"   # what notifies you; also: merged approved machine tasks
 NTFY_HELD_MIN=10                   # held: a launch has waited this many minutes in the inbox
 NTFY_OFFLINE_MIN=15                # offline: a lane's machine has been unreachable this many minutes, with work of its own waiting
 SIGNIN_CHECK="on"                  # on, with NTFY_URL or DASH: ask Claude Code hourly when its sign-in here ends
@@ -903,6 +906,7 @@ CLAUDE_FLAGS=""
 # HOLD_MIN_FREE_MB=4096            # available RAM, MB
 # HOLD_MAX_LOAD=1.5                # 1-minute load average per CPU core
 # HOLD_MAX_TEMP_C=90               # hottest temperature sensor, °C (none on macOS)
+# HOLD_MIN_FREE_GB=25              # free space on the lanes' disk, GB
 EOF
     echo "wrote $CONF"
   fi
@@ -1679,12 +1683,13 @@ ctl_take() { # the relay, each poll: apply the dash's requests in $RELAY/control
 }
 
 # Machine pressure. machine_read sets M_FREE_MB (available RAM), M_LOAD (1-minute load per core, two decimals) and
-# M_TEMP (hottest sensor, whole °C); each is empty when this machine has no such reading. Cached for 2 seconds.
-pressure_on() { [ -n "$HOLD_MIN_FREE_MB$HOLD_MAX_LOAD$HOLD_MAX_TEMP_C" ]; }
+# M_TEMP (hottest sensor, whole °C), and with HOLD_MIN_FREE_GB set M_DISK_GB (free on the lanes' disk); each is empty when this machine has no such reading. Cached for 2 seconds.
+pressure_on() { [ -n "$HOLD_MIN_FREE_MB$HOLD_MAX_LOAD$HOLD_MAX_TEMP_C$HOLD_MIN_FREE_GB" ]; }
 M_AT=""
 machine_read() {
   [ -n "$M_AT" ] && [ $((SECONDS - M_AT)) -lt 2 ] && return 0
-  M_AT="$SECONDS"; M_FREE_MB=""; M_LOAD=""; M_TEMP=""
+  M_AT="$SECONDS"; M_FREE_MB=""; M_LOAD=""; M_TEMP=""; M_DISK_GB=""
+  [ -z "$HOLD_MIN_FREE_GB" ] || M_DISK_GB="$(free_gb)"
   local cores l1 f t v best=""
   if [ -r "$MEMINFO" ]; then
     M_FREE_MB="$(awk '$1 == "MemAvailable:" { print int($2 / 1024); exit }' "$MEMINFO" 2>/dev/null)"
@@ -1709,24 +1714,27 @@ pressure_limits() { # "holds under 4096 MB free, over 1.5 load/core" for the thr
   [ -z "$HOLD_MIN_FREE_MB" ] || o+="${o:+, }under $HOLD_MIN_FREE_MB MB free"
   [ -z "$HOLD_MAX_LOAD" ] || o+="${o:+, }over $HOLD_MAX_LOAD load/core"
   [ -z "$HOLD_MAX_TEMP_C" ] || o+="${o:+, }over $HOLD_MAX_TEMP_C°C"
+  [ -z "$HOLD_MIN_FREE_GB" ] || o+="${o:+, }under $HOLD_MIN_FREE_GB GB free disk"
   printf 'holds %s' "$o"
 }
 machine_seen() { # the readings, for the log and status: "free RAM 3021 MB · load 0.42/core · temp 64°C"
   machine_read
   printf 'free RAM %s · load %s · temp %s' "${M_FREE_MB:-n/a}${M_FREE_MB:+ MB}" "${M_LOAD:-n/a}${M_LOAD:+/core}" "${M_TEMP:-n/a}${M_TEMP:+°C}"
+  [ -z "$HOLD_MIN_FREE_GB" ] || printf ' · free disk %s' "${M_DISK_GB:-n/a}${M_DISK_GB:+ GB}"
 }
 machine_busy() { # 0 = busy (why in BUSY_WHY, worded the same while the cause lasts, so a hold logs once); 1 = not.
   # Writes $STATE_DIR/machine-busy ("<epoch> <cause>") on a reading over a threshold, unless READ_ONLY is set (status,
   # doctor): for HOLD_COOLDOWN seconds after that, still busy ("cooling down"), so a launch does not flap the reading.
   BUSY_WHY=""; pressure_on || return 1
   local over="" bad="" k v
-  for k in HOLD_MIN_FREE_MB HOLD_MAX_TEMP_C; do v="${!k}"; [ -z "$v" ] || [[ "$v" =~ ^[0-9]+$ ]] || bad+=" $k=$v"; done
+  for k in HOLD_MIN_FREE_MB HOLD_MAX_TEMP_C HOLD_MIN_FREE_GB; do v="${!k}"; [ -z "$v" ] || [[ "$v" =~ ^[0-9]+$ ]] || bad+=" $k=$v"; done
   [ -z "$HOLD_MAX_LOAD" ] || [[ "$HOLD_MAX_LOAD" =~ ^[0-9]+(\.[0-9]+)?$ ]] || bad+=" HOLD_MAX_LOAD=$HOLD_MAX_LOAD"
   [ -z "$bad" ] || { BUSY_WHY="machine hold (not a number:$bad)"; return 0; }
   machine_read
   [ -n "$HOLD_MIN_FREE_MB" ] && [ -n "$M_FREE_MB" ] && [ "$M_FREE_MB" -lt "$HOLD_MIN_FREE_MB" ] && over+="${over:+, }free RAM under $HOLD_MIN_FREE_MB MB"
   [ -n "$HOLD_MAX_LOAD" ] && [ -n "$M_LOAD" ] && awk -v l="$M_LOAD" -v m="$HOLD_MAX_LOAD" 'BEGIN { exit !(l > m) }' && over+="${over:+, }load over $HOLD_MAX_LOAD per core"
   [ -n "$HOLD_MAX_TEMP_C" ] && [ -n "$M_TEMP" ] && [ "$M_TEMP" -gt "$HOLD_MAX_TEMP_C" ] && over+="${over:+, }temperature over $HOLD_MAX_TEMP_C°C"
+  [ -n "$HOLD_MIN_FREE_GB" ] && [ -n "$M_DISK_GB" ] && [ "$M_DISK_GB" -lt "$HOLD_MIN_FREE_GB" ] && over+="${over:+, }free disk under $HOLD_MIN_FREE_GB GB"
   local mf="$STATE_DIR/machine-busy" at cause
   if [ -n "$over" ]; then
     BUSY_WHY="machine busy ($over)"
@@ -3421,9 +3429,10 @@ cmd_status() {
   elif file_hold; then echo "hold:   HOLD, launches wait: $HOLD_WHY"
   else echo "hold:   FREE ($HOLD_FILE)"; fi
   local lkn lkd; while IFS=$'\t' read -r lkn lkd; do echo "lock:   $lkn $(lock_line "$lkn" "$lkd")"; done < <(lock_list)
-  if ! pressure_on; then echo "machine: not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD or HOLD_MAX_TEMP_C set)"
+  if ! pressure_on; then echo "machine: not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD, HOLD_MAX_TEMP_C or HOLD_MIN_FREE_GB set)"
   elif READ_ONLY=1 machine_busy; then echo "machine: BUSY, launches wait: $BUSY_WHY · $(machine_seen)"
   else echo "machine: OK · $(machine_seen) ($(pressure_limits))"; fi
+  disk_line
   local p f n=0 why t r
   for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] && n=$((n + 1)); done
   echo "inbox:  $n waiting"
@@ -3664,12 +3673,12 @@ cmd_doctor() {
   else d_ok "HOLD_FILE $HOLD_FILE says FREE"; fi
 
   # Machine pressure.
-  if ! pressure_on; then d_ok "machine pressure is not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD or HOLD_MAX_TEMP_C)"
+  if ! pressure_on; then d_ok "machine pressure is not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD, HOLD_MAX_TEMP_C or HOLD_MIN_FREE_GB)"
   else
     machine_read
     local k v r
     local u
-    for k in "HOLD_MIN_FREE_MB:M_FREE_MB: MB:free RAM" "HOLD_MAX_LOAD:M_LOAD:/core:load" "HOLD_MAX_TEMP_C:M_TEMP:°C:temperature"; do
+    for k in "HOLD_MIN_FREE_MB:M_FREE_MB: MB:free RAM" "HOLD_MAX_LOAD:M_LOAD:/core:load" "HOLD_MAX_TEMP_C:M_TEMP:°C:temperature" "HOLD_MIN_FREE_GB:M_DISK_GB: GB:free disk"; do
       IFS=: read -r v r u _ <<<"$k"; [ -n "${!v}" ] || continue
       if [ -n "${!r}" ]; then d_ok "$v=${!v}: this machine reads ${k##*:} ${!r}$u"
       else d_warn "$v=${!v}: this machine has no ${k##*:} reading, so it is ignored"; fi
@@ -3738,6 +3747,7 @@ cmd_doctor() {
   if [ -n "$GC_GLOBS" ]; then
     local fg; fg="$(free_gb)"
     [ -n "$fg" ] && { [ "$fg" -lt "$GC_MIN_FREE_GB" ] && d_warn "$fg GB free on the lanes' disk, under GC_MIN_FREE_GB ($GC_MIN_FREE_GB)" || d_ok "$fg GB free on the lanes' disk"; }
+    [[ $HOLD_MIN_FREE_GB =~ ^[0-9]+$ ]] && [ "$HOLD_MIN_FREE_GB" -ge "$GC_MIN_FREE_GB" ] && d_warn "HOLD_MIN_FREE_GB ($HOLD_MIN_FREE_GB) is not under GC_MIN_FREE_GB ($GC_MIN_FREE_GB): launches stop before cleanup starts"
   fi
   case "$AUTO_UPDATE" in
     off) d_ok "AUTO_UPDATE is off: after an upgrade, restart the relay yourself" ;;
@@ -3850,7 +3860,7 @@ dash_card() { # lane now -> one lane's card in $card (and lane_look's look_* for
 }
 # needs_list: what waits on a person now, one line each: KIND<TAB>LANE<TAB>KEY<TAB>TEXT (LANE is "-" for none). KEY
 # changes when the thing happens again (a newer STOP file, a new wait, a new cap), so ntfy sends each one once. Kinds:
-#   stop waiting capped paused gate rollback hold machine held signin reviews offline. The dash's "Needs you" box and ntfy_tick both read it.
+#   stop waiting capped paused gate rollback hold machine held signin reviews offline disk. The dash's "Needs you" box and ntfy_tick both read it.
 needs_list() {
   local l st ts lab m e cnt=0 old="" oldf="" f p why
   for l in $LANES; do
@@ -3881,7 +3891,7 @@ needs_list() {
     why="$(held_why "$oldf")"
     [ -n "$why" ] && printf 'held\t%s\theld:%s\t%s launch(es) waiting, the oldest for %s: %s\n' "${oldf%%-*}" "$oldf" "$cnt" "$(age_str $(( $(date +%s) - old )))" "${why#* }"
   fi
-  needs_signin; needs_reviews; needs_offline
+  needs_signin; needs_reviews; needs_offline; needs_disk
   return 0
 }
 needs_signin() { # the Claude Code sign-in on this machine ends soon, may have ended, or is gone (from signin_check's file)
@@ -4342,6 +4352,7 @@ ntfy_need() { # KIND LANE TEXT: a needs_list line as a notification, with the bu
     reviews) ntfy_send reviews "Parallel: reviews keep failing" "$t" high warning "view:Open dash" ;;
     offline) if [ "$l" = - ]; then ntfy_send offline "Parallel: a machine is offline" "$t" default electric_plug "view:Open dash"
              else ntfy_send offline "Parallel: lane $l is offline" "$t" default electric_plug "ctl:pause:$l:Pause $l" "view:Open dash"; fi ;;
+    disk) ntfy_send disk "Parallel: disk space is low" "$t" high floppy_disk "view:Open dash" ;;
     held) if hand_hold; then ntfy_send held "Parallel: launches waiting" "$t" default hourglass "ctl:release::Release launches" "view:Open dash"
           else ntfy_send held "Parallel: launches waiting" "$t" default hourglass "view:Open dash"; fi ;;
   esac
@@ -6367,6 +6378,7 @@ cmd_relay() {
     [ -z "$HOLD_MIN_FREE_MB" ] || [ -n "$M_FREE_MB" ] || miss+=" RAM"
     [ -z "$HOLD_MAX_LOAD" ] || [ -n "$M_LOAD" ] || miss+=" load"
     [ -z "$HOLD_MAX_TEMP_C" ] || [ -n "$M_TEMP" ] || miss+=" temperature"
+    [ -z "$HOLD_MIN_FREE_GB" ] || [ -n "$M_DISK_GB" ] || miss+=" disk"
     log "MACHINE checks: $(pressure_limits) · $(machine_seen)${miss:+ · no reading here for:$miss (ignored)}"
   fi
   [ -z "$WAKE_CMD" ] || { wake_baseline; wake_scan ""; }   # events a stopped relay or a lost batch left in pending
@@ -6393,13 +6405,15 @@ cmd_relay() {
       if machine_hold; then ms="HOLD${HOLD_WHY:+: $HOLD_WHY}"; else ms=FREE; fi
       [ "$ms" = "${MS:-}" ] || { log "MACHINE $ms${PRESSURE_SEEN:+ · $(machine_seen)}"; MS="$ms"; }
     fi
-    # Trim first: it runs in the background, and gc's low-disk look comes again 30 polls later, so whole caches go only
+    [[ $GC_EVERY =~ ^[1-9][0-9]*$ ]] || GC_EVERY=30
+    # Trim first: it runs in the background, and gc's low-disk look comes again GC_EVERY polls later, so whole caches go only
     # if the leftovers were not enough.
     trim_retry
     if trim_due; then trim_start
-    elif [ -n "$GC_GLOBS" ] && { [ "${GC_DUE:-0}" = 1 ] || { [ $((n % 30)) -eq 0 ] && [ "$(free_gb)" -lt "$GC_MIN_FREE_GB" ]; }; }; then
+    elif [ -n "$GC_GLOBS" ] && { [ "${GC_DUE:-0}" = 1 ] || { [ $((n % GC_EVERY)) -eq 0 ] && [ "$(free_gb)" -lt "$GC_MIN_FREE_GB" ]; }; }; then
       log "GC start (free $(free_gb) GB)"; cmd_gc 2>&1 | while IFS= read -r line; do log "$line"; done; log "GC end (free $(free_gb) GB)"; GC_DUE=0
     fi
+    [ $((n % GC_EVERY)) -eq 0 ] && disk_watch   # after gc: what is still low now, cleanup could not fix
     case "$AUTO_UPDATE" in pull) update_pull; update_restart ;; restart) update_restart ;; esac   # before the inbox: a launch goes out on the new version
     ctl_take && DASH_AT=0   # the dash's buttons, before the inbox, so a pause holds this poll's launches; the page then shows it
     landed_watch; review_tick   # before the inbox: a new done's review gate is set before its --after-done launch is armed
@@ -6753,6 +6767,61 @@ cmd_gc() {
     done
   done
   echo "gc: $n cache(s), $((freed / 1048576)) GB$([ "$dry" = 1 ] && echo " (dry run)")"
+}
+# Low disk (docs/RELAY.md, "Low disk"). gc skips working lanes and caches in use, so with every lane busy it may free too
+# little. When the disk is still under the limit after gc, the relay notes it in $DISK_LOW ("<epoch it went low>", then
+# the lanes that hold the most), once per episode: needs_list shows that on the dash and sends it to the phone. It is
+# over once a tenth more than the limit is free. Sizes are read by a detached disk-scan: du over big trees is slow.
+DISK_LOW="$STATE_DIR/disk-low"
+disk_limit() { # -> the GB under which the disk is low: where cleanup starts, or the launch hold without cleanup; 1 when neither
+  local v="$HOLD_MIN_FREE_GB"; [ -z "$GC_GLOBS" ] || v="$GC_MIN_FREE_GB"
+  [[ $v =~ ^[1-9][0-9]*$ ]] && printf '%s' "$v"
+}
+disk_text() { # the warning, in a person's words, from $DISK_LOW and the free space now
+  local _ who; { read -r _; read -r who; } <"$DISK_LOW" 2>/dev/null
+  printf 'disk space is low: %s GB free, under %s' "$(free_gb)" "$(disk_limit)"
+  [ -z "$GC_GLOBS" ] || printf ', and cleanup cannot free enough (it skips working lanes and caches in use)'
+  [ -z "$who" ] || printf '. Most space: %s' "$who"
+  [ -z "$HOLD_MIN_FREE_GB" ] || printf '. New launches wait under %s GB' "$HOLD_MIN_FREE_GB"
+}
+needs_disk() { # needs_list's disk line; its key is the time the disk went low, so each episode is sent once
+  local e=""; [ -f "$DISK_LOW" ] || return 0; read -r e _ <"$DISK_LOW"
+  printf 'disk\t-\tdisk:%s\t%s\n' "$e" "$(disk_text)"
+}
+disk_line() { # status's disk line
+  local lim; lim="$(disk_limit)" || return 0
+  if [ -f "$DISK_LOW" ]; then echo "disk:   LOW, $(disk_text)"; else echo "disk:   $(free_gb) GB free (low under $lim)"; fi
+}
+disk_watch() { # the relay, now and then: is the disk low? The mark is refreshed hourly while it is
+  local lim free m; lim="$(disk_limit)" || { rm -f -- "$DISK_LOW"; return 0; }
+  free="$(free_gb)"; [[ $free =~ ^[0-9]+$ ]] || return 0
+  if [ $((free * 10)) -ge $((lim * 11)) ]; then
+    [ -f "$DISK_LOW" ] && { rm -f -- "$DISK_LOW"; log "DISK OK: $free GB free"; }
+    return 0
+  fi
+  if [ -f "$DISK_LOW" ]; then m="$(mtime "$DISK_LOW")"; [ $(( $(date +%s) - ${m:-0} )) -ge 3600 ] || return 0
+  elif [ "$free" -ge "$lim" ]; then return 0
+  elif on_val "$GC_TRIM" && m="$(mtime "$RELAY/log/trim.at")" && [ -n "$m" ] && [ $(( $(date +%s) - m )) -lt 540 ]; then
+    return 0   # the hourly trim has just begun: see at a later look what it, and gc after it, could free
+  fi
+  detach "$SELF" disk-scan
+}
+cmd_disk_scan() { # started by disk_watch: size each lane's directory and write $DISK_LOW
+  local l d sz e="" who="" lim free st new=1 lk="$STATE_DIR/disk-scan.lock"
+  lim="$(disk_limit)" && mk_lock "$lk" || return 0
+  who="$(for l in $LANES; do
+      is_remote "$l" && continue; d="$(lane_dir "$l")"; [ -d "$d" ] || continue
+      sz="$(run_timeout 120 nice -n 19 du -sk -- "$d" 2>/dev/null | cut -f1)"; [[ $sz =~ ^[0-9]+$ ]] || continue
+      st="$(lane_state "$l")"; printf '%s\t%s %s GB (%s)\n' "$sz" "$l" "$((sz / 1048576))" "${st:-no task}"
+    done | sort -rn | awk -F '\t' 'NR <= 3 && $1 >= 1048576 { printf "%s%s", (n++ ? ", " : ""), $2 }')"
+  free="$(free_gb)"
+  if [[ $free =~ ^[0-9]+$ ]] && [ $((free * 10)) -lt $((lim * 11)) ]; then   # still low, now that the sizes are in
+    [ -f "$DISK_LOW" ] && { new=0; read -r e <"$DISK_LOW"; }
+    [[ $e =~ ^[0-9]+$ ]] || e="$(date +%s)"
+    printf '%s\n%s\n' "$e" "$who" >"$DISK_LOW.$$" && mv -f -- "$DISK_LOW.$$" "$DISK_LOW"
+    [ "$new" = 0 ] || blog "DISK LOW: $(disk_text)"
+  fi
+  rm -rf -- "${lk:?}"
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -7248,6 +7317,7 @@ case "$sub" in
   lesson) cmd_lesson "$@" ;;
   lessons) cmd_lessons "$@" ;;
   gc) cmd_gc "$@" ;;
+  disk-scan) cmd_disk_scan ;;   # the relay's own (disk_watch)
   trim) cmd_trim "$@" ;;
   send) cmd_send "$@" ;;
   queue) cmd_queue "$@" ;;
