@@ -168,6 +168,13 @@ HOLD_LAUNCH_GAP=30                 # with any threshold set: at least this many 
 MEMINFO="/proc/meminfo"            # where the readings come from on Linux and WSL (macOS uses vm_stat and sysctl)
 LOADAVG="/proc/loadavg"
 THERMAL_GLOB="/sys/class/thermal/thermal_zone*/temp"
+# Keep the machine awake while lanes have work (docs/AWAKE.md). A closed lid or an idle desktop suspends the relay too.
+KEEP_AWAKE="off"                   # off, work (while a lane works or something waits to go), or on (whenever it is plugged in)
+KEEP_AWAKE_GRACE=900               # work: stay awake this many seconds after the last work, so what comes next can be queued
+KEEP_AWAKE_BATTERY=""              # empty: only on mains power. A number: on battery too, down to this charge in percent
+KEEP_AWAKE_LOCK="on"               # lock the screen when the lid closes while kept awake, as going to sleep would have (Linux)
+POWER_DIR="/sys/class/power_supply"   # where Linux tells mains, battery and lid (macOS uses pmset)
+LID_GLOB="/proc/acpi/button/lid/*/state"
 # The wake: run WAKE_CMD once per batch of lane events, so a supervisor agent can act when a lane stops or finishes.
 WAKE_CMD=""                        # a command (run with sh -c) given WAKE_EVENTS_FILE; empty: no wake
 WAKE_LANE_GLOBS=""                 # NAME=glob pairs under each lane dir; a new or changed match is an event, e.g. "STOP=target/*-scratch/drafts/STOP_QUESTIONS.md"
@@ -907,6 +914,8 @@ CLAUDE_FLAGS=""
 # HOLD_MAX_LOAD=1.5                # 1-minute load average per CPU core
 # HOLD_MAX_TEMP_C=90               # hottest temperature sensor, °C (none on macOS)
 # HOLD_MIN_FREE_GB=25              # free space on the lanes' disk, GB
+# A laptop: do not sleep, lid closed or not, while it is plugged in and lanes have work (docs/AWAKE.md):
+# KEEP_AWAKE="work"
 EOF
     echo "wrote $CONF"
   fi
@@ -3433,6 +3442,7 @@ cmd_status() {
   elif READ_ONLY=1 machine_busy; then echo "machine: BUSY, launches wait: $BUSY_WHY · $(machine_seen)"
   else echo "machine: OK · $(machine_seen) ($(pressure_limits))"; fi
   disk_line
+  awake_line
   local p f n=0 why t r
   for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] && n=$((n + 1)); done
   echo "inbox:  $n waiting"
@@ -3671,6 +3681,8 @@ cmd_doctor() {
   if [ -z "$HOLD_FILE" ]; then d_ok "no HOLD_FILE: launches are never held for the machine"
   elif file_hold; then d_warn "$HOLD_WHY: launches and resumes wait for FREE"
   else d_ok "HOLD_FILE $HOLD_FILE says FREE"; fi
+
+  awake_doctor
 
   # Machine pressure.
   if ! pressure_on; then d_ok "machine pressure is not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD, HOLD_MAX_TEMP_C or HOLD_MIN_FREE_GB)"
@@ -6426,6 +6438,7 @@ cmd_relay() {
     [ $((t - BT)) -ge "$BUDGET_CHECK" ] && { budget_watch; BT="$t"; }
     if issues_on && [[ $ISSUES_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((t - IT)) -ge "$ISSUES_EVERY" ]; then IT="$t"; detach "$SELF" issues sync; fi   # gh calls run detached: a slow GitHub never stalls a poll
     signin_tick
+    awake_tick   # last: what this poll queued or launched counts
     ntfy_on && ntfy_tick
     if dash_on; then mkdir -p "$DASH_DIR"; dash_tick; fi
     now >"$RELAY/log/heartbeat"
@@ -6976,6 +6989,148 @@ free_gb() { df -Pk -- "$(lane_dir "$(first_lane)")" 2>/dev/null | awk 'NR==2 { p
 
 # ---------------------------------------------------------------------------------------------------------------
 # ---------------------------------------------------------------------------------------------------------------
+# awake: KEEP_AWAKE keeps the machine from sleeping while there is work. A closed lid suspends a laptop, relay and all:
+# from 11 to 23 Dec 2026 that was 96 of 299 hours. The relay decides every poll and says so with one file, $AWAKE/want.
+# A holder process (`cc-parallel awake-hold` under systemd-inhibit, or caffeinate on macOS) has the lock for as long as
+# that file is there. It is not the relay's child, so a relay that restarts into an update leaves no gap in which a
+# closed lid would suspend at once; if no relay is back within a minute it lets go.
+# The Linux lock is handle-lid-switch and idle, never "sleep": choosing Suspend in the menu still works.
+# ---------------------------------------------------------------------------------------------------------------
+AWAKE="$STATE_DIR/awake"
+awake_mode() { case "${KEEP_AWAKE,,}" in work) echo work ;; on|1|true|yes|always) echo on ;; *) echo off ;; esac; }
+awake_power() { # sets PW_AC (1 = plugged in) and PW_BAT (percent, empty without a battery)
+  local d t c st="" ac="" seen=""
+  PW_AC=1; PW_BAT=""
+  if [ "$OS" = Darwin ]; then
+    t="$(pmset -g batt 2>/dev/null)"; case "$t" in *"'Battery Power'"*) PW_AC="" ;; esac
+    PW_BAT="$(printf '%s\n' "$t" | sed -n 's/.*[^0-9]\([0-9][0-9]*\)%.*/\1/p' | head -n 1)"; return 0
+  fi
+  for d in "$POWER_DIR"/*; do
+    t=""; { read -r t <"$d/type"; } 2>/dev/null
+    case "$t" in
+      Mains|USB*) c=""; { read -r c <"$d/online"; } 2>/dev/null; seen=1; [ "${c:-0}" = 0 ] || ac=1 ;;
+      Battery)
+        c=""; { read -r c <"$d/scope"; } 2>/dev/null; [ "$c" = Device ] && continue   # a mouse's, not the machine's
+        c=""; { read -r c <"$d/capacity"; } 2>/dev/null; [[ $c =~ ^[0-9]+$ ]] || continue
+        { [ -z "$PW_BAT" ] || [ "$c" -lt "$PW_BAT" ]; } && PW_BAT="$c"
+        c=""; { read -r c <"$d/status"; } 2>/dev/null; [ "$c" = Discharging ] && st=1 ;;
+    esac
+  done
+  [ -n "$PW_BAT" ] || return 0   # no battery: it is plugged in
+  if [ -n "$seen" ]; then PW_AC="$ac"; elif [ -n "$st" ]; then PW_AC=""; fi
+}
+awake_work() { # 0 = there is work, named in AW_WHY
+  local l p st
+  for l in $LANES; do
+    is_remote "$l" && host_is_down "$(lane_host "$l")" && continue   # its last state says nothing about now
+    st="$(lane_state "$l")"
+    case "$st" in working|starting) AW_WHY="lane $l is $st"; return 0 ;; esac
+  done
+  if ! hand_hold; then
+    for p in "$RELAY"/inbox/*.txt; do   # what waits for memory, a build or another task goes by itself later
+      [ -e "$p" ] || continue; l="$(basename -- "$p")"; l="${l%%-*}"
+      is_lane "$l" || continue; lane_paused "$l" && continue
+      is_remote "$l" && host_is_down "$(lane_host "$l")" && continue
+      AW_WHY="$(basename -- "$p") waits in the inbox"; return 0
+    done
+    [ -n "$(tq_waiting)" ] && { AW_WHY="shared tasks are ready"; return 0; }
+  fi
+  lock_held "$REVIEWS/run.d" && { AW_WHY="a review is running"; return 0; }
+  lock_held "$MERGE/run.d" && { AW_WHY="the merge queue is running"; return 0; }
+  lock_held "$WAKE/batch.d" && { AW_WHY="a wake round is running"; return 0; }
+  return 1
+}
+awake_look() { # 0 = the machine should stay awake; AW_WHY says why, or why not
+  local m; m="$(awake_mode)"; AW_WHY=""
+  [ "$m" != off ] || { AW_WHY="KEEP_AWAKE is off"; return 1; }
+  awake_power
+  if [ -z "$PW_AC" ]; then
+    [[ $KEEP_AWAKE_BATTERY =~ ^[0-9]+$ ]] || { AW_WHY="not plugged in"; return 1; }
+    [ "${PW_BAT:-0}" -gt "$KEEP_AWAKE_BATTERY" ] || { AW_WHY="on battery, at or under KEEP_AWAKE_BATTERY ($KEEP_AWAKE_BATTERY%)"; return 1; }
+  fi
+  [ "$m" = on ] && { AW_WHY="KEEP_AWAKE=on"; return 0; }
+  if awake_work; then AW_BUSY=1; return 0; fi
+  AW_BUSY=""
+  local g last; g="$KEEP_AWAKE_GRACE"; [[ $g =~ ^[0-9]+$ ]] || g=900
+  last="$(mtime "$AWAKE/worked")"
+  [ -n "$last" ] && [ $(( $(date +%s) - last )) -lt "$g" ] && { AW_WHY="work ended less than $(dur_str "$g") ago"; return 0; }
+  AW_WHY="no lane works and nothing waits"; return 1
+}
+awake_held() { # is the holder there? Its pid could be another process's by now, so its name is checked too
+  local p=""; { read -r p <"$AWAKE/held"; } 2>/dev/null
+  pid_alive "$p" && case "$(ps -o args= -p "$p" 2>/dev/null)" in *awake-hold*) return 0 ;; esac
+  return 1
+}
+awake_tool() { if [ "$OS" = Darwin ]; then echo caffeinate; else echo systemd-inhibit; fi; }
+awake_err() { grep -v '^[[:space:]]*$' "$AWAKE/err" 2>/dev/null | tail -n 1; }
+AW_TRY=0; AW_SAID=""
+awake_say() { [ "$1" = "$AW_SAID" ] || { log "AWAKE $1"; AW_SAID="$1"; }; }
+awake_tick() { # the relay, every poll
+  local t
+  if [ "$(awake_mode)" = off ]; then [ ! -e "$AWAKE/want" ] || { rm -f -- "$AWAKE/want"; log "AWAKE off: the machine may sleep"; }; return 0; fi
+  mkdir -p "$AWAKE"; t="$(date +%s)"; AW_BUSY=""
+  if ! awake_look; then
+    rm -f -- "$AWAKE/want"; AW_TRY=0; awake_say "the machine may sleep: $AW_WHY"; return 0
+  fi
+  [ -z "$AW_BUSY" ] || : >"$AWAKE/worked"
+  : >"$AWAKE/want"
+  if awake_held; then awake_say "the machine is kept awake"; return 0; fi
+  [ "$AW_TRY" -eq 0 ] || [ $((t - AW_TRY)) -lt 5 ] || awake_say "cannot keep the machine awake: $(awake_err || true) (trying again every 5 minutes)"
+  [ $((t - AW_TRY)) -ge 300 ] || return 0
+  AW_TRY="$t"
+  command -v "$(awake_tool)" >/dev/null 2>&1 || { echo "$(awake_tool) is not installed" >"$AWAKE/err"; return 0; }
+  detach "$SELF" awake-start
+}
+cmd_awake_start() { # detached by awake_tick: take the lock and run the holder under it
+  mkdir -p "$AWAKE"; exec >/dev/null 2>"$AWAKE/err" </dev/null
+  if [ "$OS" = Darwin ]; then exec caffeinate -is "$SELF" awake-hold; fi
+  awake_inhibit "$SELF" awake-hold
+}
+awake_inhibit() { # CMD...: run it with the Linux lock held
+  local ask=""; case "$(systemd-inhibit --help 2>/dev/null)" in *--no-ask-password*) ask=1 ;; esac   # never a password box
+  systemd-inhibit --what=handle-lid-switch:idle --mode=block --who="cc-parallel $SESSION" --why="lanes have work" \
+    ${ask:+--no-ask-password} "$@" </dev/null
+}
+awake_lid() { local f s; for f in $LID_GLOB; do [ -e "$f" ] || continue; s=""; read -r _ s <"$f"; [ "$s" = closed ] && return 0; done; return 1; }
+awake_lock() { # lock this user's desktop session, unless its owner turned locking off
+  local s; command -v loginctl >/dev/null 2>&1 || return 0
+  [ "$(gsettings get org.gnome.desktop.screensaver lock-enabled 2>/dev/null)" = false ] && return 0
+  s="$(loginctl show-user "$(id -un)" -p Display --value 2>/dev/null)"
+  [ -n "$s" ] && loginctl lock-session "$s" >/dev/null 2>&1
+  return 0
+}
+cmd_awake_hold() { # runs with the lock held, and only watches: the lock ends with it
+  local gone=0 lid="" step="${AWAKE_STEP:-5}"
+  echo $$ >"$AWAKE/held"; trap '' HUP INT
+  awake_lid && lid=1
+  while [ -e "$AWAKE/want" ]; do
+    if relay_running; then gone=0; else gone=$((gone + 1)); [ "$gone" -lt 12 ] || break; fi
+    if awake_lid; then [ -n "$lid" ] || { lid=1; on_val "$KEEP_AWAKE_LOCK" && awake_lock; }; else lid=""; fi
+    sleep "$step"
+  done
+  [ "$(cat "$AWAKE/held" 2>/dev/null)" != "$$" ] || rm -f -- "$AWAKE/held"
+}
+awake_line() { # status's line
+  [ "$(awake_mode)" != off ] || return 0
+  if ! awake_look; then echo "awake:  the machine may sleep: $AW_WHY"
+  elif awake_held; then echo "awake:  the machine is kept awake: $AW_WHY"
+  elif relay_running; then echo "awake:  NOT kept awake, though $AW_WHY: $(awake_err || true)"
+  else echo "awake:  not kept awake: the relay is not running"; fi
+}
+awake_doctor() {
+  case "${KEEP_AWAKE,,}" in ''|off|0|false|no|work|on|1|true|yes|always) ;; *) d_warn "KEEP_AWAKE is '$KEEP_AWAKE': read as off (want off, work or on)" ;; esac
+  if [ "$(awake_mode)" = off ]; then d_ok "KEEP_AWAKE is off: when this machine sleeps, the relay and its lanes stop"; return 0; fi
+  [ -z "$KEEP_AWAKE_BATTERY" ] || [[ $KEEP_AWAKE_BATTERY =~ ^[0-9]+$ ]] || d_warn "KEEP_AWAKE_BATTERY is '$KEEP_AWAKE_BATTERY', not a percentage: read as mains power only"
+  if [ "$IS_WSL" = 1 ]; then d_warn "KEEP_AWAKE cannot stop Windows from sleeping; set that in Windows' power settings"
+  elif ! command -v "$(awake_tool)" >/dev/null 2>&1; then d_warn "KEEP_AWAKE needs $(awake_tool), which is not installed: this machine will sleep as usual"
+  elif [ "$OS" != Darwin ] && ! awake_inhibit true >/dev/null 2>&1; then
+    d_warn "KEEP_AWAKE: this user may not hold off sleep here (systemd-inhibit was refused; it needs you logged in at the desktop)"
+  else d_ok "KEEP_AWAKE=$(awake_mode): this machine can be kept awake"; fi
+  [ "$OS" != Darwin ] || d_warn "KEEP_AWAKE: a MacBook still sleeps when its lid closes, unless a display is connected"
+  [ -f "$(autostart_file)" ] || d_warn "KEEP_AWAKE does not cover a restart: Parallel stays down until cc-parallel up (cc-parallel autostart install --linger)"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
 # autostart: bring this config's Parallel back when the machine starts. Off until `autostart install`.
 #   Linux (and WSL with systemd): a systemd user service, cc-parallel-<SESSION>.service, one per config.
 #   macOS: a LaunchAgent, which runs at login.
@@ -7272,6 +7427,7 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
   cc-parallel autostart install [--now] [--linger] | remove | status
                                          bring this session back after a boot (a systemd user service; a LaunchAgent
                                          on macOS): it waits for HOLD_FILE to say FREE, then runs up. Off by default
+  (KEEP_AWAKE=work in the config keeps a plugged-in laptop awake while lanes have work: docs/AWAKE.md)
   cc-parallel update [rollback [WHY] | retry]   what the last pull was and whether it is still watched; go back to the
                                          version before it; allow a version that was taken back (docs/UPDATE.md)
   cc-parallel wake-test                  one TEST event and one run of WAKE_CMD now (the wake on lane events)
@@ -7317,6 +7473,8 @@ case "$sub" in
   lesson) cmd_lesson "$@" ;;
   lessons) cmd_lessons "$@" ;;
   gc) cmd_gc "$@" ;;
+  awake-start) cmd_awake_start ;;   # internal: the relay's own (awake_tick)
+  awake-hold) cmd_awake_hold ;;
   disk-scan) cmd_disk_scan ;;   # the relay's own (disk_watch)
   trim) cmd_trim "$@" ;;
   send) cmd_send "$@" ;;

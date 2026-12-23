@@ -47,6 +47,8 @@ jobs:
         run: bash tests/trim-smoke.sh
       - name: a low disk that cleanup cannot fix
         run: bash tests/disk-smoke.sh
+      - name: awake while lanes have work (stand-in systemd-inhibit and caffeinate)
+        run: bash tests/awake-smoke.sh
       - name: smoke test with BSD-style tools (a GNU-only flag fails here before it reaches a Mac)
         run: bash tests/bsd-smoke.sh
 
@@ -94,6 +96,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/trim-smoke.sh
       - name: a low disk that cleanup cannot fix
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/disk-smoke.sh
+      - name: awake while lanes have work (stand-in systemd-inhibit and caffeinate)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/awake-smoke.sh
 
   windows-wsl:
     runs-on: windows-latest
