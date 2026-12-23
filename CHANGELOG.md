@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.49 (22 Dec 2026)
+## 0.2.55 (23 Dec 2026)
 
 Review before landing. Lanes that push to the shared branch themselves are reviewed only afterwards; now they can hand
 their work over instead. Off by default. See [docs/REVIEW.md](docs/REVIEW.md#hand-over-review-before-anything-is-pushed).
@@ -16,7 +16,61 @@ their work over instead. Off by default. See [docs/REVIEW.md](docs/REVIEW.md#han
 - **A failed review is tried again once** (`REVIEW_RETRIES`, after `REVIEW_RETRY_WAIT` seconds), with or without
   hand-over. This one is on by default. `cc-parallel review LANE` now also runs a failed review again.
 - `status`, `doctor` and the failed-review notification say when work is held back.
-- Tests: `tests/handover-smoke.sh` (48 checks); CI runs it on Linux and macOS.
+- Tests: `tests/handover-smoke.sh` (50 checks); CI runs it on Linux and macOS.
+
+## 0.2.51 (23 Dec 2026)
+
+Trim tries a lane that was building again within minutes.
+
+- The first trim on a busy machine skipped its largest lane, which held 240 GB of incremental data, because it was
+  building; the next chance was an hour later. The relay now tries such lanes again every five minutes, those lanes only.
+- `cc-parallel trim [--dry-run] [LANE...]`: trim only the lanes you name.
+- Tests: six more checks in `tests/trim-smoke.sh`.
+
+## 0.2.50 (22 Dec 2026)
+
+Reviews of tasks that share a code, or whose `done` names another one. A task file named `Q1121_SPRINT_...` is recorded
+as "Sprint", so a lane's sprints one after another looked like one task.
+
+- **Rounds are counted per task.** Only reviews since the task's launch count, and a review that failed is not a round.
+  Before, a lane's third "Sprint" started at round 3 of 3, and its "changes" were not sent back to the lane.
+- **Findings never overwrite another task's.** When `<code>_REVIEW_<round>.md` exists already, the file also gets the
+  lane and commit in its name.
+- **A `done` under another code** than the launch recorded is still that task: pushed work is reviewed (0.2.47 read it as
+  "no commits ahead"), with its task file, and "changes" go back to the lane.
+
+## 0.2.49 (22 Dec 2026)
+
+`cc-parallel trim` frees disk without throwing build caches away. Off in the relay until `GC_TRIM=on`.
+
+- **Why.** Measured on eight busy Rust lanes: four `target/debug` folders held 390 GB of cargo incremental data, and
+  171 GB of it was sessions rustc keeps beside a newer one. `gc` could only delete a whole `target/debug`, which the
+  lane then built again: 1.8 TB removed in five days, back to about 170 GB a lane within ten hours.
+- **What goes.** Older and unfinished incremental sessions, and crate folders not written for `GC_TRIM_HOURS` (24). The
+  newest finished session, libraries, programs and tests stay, so nothing is rebuilt. Task scratch folders
+  (`GC_TRIM_SKIP`, `target/*-scratch`) are never entered.
+- **Safe while a lane works.** It takes cargo's own build lock without waiting and skips the folder when a build has it.
+  Without a `flock` command (macOS) it leaves working lanes and recently used folders alone, as `gc` does.
+- With `GC_TRIM=on` the relay trims every `GC_TRIM_EVERY` seconds, in the background. A low disk is trimmed first; whole
+  caches go at a later look, five minutes on, only if that was not enough.
+- [docs/DISK.md](docs/DISK.md) also says when a compiler cache (sccache) helps, and why lanes should not share a target folder.
+- Tests: `tests/trim-smoke.sh`.
+
+## 0.2.48 (22 Dec 2026)
+
+A bad update takes itself back. With `AUTO_UPDATE="pull"` a merge reaches the relays and every lane's hooks within
+minutes, and nothing undid one that broke them.
+
+- **A pulled version is watched** for `AUTO_UPDATE_WATCH` (600) s by a separate process running the version before it.
+  If the relay stops, finishes no poll for `AUTO_UPDATE_STALL` (240) s, or logs script errors the version before did
+  not, the checkout goes back, the relay starts on it in the same window, and that version is not pulled again.
+  `AUTO_UPDATE_ROLLBACK="off"` turns it off.
+- **You are told**: Needs you on the dash, ntfy (`rollback`), `ON_CHANGE`, a `ROLLBACK` wake event, `status`, `doctor`.
+- **Hooks are tried before a version is installed.** One whose hooks fail is not pulled at all.
+- Two sessions on one checkout go back together. No other version is pulled while one is being watched.
+- `cc-parallel update [rollback [WHY] | retry]`: see the last pull, go back by hand, allow a version again.
+- The relay's own errors are kept in `relay/log/relay.err`.
+- Tests: `tests/rollback-smoke.sh`.
 
 ## 0.2.47 (22 Dec 2026)
 
