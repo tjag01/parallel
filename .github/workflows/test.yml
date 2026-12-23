@@ -4,12 +4,16 @@ on:
   pull_request:
 permissions:
   contents: read
+# Every job has a limit well above its usual time (linux 24-28 min, macos 29-32, wsl 7-8), so a hung one fails instead of
+# keeping AUTO_UPDATE=pull waiting. Raise a job's limit when its tests grow.
 jobs:
   linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - name: Install tmux and shellcheck
+        timeout-minutes: 5
         run: sudo apt-get update && sudo apt-get install -y tmux shellcheck
       - name: shellcheck
         run: shellcheck -S warning bin/cc-parallel tests/*.sh install.sh
@@ -41,6 +45,8 @@ jobs:
         run: bash tests/claims-smoke.sh
       - name: the shared task queue
         run: bash tests/tasks-smoke.sh
+      - name: taking a queued launch back
+        run: bash tests/withdraw-smoke.sh
       - name: GitHub issues as tasks (stub gh)
         run: bash tests/issues-smoke.sh
       - name: from a phone (dash layout, ntfy and its buttons)
@@ -68,11 +74,13 @@ jobs:
 
   macos:
     runs-on: macos-latest
+    timeout-minutes: 55
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - uses: actions/checkout@v5
       - name: Install bash and tmux (macOS ships bash 3.2 and no tmux)
+        timeout-minutes: 10
         run: brew install bash tmux
       - name: under macOS's own bash 3.2, cc-parallel hands over to Homebrew's bash
         run: /bin/bash bin/cc-parallel --version
@@ -104,6 +112,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/claims-smoke.sh
       - name: the shared task queue
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/tasks-smoke.sh
+      - name: taking a queued launch back
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/withdraw-smoke.sh
       - name: GitHub issues as tasks (stub gh)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/issues-smoke.sh
       - name: from a phone (dash layout, ntfy and its buttons)
@@ -129,9 +139,11 @@ jobs:
 
   windows-wsl:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: Vampire/setup-wsl@v7
+        timeout-minutes: 8
         with:
           distribution: Ubuntu-24.04
           additional-packages: tmux git

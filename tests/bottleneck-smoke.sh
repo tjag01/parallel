@@ -91,7 +91,8 @@ log = [(400, "START relay 0 (pid 1)"), (300, "STATE A starting -> working"), (15
        (60, "REJECT %s: bad" % qa), (50, "EXIT relay (pid 1)"), (30, "START relay 0 (pid 2)"),
        (299, "HOLD C-%s-launch.txt: lane C has not run cc-parallel done" % st(at(299))), (95, "HOLD A-%s-launch.txt: lane A still running Claude Code" % st(at(95))),
        (190, "RESUME after 1200s without a poll"), (171, "SENT C-%s-relay.txt: typed into C (ALL_FINISH_THEN_STOP.md 01234567)" % st(at(171))),
-       (169, "SENT C-%s-relay.txt: typed into C (T4_REBASE_1-C.md 01234567)" % st(at(169))), (1, "GC start")]
+       (169, "SENT C-%s-relay.txt: typed into C (T4_REBASE_1-C.md 01234567)" % st(at(169))), (1, "GC start"),
+       (25, "HOLD A-%s-launch.txt: lane A still running Claude Code" % st(at(25))), (15, "WITHDRAW A-%s-launch.txt: taken back by hand, T8.md: not now" % st(at(25)))]
 open(S + "/relay/log/relay.log", "w").write("".join("%s %s\n" % (iso(at(m)), x) for m, x in sorted(log, key=lambda x: -x[0])))
 PY
 sum0="$(find "$S" "$HOME" -type f -exec cksum {} + | sort)"
@@ -106,7 +107,7 @@ check "a pause a prompt ended is waiting for an answer" mins A answer 50
 check "the lane's own work" mins A work 60
 check "a launch held by the review gate is review" mins A review 30
 check "the relay off is set apart" mins A off 40
-check "after done with nothing queued is no task (and a session no launch began is not the lane's)" mins A task 50
+check "after done with nothing queued is no task (and a session no launch began is not the lane's)" mins A task 40
 check "a usage limit" mins B limit 30
 check "a loop on the hold file, and a launch held by it, are the machine" mins B machine 70
 check "a build, less the machine down and up within it" mins B build 20
@@ -118,7 +119,7 @@ check "a loop on a commit's marker is landing, though it prints the load" mins C
 check "asleep, and the relay off" mins C off 40
 check "a pause its own timer ended (a compaction meanwhile ends nothing)" mins C job 78
 check "after a note that says stop, a pause is the note's; the relay's own notes and a review round change nothing" mins C note 61
-check "a launch taken out of the inbox by hand holds nothing" mins A start 0
+check "a launch taken out of the inbox by hand holds nothing; one taken back with withdraw does until then" mins A start 10
 check "every minute of a lane is counted once" python3 -I -c 'import json, sys; j = json.load(open(sys.argv[1]))
 sys.exit(any(abs(sum(v.values()) - 18000) > 90 for v in j["lanes"].values()))' "$WORK/j"
 "$CCP" bottleneck >"$WORK/t" 2>&1; "$CCP" bottleneck --md --lane B >"$WORK/m" 2>&1

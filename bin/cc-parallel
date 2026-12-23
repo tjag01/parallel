@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.63"
+VERSION="0.2.64"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -1585,6 +1585,19 @@ upd_rolled_back() { # the newest version taken back is still newer than the inst
   upd_g && [ -s "$UPD_G/bad" ] || return 1
   local v; v="$(tail -n 1 "$UPD_G/bad")"; upd_is_bad "${v%% *}" || return 1
   UB_IN="$(file_version "${CC_PARALLEL_INSTALLED:-$SELF}")"; ver_newer "$UB_V" "$UB_IN"; }
+# A newer version that is upstream but not pulled yet: $UPD_DIR/waiting holds "SINCE VERSION SHA WHY" as of the relay's last look.
+upd_wait_note() { # VERSION SHA WHY
+  local at="" v="" sha=""; [ -f "$UPD_DIR/waiting" ] && read -r at v sha _ <"$UPD_DIR/waiting"
+  [[ $at =~ ^[0-9]+$ ]] && [ "$v $sha" = "$1 $2" ] || at="$(date +%s)"
+  mkdir -p "$UPD_DIR" && printf '%s %s %s %s\n' "$at" "$1" "$2" "$3" >"$UPD_DIR/.waiting.$$" && mv -f -- "$UPD_DIR/.waiting.$$" "$UPD_DIR/waiting"; }
+upd_waiting() { # -> 0, with UW_TEXT (and UW_BAD=1 when it looks stuck: a check failed, or an hour has gone by)
+  local at="" v="" sha="" why=""; UW_TEXT="" UW_BAD=""
+  [ "$AUTO_UPDATE" = pull ] && [ -f "$UPD_DIR/waiting" ] && read -r at v sha why <"$UPD_DIR/waiting" || return 1
+  [[ $at =~ ^[0-9]+$ ]] && ver_newer "$v" "$(file_version "${CC_PARALLEL_INSTALLED:-$SELF}")" || return 1
+  at=$(( $(date +%s) - at )); [ "$at" -lt 3600 ] || UW_BAD=1
+  UW_TEXT="v$v (${sha:0:8}) has waited $(age_str "$at") to be pulled: $why"
+  case "$why" in "its CI is failure"*) UW_BAD=1; UW_TEXT+=". Re-run that check on GitHub, or push a newer version" ;; esac
+  return 0; }
 upd_bad_text() { printf 'Parallel went back from v%s to v%s: %s. It waits for a version newer than v%s' "$UB_V" "$UB_IN" "$UB_WHY" "$UB_V"; }
 # The errors bash itself reports for a script that is broken, from stdin, without line numbers. A tool's own complaint
 # (a missing file, an offline host) is not one.
@@ -1699,6 +1712,7 @@ cmd_update() {
         echo "last pull: v$UP_V0 -> v$UP_V1 (${UP_TO:0:8}), $(age_str $(( $(date +%s) - UP_AT ))) ago$(upd_on_trial && echo ", still being watched")"
         echo "           go back to v$UP_V0: cc-parallel update rollback"
       else echo "last pull: none to go back from"; fi
+      if upd_waiting; then echo "waiting:   $UW_TEXT"; fi
       if [ -s "$UPD_G/bad" ]; then echo "taken back:"; local v _s at s why
         while read -r v _s at s why; do echo "  v$v, $(age_str $(( $(date +%s) - at ))) ago by session $s: $why"; done <"$UPD_G/bad"
       fi ;;
@@ -3951,7 +3965,7 @@ for line in lines(os.path.join(relay, "log", "relay.log")):
         elif rest.startswith("FREE"):
             if hold_from: hold_on.append((hold_from, t))
             hold_from = None
-    elif k in ("HOLD", "SENT", "REJECT", "STALE") and ": " in rest:
+    elif k in ("HOLD", "SENT", "REJECT", "STALE", "WITHDRAW") and ": " in rest:
         f, why = rest.split(": ", 1); m = NAMED.match(f)
         if m and m.group(3) == "launch":
             q = queued.setdefault(m.group(1), {}).setdefault(f, [q_at(m, t), None, []])
@@ -3975,7 +3989,7 @@ for line in lines(os.path.join(relay, "log", "relay.log")):
                 if m.group(4) == "landed": pipe["merge"].append((t, took, "landed"))
     last, last_k = t, k
 if hold_from: hold_on.append((hold_from, now))
-for v in queued.values():                              # taken out of the inbox by hand: nothing logs that, so it waited till its last HOLD
+for v in queued.values():                              # moved out of the inbox by hand (GONE is only logged later): it waited till its last HOLD
     for f, q in v.items():
         if q[1] is None and not os.path.exists(os.path.join(relay, "inbox", f)): q[1] = q[2][-1][0] if q[2] else q[0]
 off, asleep, hold_on = merged(off), merged(asleep), merged(hold_on)
@@ -4910,6 +4924,9 @@ held_why() { # inbox file -> the relay's last HOLD reason for it, and when ("" w
   [ -f "$RELAY/log/relay.log" ] || return 0
   tail -n 20000 "$RELAY/log/relay.log" | awk -v f="HOLD $1:" 'index($0, " " f " ") == length($1) + 1 { t = $1; r = substr($0, length($1) + length(f) + 3) } END { if (t != "") print t " " r }'
 }
+taken_back() { # the last 24 h of launches and relays taken out of the inbox: with withdraw, or by hand (GONE)
+  [ -f "$RELAY/log/relay.log" ] || return 0
+  tail -n 20000 "$RELAY/log/relay.log" | awk -v c="$(iso_ago 86400)" '$1 >= c && ($2 == "WITHDRAW" || $2 == "GONE")'; }
 inbox_line() { local w=""; IFS= read -r w <"$1" 2>/dev/null; printf '%s' "${w%$'\r'}"; }
 claude_versions() { # status: the Claude Code each running local lane has, when one is not the version installed here
   local l t v out="" vs="" have x
@@ -4972,6 +4989,7 @@ cmd_status() {
     echo
   else echo "relay:  not running (cc-parallel up starts it)"; fi
   upd_rolled_back && echo "update: $(upd_bad_text)"
+  upd_waiting && echo "update: $UW_TEXT"
   local rh rs rt rw
   while read -r rh; do
     rs=""; rt=""; rw=""; [ -f "$REMOTE/$(host_key "$rh").state" ] && read -r rs rt rw <"$REMOTE/$(host_key "$rh").state"
@@ -5009,6 +5027,8 @@ cmd_status() {
     if [ "$n" -gt 3 ]; then echo "rejected in the last 24 h: $n, the last 3:"; else echo "rejected in the last 24 h: $n"; fi
     [ "$n" -gt 0 ] && tail -n 20000 "$RELAY/log/relay.log" | awk -v c="$cut" '$1 >= c && $2 == "REJECT"' | tail -n 3 | sed 's/^/  /'
   fi
+  local tb; tb="$(taken_back)"
+  if [ -n "$tb" ]; then echo "taken back in the last 24 h: $(grep -c '' <<<"$tb")"; tail -n 3 <<<"$tb" | sed 's/^/  /'; fi
   if dash_on; then
     local dp pa; dp="$(cat "$DASH_DIR/server.pid" 2>/dev/null)"; pa="$(mtime "$DASH_DIR/index.html")"
     printf 'dash:   on, %s' "$(dash_url)"
@@ -5358,6 +5378,7 @@ cmd_doctor() {
   fi
   local uw; for uw in AUTO_UPDATE_WATCH AUTO_UPDATE_STALL; do [[ ${!uw} =~ ^[1-9][0-9]*$ ]] || d_fail "$uw (${!uw}) is not a number of seconds"; done
   upd_rolled_back && d_warn "$(upd_bad_text)"
+  if upd_waiting && [ -n "$UW_BAD" ]; then d_warn "update: $UW_TEXT"; fi
   local ek ev; for ek in task sprint ground; do ev="EFFORT_$ek"; case "${!ev}" in ""|low|medium|high|xhigh) ;; *) d_fail "$ev is \"${!ev}\": it must be empty, low, medium, high or xhigh" ;; esac; done
   case "$API_RESUME" in on|off) ;; *) d_fail "API_RESUME is \"$API_RESUME\": it must be on or off" ;; esac
   local lke; for lke in $LOCKS; do
@@ -5632,6 +5653,7 @@ EOF
     [ -n "$hb" ] && [ "$hb" -gt $(( POLL * 3 + 60 )) ] && printf ' <span class="bad">(stalled?)</span>'
     echo '</li>'
   else echo '<li>relay <span class="bad">not running</span></li>'; fi
+  if upd_waiting; then printf '<li>update: %s%s%s</li>\n' "${UW_BAD:+<span class=\"bad\">}" "$(h "$UW_TEXT")" "${UW_BAD:+</span>}"; fi
   if hand_hold; then printf '<li>hold: <span class="bad">HELD BY HAND</span>, launches wait (%s) %s</li>\n' "$(h "$HOLD_WHY")" "$(dash_ctl_on && dash_btn release "" "Release launches")"
   else
     if [ -z "$HOLD_FILE" ] && ! pressure_on; then echo '<li>hold: none set</li>'
@@ -5657,6 +5679,12 @@ EOF
     if [ -n "$rej" ]; then
       printf '<h2>Rejected · last 24 h · %s</h2><ul class="box">\n' "$(grep -c '' <<<"$rej")"
       while IFS= read -r r; do printf '<li>%s</li>\n' "$(h "$r")"; done < <(tail -n 3 <<<"$rej")
+      echo '</ul>'
+    fi
+    local tb; tb="$(taken_back)"
+    if [ -n "$tb" ]; then
+      printf '<h2>Taken back · last 24 h · %s</h2><ul class="box">\n' "$(grep -c '' <<<"$tb")"
+      while IFS= read -r r; do printf '<li>%s</li>\n' "$(h "$r")"; done < <(tail -n 3 <<<"$tb")
       echo '</ul>'
     fi
   fi
@@ -6124,7 +6152,7 @@ cmd_signin() {
 # up within the second, so two sends or queues in one second never overwrite each other and the relay takes them in
 # the order they were made. The file is written whole under a dot-name and then hard-linked into place: the relay never
 # reads it half written, and ln refuses a name that exists, so two writers at once cannot take the same one. A number
-# already used (by either kind) in inbox/, sent/ or rejected/ is skipped, so the order holds and no name repeats.
+# already used (by either kind) in inbox/, sent/, rejected/ or withdrawn/ is skipped, so the order holds and no name repeats.
 inbox_put() {
   local lane="$1" kind="$2" ts n name tmp
   mkdir -p "$RELAY"/{inbox,sent,rejected} || return 1
@@ -6134,11 +6162,75 @@ inbox_put() {
   for ((n = 0; n < 100; n++)); do
     name="$lane-$ts-$(printf '%02d' "$n")"
     compgen -G "$RELAY/inbox/$name-*.txt" >/dev/null || compgen -G "$RELAY/sent/$name-*.txt*" >/dev/null \
-      || compgen -G "$RELAY/rejected/$name-*.txt*" >/dev/null && continue
+      || compgen -G "$RELAY/rejected/$name-*.txt*" >/dev/null || compgen -G "$RELAY/withdrawn/$name-*.txt*" >/dev/null && continue
     name="$name-$kind.txt"
     if ln -- "$tmp" "$RELAY/inbox/$name" 2>/dev/null; then rm -f -- "$tmp"; printf '%s\n' "$name"; return 0; fi
   done
   rm -f -- "$tmp"; return 1
+}
+# The relay holds this lock while it goes through the inbox, and withdraw while it takes a file out, so a launch is
+# either taken back whole or sent, never half of each. A lock left by a killed withdraw is taken over after a minute.
+inbox_lock() {
+  local d="$RELAY/inbox.lock" p="" m; mk_lock "$d" && return 0
+  m="$(mtime "$d")" && [ $(( $(date +%s) - m )) -gt 60 ] || return 1
+  [ -f "$d/pid" ] && read -r p <"$d/pid"
+  relay_running && [ "$p" = "$(cat "$RELAY/log/relay.pid" 2>/dev/null)" ] && return 1
+  rm -rf -- "${d:?}"; mk_lock "$d"
+}
+inbox_unlock() { rm -rf -- "${RELAY:?}/inbox.lock"; }
+# A launch that leaves the inbox unsent after it was armed or sent /exit leaves its markers behind. Move them too, or a
+# stale .armed-* would hold every later follow-on for the lane ("another follow-on is starting") for good. The done
+# marker it consumed goes back, so a re-queued --after-done can start without a second `done`.
+markers_away() { # INBOX-NAME WHY [rejected|withdrawn]
+  local m l="${1%%-*}" armed="" to="$RELAY/${3:-rejected}"
+  [ -e "$RELAY/inbox/.armed-$1" ] && armed=1
+  for m in exit-sent armed; do
+    if [ -e "$RELAY/inbox/.$m-$1" ]; then
+      if [ -e "$to/.$m-$1" ]; then mv -f -- "$RELAY/inbox/.$m-$1" "$to/.$m-$1.$(date +%s).$$"
+      else mv -f -- "$RELAY/inbox/.$m-$1" "$to/.$m-$1"; fi
+    fi
+  done
+  if [ -n "$armed" ] && [ -e "$STATUS/$l.done.used" ] && [ ! -e "$STATUS/$l.done" ]; then
+    mv -f -- "$STATUS/$l.done.used" "$STATUS/$l.done"; blog "DONE $l: restored, $1 $2 after it was armed"
+  fi
+  return 0; }
+cmd_withdraw() { # LANE|INBOX-FILE [WHY]: take a waiting launch (or relay) back out of the inbox, and log it
+  local a="${1:-}" why f="" l p i n=0 list="" d file model mode ex again="" note=""
+  [ -n "$a" ] || die "withdraw: usage: cc-parallel withdraw LANE|INBOX-FILE [WHY]"
+  shift; why="$(ctl_why "$*")"; a="${a##*/}"
+  mkdir -p "$RELAY/withdrawn" "$RELAY/log" || die "withdraw: could not write to $RELAY"
+  for i in $(seq 1 150); do inbox_lock && break; [ "$i" -lt 150 ] || die "withdraw: the relay is busy with the inbox; nothing was taken back, try again"; sleep 0.2; done
+  trap inbox_unlock EXIT
+  if is_lane "$a"; then
+    for p in "$RELAY/inbox/$a"-*-launch.txt; do [ -e "$p" ] || continue; n=$((n + 1)); f="${p##*/}"; list+="  $f  $(inbox_line "$p")"$'\n'; done
+    [ "$n" -gt 0 ] || die "withdraw: no launch waits for lane $a"
+    [ "$n" -eq 1 ] || die "withdraw: lane $a has $n launches waiting; name the one to take back:"$'\n'"${list%$'\n'}"
+  else
+    f="${a%.txt}.txt"
+    [[ $f =~ ^[A-Za-z0-9]+-[0-9]{8}T[0-9]{6}(-[0-9]{2})?-(relay|launch)\.txt$ ]] || die "withdraw: $a is neither a lane nor an inbox file (cc-parallel status lists them)"
+    if [ ! -e "$RELAY/inbox/$f" ]; then
+      for d in sent rejected withdrawn; do [ -e "$RELAY/$d/$f" ] && die "withdraw: $f is not waiting any more: it is in $d/"; done
+      die "withdraw: $f does not wait in the inbox"
+    fi
+  fi
+  l="${f%%-*}"
+  local line; line="$(inbox_line "$RELAY/inbox/$f")"; [[ $line =~ ^[A-Za-z0-9\ ._-]+$ ]] || line=""
+  read -r file model mode _ ex <<<"$line"
+  [ -e "$RELAY/inbox/.exit-sent-$f" ] && note="lane $l was already told to exit for it: that session ends, and nothing follows it"
+  mv -n -- "$RELAY/inbox/$f" "$RELAY/withdrawn/$f" 2>/dev/null; [ ! -e "$RELAY/inbox/$f" ] || die "withdraw: could not move $f to $RELAY/withdrawn"
+  blog "WITHDRAW $f: taken back by hand${file:+, $file}${why:+: $why}"
+  markers_away "$f" "was withdrawn" withdrawn
+  echo "taken back: $f (now in $RELAY/withdrawn)"
+  [ -z "$note" ] || echo "  $note"
+  case "$f" in
+    *-relay.txt) again="cc-parallel send $l $file" ;;
+    *) case "$ex" in exit) ex=" --exit" ;; next) ex=" --after-done" ;; *) ex="" ;; esac; again="cc-parallel queue $l $file $model $mode$ex" ;;
+  esac
+  if [[ $file =~ ^REVIEW-(.+)\.md$ ]] && [ "$(cat "$STATUS/$l.reviewing" 2>/dev/null)" = "${BASH_REMATCH[1]}" ]; then
+    rm -f -- "${STATUS:?}/$l.reviewing"; echo round >"$REVIEWS/${BASH_REMATCH[1]}/state"   # the work still needs its review
+    echo "  it was a review: a headless round does it instead"
+  elif grep -qsxF "inbox=$f" "$TQ"/sent/*.task; then echo "  it came from the shared queue and is cancelled there too; to put it back: cc-parallel tasks add $file"
+  elif [ -n "$file" ]; then echo "  to queue it again: $again"; fi
 }
 cmd_send() {
   local lane="${1:-}" file="${2:-}"; is_lane "$lane" && [ -f "$PROMPT_DIR/$file" ] || die "send: usage: cc-parallel send <lane> <file in $PROMPT_DIR>"
@@ -7201,10 +7293,13 @@ tq_follow() { # what became of the launches: started, refused, or not started in
       mv -f -- "$r" "$TQ/rejected/$id"; blog "TASK $T_code: refused in lane $T_lane: ${why:-see relay.log}"
       land_event TASK_REJECTED "$TQ/rejected/$id" "$T_lane" task-rejected; continue
     fi
+    if [ -n "$T_inbox" ] && compgen -G "$RELAY/withdrawn/$T_inbox*" >/dev/null; then   # taken back: not given out again
+      mv -f -- "$r" "$TQ/cancelled/$id"; blog "TASK $T_code: cancelled, its launch in lane $T_lane was taken back"; continue
+    fi
     if [ -n "$T_inbox" ] && [ -e "$RELAY/inbox/$T_inbox" ]; then
       [ -e "$RELAY/inbox/.armed-$T_inbox" ] || [ -e "$RELAY/inbox/.exit-sent-$T_inbox" ] && continue   # it has begun
       if ! lane_paused "$T_lane" && ! budget_capped "$T_lane" && [ $(( $(date +%s) - T_sent )) -lt 300 ]; then continue; fi
-      rm -f -- "$RELAY/inbox/$T_inbox"
+      rm -f -- "$RELAY/inbox/$T_inbox"; blog "WITHDRAW $T_inbox: not started in time, back to the shared queue"
     fi
     blog "TASK $T_code: back in the queue; lane ${T_lane:-?} did not start it"
     tq_write "$r" file sha code model mode after lanes prio at let && mv -f -- "$r" "$TQ/queue/$id"
@@ -7793,11 +7888,11 @@ cmd_issues() {
 
 # ---------------------------------------------------------------------------------------------------------------
 # relay: the watcher. It never runs what a file says. It types one composed, checked line into a lane, or
-# starts `cc-parallel launch` there. Files are moved to sent/ or rejected/, never deleted.
+# starts `cc-parallel launch` there. Files are moved to sent/, rejected/ or (withdraw) withdrawn/, never deleted.
 # ---------------------------------------------------------------------------------------------------------------
 cmd_relay() {
   need_repo
-  mkdir -p "$RELAY"/{inbox,sent,rejected,panes,log,control} "$STATUS"
+  mkdir -p "$RELAY"/{inbox,sent,rejected,withdrawn,panes,log,control} "$STATUS"
   local LOG="$RELAY/log/relay.log"
   log() { printf '%s %s\n' "$(now)" "$*" >>"$LOG"; }
   local -a RELAY_ARGS=("$@")
@@ -7808,23 +7903,7 @@ cmd_relay() {
   # Out of the inbox for good: a name already taken in sent/ or rejected/ gets a suffix rather than leaving the file
   # in the inbox, where it would be handled (and typed) again on every poll.
   file_away() { local to="$RELAY/$2/$1"; [ -e "$to" ] && to="$to.$(date +%s).$$.$RANDOM"; mv -n -- "$RELAY/inbox/$1" "$to"; }
-  reject() { log "REJECT $1: $2"; unset "HELD[$1]" "HELD_WARNED[$1]"; file_away "$1" rejected; markers_away "$1" "was rejected"; }
-  # A launch rejected after it was armed or sent /exit leaves its markers behind. Move them too, or a stale
-  # .armed-* would hold every later follow-on for the lane ("another follow-on is starting") for good. The
-  # done marker it consumed goes back, so a re-queued --after-done can start without a second `done`.
-  markers_away() { # INBOX-NAME WHY
-    local m l="${1%%-*}" armed=""
-    [ -e "$RELAY/inbox/.armed-$1" ] && armed=1
-    for m in exit-sent armed; do
-      if [ -e "$RELAY/inbox/.$m-$1" ]; then
-        if [ -e "$RELAY/rejected/.$m-$1" ]; then mv -f -- "$RELAY/inbox/.$m-$1" "$RELAY/rejected/.$m-$1.$(date +%s).$$"
-        else mv -f -- "$RELAY/inbox/.$m-$1" "$RELAY/rejected/.$m-$1"; fi
-      fi
-    done
-    if [ -n "$armed" ] && [ -e "$STATUS/$l.done.used" ] && [ ! -e "$STATUS/$l.done" ]; then
-      mv -f -- "$STATUS/$l.done.used" "$STATUS/$l.done"; log "DONE $l: restored, $1 $2 after it was armed"
-    fi
-    return 0; }
+  reject() { log "REJECT $1: $2"; unset "HELD[$1]" "HELD_WARNED[$1]" "WAITS[$1]"; file_away "$1" rejected; markers_away "$1" "was rejected"; }
   # Markers whose launch file left the inbox some other way (removed by hand, or by a relay before 0.2.11 that did not
   # move them on a reject) are swept out now and then, so none lingers to hold or confuse a later launch.
   marker_sweep() {
@@ -7841,11 +7920,30 @@ cmd_relay() {
     local cur; cur="$(sha8 "$PROMPT_DIR/$2")"
     if [ -z "$cur" ]; then reject "$1" "$2 is gone from $PROMPT_DIR (queued at sha $3); nothing was sent. Put it back, then re-queue: $4"
     else reject "$1" "$2 changed after it was queued (queued sha $3, now $cur); nothing was sent. To send the new text, re-queue: $4"; fi; }
-  sent() { log "SENT $1: $2${HELD[$1]:+ (after a hold: ${HELD[$1]})}"; unset "HELD[$1]" "HELD_WARNED[$1]"; file_away "$1" sent; }
-  declare -A HELD=() HELD_WARNED=() LAUNCHED=()
+  sent() { log "SENT $1: $2${HELD[$1]:+ (after a hold: ${HELD[$1]})}"; unset "HELD[$1]" "HELD_WARNED[$1]" "WAITS[$1]"; file_away "$1" sent; }
+  declare -A HELD=() HELD_WARNED=() LAUNCHED=() WAITS=()
+  # A held file that someone moves out of the inbox by hand would just stop being mentioned, and look lost. Say so once.
+  # WAITS starts from the log, so one moved while the relay restarts (an update) is noticed too.
+  waits_from_log() { # the files whose newest line in the log, in the last two days, is a HOLD
+    local f; [ -f "$LOG" ] || return 0
+    while IFS= read -r f; do WAITS[$f]=1; done < <(tail -n 20000 "$LOG" | awk -v c="$(iso_ago 172800)" '
+      $2 ~ /^(HOLD|SENT|REJECT|WITHDRAW|GONE)$/ && $3 ~ /^[A-Za-z0-9]+-[0-9]+T[0-9]+(-[0-9]+)?-(relay|launch)\.txt:$/ { f = $3; sub(/:$/, "", f); if ($2 == "HOLD" && $1 >= c) w[f] = 1; else delete w[f] }
+      END { for (f in w) print f }')
+  }
+  gone_watch() {
+    local f d at
+    for f in "${!WAITS[@]}"; do
+      [ -e "$RELAY/inbox/$f" ] && continue
+      unset "WAITS[$f]" "HELD[$f]" "HELD_WARNED[$f]"
+      tail -n 20000 "$LOG" | awk -v f="$f:" '$3 == f && $2 ~ /^(SENT|REJECT|WITHDRAW|GONE)$/ { x = 1 } END { exit !x }' && continue
+      at="it is no longer under $RELAY"; for d in withdrawn sent rejected; do [ -e "$RELAY/$d/$f" ] && at="it is in $d/"; done
+      log "GONE $f: moved out of the inbox by hand, never sent; $at (cc-parallel withdraw does this with a reason)"
+    done
+  }
   # A held file is checked again on every poll. Its HOLD is logged once per file and reason, not every poll; one that
   # has waited HELD_WARN_MIN minutes (since it was queued) gets one WARN line too, so a hold that never clears is seen.
   hold() {
+    WAITS[$1]=1
     [ "${HELD[$1]:-}" = "$2" ] || { HELD[$1]="$2"; log "HOLD $1: $2"; }
     [[ $HELD_WARN_MIN =~ ^[0-9]+$ ]] && [ "$HELD_WARN_MIN" -gt 0 ] && [ -z "${HELD_WARNED[$1]:-}" ] || return 0
     local q age; q="$(mtime "$RELAY/inbox/$1")"; [ -n "$q" ] || return 0; age=$(( $(date +%s) - q ))
@@ -8122,7 +8220,7 @@ cmd_relay() {
       || { upd_say "no pull: fetch failed in $d (offline?)"; return 0; }
     tmp="$(mktemp "${TMPDIR:-/tmp}/ccp-update.XXXXXX")"
     git -C "$d" show '@{u}:bin/cc-parallel' >"$tmp" 2>/dev/null; upv="$(file_version "$tmp")"
-    if [ -z "$upv" ] || ! ver_newer "$upv" "$(file_version "$SELF")"; then rm -f "$tmp"; return 0; fi
+    if [ -z "$upv" ] || ! ver_newer "$upv" "$(file_version "$SELF")"; then rm -f "$tmp" "$UPD_DIR/waiting"; return 0; fi
     sha="$(git -C "$d" rev-parse '@{u}')"
     local why=""
     if [ -n "$(git -C "$d" status --porcelain --untracked-files=no 2>/dev/null)" ]; then why="$d has local changes"
@@ -8133,10 +8231,10 @@ cmd_relay() {
     elif [ "$AUTO_UPDATE_CI" = on ] && ci="$(ci_state "$d" "$sha")" && [ "$ci" != success ]; then why="its CI is $ci"
     elif ! script_runs "$tmp" "$upv"; then why="it does not run here (bash -n, its version line, or its hooks)"; fi
     rm -f "$tmp"
-    [ -z "$why" ] || { upd_say "v$upv is upstream (${sha:0:8}); not pulled: $why"; return 0; }
+    [ -z "$why" ] || { upd_wait_note "$upv" "$sha" "$why"; upd_say "v$upv is upstream (${sha:0:8}); not pulled: $why"; return 0; }
     local from v0; from="$(git -C "$d" rev-parse HEAD)"; v0="$(file_version "$SELF")"
-    if git -C "$d" merge -q --ff-only "$sha" >/dev/null 2>&1; then upd_record "$from" "$sha" "$v0" "$upv" "$t"; log "UPDATE pulled v$upv (${sha:0:8}) into $d"; UPD_SAID=""
-    else upd_say "v$upv is upstream (${sha:0:8}); git merge --ff-only failed in $d"; fi
+    if git -C "$d" merge -q --ff-only "$sha" >/dev/null 2>&1; then upd_record "$from" "$sha" "$v0" "$upv" "$t"; log "UPDATE pulled v$upv (${sha:0:8}) into $d"; UPD_SAID=""; rm -f -- "$UPD_DIR/waiting"
+    else upd_wait_note "$upv" "$sha" "git merge --ff-only failed in $d"; upd_say "v$upv is upstream (${sha:0:8}); git merge --ff-only failed in $d"; fi
   }
   update_restart() { # the installed cc-parallel is newer than this relay: hand over to it, between two polls
     local v; v="$(file_version "$SELF")"
@@ -8173,6 +8271,7 @@ cmd_relay() {
   fi
   [ -z "$WAKE_CMD" ] || { wake_baseline; wake_scan ""; }   # events a stopped relay or a lost batch left in pending
   echo "relay $VERSION watching $RELAY/inbox (Ctrl-C is ignored; stop it with: kill $$)"
+  waits_from_log
   local n=0 p ms MS="" t tick="" BT=0 IT=0
   while :; do
     t="$(date +%s)"   # a poll that comes far too late: the machine slept. Events may have come in meanwhile.
@@ -8191,7 +8290,7 @@ cmd_relay() {
     watch_states
     api_resume
     [ $((n % 12)) -eq 5 ] && lock_watch
-    [ $((n % 12)) -eq 7 ] && marker_sweep
+    [ $((n % 12)) -eq 7 ] && { marker_sweep; gone_watch; }
     if [ -n "$HOLD_FILE" ] || pressure_on; then   # logged once per change; not passed to ON_CHANGE (that hook is per lane)
       if machine_hold; then ms="HOLD${HOLD_WHY:+: $HOLD_WHY}"; else ms=FREE; fi
       [ "$ms" = "${MS:-}" ] || { log "MACHINE $ms${PRESSURE_SEEN:+ · $(machine_seen)}"; MS="$ms"; }
@@ -8211,7 +8310,10 @@ cmd_relay() {
     landed_watch; review_tick   # before the inbox: a new done's review gate is set before its --after-done launch is armed
     tq_tick   # after the gates are set, before the inbox: a shared task goes out in the poll its lane comes free
     [ $((n % 3)) -eq 1 ] && scale_tick   # after the shared queue has handed out what it can
-    for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] || continue; handle "$(basename -- "$p")"; done
+    if inbox_lock; then   # not while a withdraw is taking a file out; the next poll comes soon enough
+      for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] || continue; handle "$(basename -- "$p")"; done
+      inbox_unlock
+    fi
     [[ $MERGE_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % MERGE_EVERY)) -eq 2 ] && merge_tick
     [ $((n % 6)) -eq 3 ] && plan_watch
     [ $((n % 3)) -eq 2 ] && lessons_harvest
@@ -9207,6 +9309,8 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
   cc-parallel send LANE FILE             relay: type "read FILE and follow it" into a lane's running session
   cc-parallel queue LANE FILE [MODEL] [MODE] [--exit|--after-done]   relay: launch FILE in a lane once it is free
                                          (--after-done: once the lane's current task runs "cc-parallel done")
+  cc-parallel withdraw LANE|INBOX-FILE [WHY]   take a queued launch (or relay) back before it is sent; logged, and the
+                                         file is kept in relay/withdrawn/
   cc-parallel done [CODE] [--lane L]     run by a lane's agent when its task has fully landed
   cc-parallel lesson [--code C] [--scope S] TEXT   run by a lane's agent: a lesson for later tasks (reviewed first)
   cc-parallel lessons [add TEXT | approve ID | reject ID | drop ID | for LANE [FILE] | path]   what lanes have
@@ -9284,6 +9388,7 @@ case "$sub" in
   slots) cmd_slots "$@" ;;
   send) cmd_send "$@" ;;
   queue) cmd_queue "$@" ;;
+  withdraw) cmd_withdraw "$@" ;;
   relay) cmd_relay "$@" ;;
   update) cmd_update "$@" ;;
   install-app) cmd_install_app "$@" ;;

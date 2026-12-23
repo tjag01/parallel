@@ -60,6 +60,11 @@ echo HOLD >"$WORK/hold"
 bump 9.9.1
 check "under a hold a newer version waits, and says why" wait_for "grep -q 'UPDATE v9.9.1 is upstream .*not pulled: machine hold' '$RL'"
 check "the hold is logged once, not every poll" bash -c "sleep 3; test \$(grep -c 'UPDATE v9.9.1 is upstream' '$RL') -eq 1"
+check "status says which version waits, and why" bash -c "'$CCP' status | grep -q '^update: v9.9.1 (.*) has waited .* to be pulled: machine hold'"
+check "so does cc-parallel update" bash -c "'$CCP' update | grep -q '^waiting: .*v9.9.1 .*machine hold'"
+check "a short wait is no warning in doctor" bash -c "! '$CCP' doctor 2>/dev/null | grep -q 'has waited'"
+W="$XDG_STATE_HOME/cc-parallel/update/waiting"; w0="$(cut -d' ' -f1 "$W")"; sleep 2
+check "the wait is counted from when it began" test "$(cut -d' ' -f1 "$W")" = "$w0"
 echo FREE >"$WORK/hold"
 check "once free, the relay pulls the newer version" wait_for "grep -q 'UPDATE pulled v9.9.1 ' '$RL'"
 check "the checkout is fast-forwarded to it" test "$(git -C "$INST" rev-parse HEAD)" = "$(git -C "$UP" rev-parse main)"
@@ -67,6 +72,7 @@ check "the relay restarts into it" wait_for "grep -q 'START relay 9.9.1 ' '$RL'"
 check "the restart says what it did" grep -q "UPDATE relay v$V0 -> v9.9.1: restarting" "$RL"
 check "it is the same process, in the same window (exec)" test "$(cat "$PIDF")" = "$P0"
 check "relay.version names the new version" test "$(cat "$XDG_STATE_HOME/cc-parallel/relay/log/relay.version")" = 9.9.1
+check "and status no longer says it waits" bash -c "[ ! -e '$W' ] && ! '$CCP' status | grep -q '^update:'"
 HB="$XDG_STATE_HOME/cc-parallel/relay/log/heartbeat"; hb0="$(cat "$HB")"
 check "the relay keeps polling after the restart" wait_for "[ \"\$(cat '$HB')\" != '$hb0' ]"
 
@@ -87,7 +93,19 @@ check "the relay stays on its version" bash -c "! grep -q 'START relay 9.9.3' '$
 # AUTO_UPDATE=restart: no fetching, but a newer installed script (here, pulled by hand) is picked up.
 sed_i 's/^AUTO_UPDATE="pull"/AUTO_UPDATE="restart"/' "$CONF"
 git -C "$INST" reset -q --hard "$(git -C "$UP" rev-parse main~1)"
-kill "$(cat "$PIDF")"; sleep 1; "$CCP" up >/dev/null
+kill "$(cat "$PIDF")"; sleep 1
+# What a hung or failed GitHub check looks like (the relay is down, so the note stays as written here).
+sed_i 's/^AUTO_UPDATE="restart"/AUTO_UPDATE="pull"/' "$CONF"
+printf '%s 9.9.8 0123456789ab its CI is failure (windows-wsl)\n' "$(date +%s)" >"$W"
+check "a failed check on the new version: status names it and says what to do" bash -c "'$CCP' status | grep -q '^update: v9.9.8 (01234567) .*failure (windows-wsl). Re-run that check'"
+check "doctor warns about it" bash -c "'$CCP' doctor 2>/dev/null | grep -q '^warn .*v9.9.8 .*windows-wsl'"
+check "the dash shows it in red" bash -c "'$CCP' dash render >/dev/null 2>&1; grep -q 'update: <span class=.bad.>v9.9.8 .*windows-wsl' '$XDG_STATE_HOME/cc-parallel/dash/index.html'"
+printf '%s 9.9.8 0123456789ab its CI is pending (windows-wsl)\n' "$(( $(date +%s) - 4000 ))" >"$W"
+check "checks still running after an hour: doctor warns" bash -c "'$CCP' doctor 2>/dev/null | grep -q '^warn .*v9.9.8 .*pending (windows-wsl)'"
+printf '%s 9.9.1 0123456789ab its CI is failure (linux)\n' "$(date +%s)" >"$W"
+check "a note on a version no newer than the installed one is not shown" bash -c "! '$CCP' status | grep -q '^update:'"
+mv -f -- "$W" "$WORK/old-note"; sed_i 's/^AUTO_UPDATE="pull"/AUTO_UPDATE="restart"/' "$CONF"
+"$CCP" up >/dev/null
 check "a relay restarted by hand starts on the checkout's version" wait_for "[ \$(grep -c 'START relay 9.9.2 ' '$RL') -ge 2 ]"
 sed_i '$d' "$SRC/bin/cc-parallel"   # the broken line goes again
 bump 9.9.4

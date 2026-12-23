@@ -12,6 +12,7 @@ Its directory is `~/.local/state/cc-parallel/relay/`:
 inbox/      one-line files to deliver
 sent/       delivered files (moved here, never deleted)
 rejected/   refused files (moved here; the reason is in log/relay.log)
+withdrawn/  files taken back before they were sent (cc-parallel withdraw)
 panes/      <lane>.txt: the last 200 lines of each lane's screen, refreshed about every minute
 log/        relay.log, heartbeat (written every poll), relay.pid
 ```
@@ -23,6 +24,27 @@ across both kinds, so several sends or queues in one second each get their own f
 order they were made. The file is written whole before it appears under that name. A hand-written name may leave out
 `-<NN>`, as before 0.2.10. If a name is already taken in `sent/` or `rejected/`, the relay files it there with a suffix
 rather than leave it in the inbox.
+
+### Taking one back
+
+```
+cc-parallel withdraw K "rewriting the task"     # the one launch waiting for lane K
+cc-parallel withdraw K-20261221T101500-00-launch.txt     # or any inbox file, by its name in status
+```
+
+The file moves to `withdrawn/`, `relay.log` gets a `WITHDRAW` line with your reason, and the command prints how to queue
+it again. With several launches waiting for the lane it lists them and takes none. It can't cross a launch that is going
+out: either it is taken back whole, or you are told it was sent.
+
+- If the launch had already used the lane's `done`, that marker is put back. If it had already sent `/exit`, the session
+  still ends, and the command says so.
+- One that the shared queue gave out is cancelled there too, so no other lane gets it. A lane's review goes to a headless
+  round instead.
+- `status` and the dash list what was taken back in the last 24 hours.
+
+Don't move files out of `inbox/` by hand. If someone does, the relay notices within about a minute, also when it was
+restarting at the time, and logs `GONE <file>: moved out of the inbox by hand, never sent`, with where it is now. It can
+only tell for a file it had logged as held.
 
 ### `<LANE>-<YYYYMMDDTHHMMSS>-<NN>-relay.txt`
 ```

@@ -127,7 +127,7 @@ printf '# T6 · rewritten while held, v2\n' >"$HOME/Downloads/t6.md"; s6b="$(sha
 check "a held launch whose file was rewritten is rejected" wait_for "grep -q 'REJECT A-.*t6.md changed after it was queued' '$RL'"
 check "the rejection shows both sha prefixes" grep -q "queued sha $s6a, now $s6b" "$RL"
 check "the rejection gives the exact re-queue command" grep -q "re-queue: cc-parallel queue A t6.md opus task --after-done\$" "$RL"
-check "nothing of the rewritten file was launched" bash -c "! grep -q 'T6' '$HOME/claude-args-A'"
+check "nothing of the rewritten file was launched" bash -c "! grep -q 'T6 · ' '$HOME/claude-args-A'"   # the heading: the paths in there hold a random folder name
 "$CCP" queue A t6.md opus task --after-done >/dev/null
 CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$XDG_STATE_HOME/cc-parallel/status" "$CCP" "done" T5 >/dev/null
 check "the re-queued launch starts with the new text" wait_for "grep -q 'T6 · lane A' '$HOME/claude-args-A' 2>/dev/null" 80

@@ -2,6 +2,21 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.64 (23 Dec 2026)
+
+A queued launch can be taken back, and an update that waits says why. A launch someone had moved out of the inbox by hand
+looked lost, and a hung GitHub check held an update back for 45 minutes with only a log line to show for it.
+
+- **`cc-parallel withdraw LANE|INBOX-FILE [WHY]`** moves a waiting launch (or relay) to `relay/withdrawn/`, logs it with
+  your reason and prints how to queue it again. A `done` it had used is put back; one from the shared queue is cancelled
+  there too. `status` and the dash list the last 24 hours. See [docs/RELAY.md](docs/RELAY.md#taking-one-back).
+- **Moved by hand:** the relay logs `GONE` for a held file that left the inbox another way, also during its restart.
+- **Waiting updates:** with `AUTO_UPDATE=pull`, `status`, `update` and the dash say which version waits, how long and why.
+  `doctor` warns when a GitHub check failed or the wait passes an hour.
+- **Time limits on Parallel's own GitHub checks:** Linux 45 minutes, macOS 55, Windows 20, and less for the setup steps.
+- `cc-parallel bottleneck` counts a launch taken back as waiting until then.
+- Tests: `tests/withdraw-smoke.sh` (29 checks), and ten more in `tests/update-smoke.sh`.
+
 ## 0.2.63 (23 Dec 2026)
 
 Heavy builds take turns, so lanes that all build at once no longer use up the machine's memory. Off by default. See

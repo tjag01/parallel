@@ -90,7 +90,7 @@ check "a newer version is pulled" wait_for "grep -q 'UPDATE pulled v9.9.2 ' '$RL
 bump 9.9.3 '    nosuchtool_ccp; nosuchtool_ccp; nosuchtool_ccp'   # three in one poll: a slow machine has few polls in 5 s
 check "nothing else is pulled while it is watched" wait_for "grep -q 'UPDATE v9.9.3 is upstream .*not pulled: v9.9.2 was pulled .* still being watched' '$RL'"
 check "a version without a fault stays" wait_for "grep -q 'UPDATE v9.9.2 stays: watched for' '$RL'" 80
-check "and status no longer mentions the bad one" bash -c "! '$CCP' status 2>/dev/null | grep -q '^update:'"
+check "and status no longer mentions the bad one" bash -c "! '$CCP' status 2>/dev/null | grep -q '^update: Parallel went back'"
 C2="$(git -C "$UP" rev-parse main~1)"
 
 # 3. The relay lives, but logs script errors on every poll.
