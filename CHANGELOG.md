@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.51 (22 Dec 2026)
+## 0.2.52 (23 Dec 2026)
 
 One shared task queue. Add tasks without naming a lane (`cc-parallel tasks add FILE...`), and any free lane named in
 `TASK_LANES` takes the next one it may start. Off by default; lanes not named there work as before. See
@@ -18,6 +18,15 @@ One shared task queue. Add tasks without naming a lane (`cc-parallel tasks add F
   gets a `TASKS_LOW` event, once until that is over.
 - GitHub issues for those lanes join the same line.
 - Tests: `tests/tasks-smoke.sh` (50 checks), on Linux and macOS.
+
+## 0.2.51 (23 Dec 2026)
+
+Trim tries a lane that was building again within minutes.
+
+- The first trim on a busy machine skipped its largest lane, which held 240 GB of incremental data, because it was
+  building; the next chance was an hour later. The relay now tries such lanes again every five minutes, those lanes only.
+- `cc-parallel trim [--dry-run] [LANE...]`: trim only the lanes you name.
+- Tests: six more checks in `tests/trim-smoke.sh`.
 
 ## 0.2.50 (22 Dec 2026)
 
