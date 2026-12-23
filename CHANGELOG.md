@@ -18,6 +18,20 @@ Lanes no longer open your sign-ins and private keys by accident. Every Claude Co
   files. The docs describe Claude Code's strict sandbox, which stops that too, and what it breaks.
 - Tests: `tests/secrets-smoke.sh`, on Linux and macOS.
 
+## 0.2.61 (23 Dec 2026)
+
+A laptop that is plugged in no longer stops your lanes when its lid closes. It helps only
+while it is plugged in: on battery it sleeps as before. See [docs/AWAKE.md](docs/AWAKE.md).
+
+- **`KEEP_AWAKE`** (off by default): `work` keeps the machine from sleeping while a lane works or something waits to go,
+  and for `KEEP_AWAKE_GRACE` (900) seconds after; `on` does so whenever it is plugged in. Unplugged, it sleeps as
+  usual, unless `KEEP_AWAKE_BATTERY` names a charge to go down to.
+- Closing the lid while kept awake locks the screen, as going to sleep would have (`KEEP_AWAKE_LOCK`). Choosing Suspend
+  yourself still works.
+- `status`, `doctor` and the log say whether the machine is kept awake and why; `doctor` also says when a restart
+  would leave Parallel down (`cc-parallel autostart install --linger`).
+- Tests: `tests/awake-smoke.sh` (29 checks), in CI on Linux and macOS.
+
 ## 0.2.60 (23 Dec 2026)
 
 From the CloudOS lanes' notes of 23 December.
