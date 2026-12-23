@@ -384,6 +384,8 @@ change:
 | `API_RESUME`, `API_RESUME_AFTER`, `API_RESUME_MAX`, `API_RESUME_RE`, `API_RESUME_TEXT` | `on`, `90`, `3`, … | A Claude Code lane left idle on a dropped API call gets one resume line, capped per hour. See [docs/LOCKS.md](docs/LOCKS.md). |
 | `EFFORT_task`, `EFFORT_sprint`, `EFFORT_ground` | empty | Claude Code `--effort` (low, medium, high, xhigh) for a launch of that kind; empty passes none. |
 | `LOCKS`, `LOCK_WARN_MIN`, `LOCK_ARCHIVE_HOURS` | empty, `90`, `24` | `NAME=DIR` lock directories your agents take with `mkdir`: status shows the holder and age; old locks are logged; released copies are archived, never deleted. |
+| `BUILD_SLOTS`, `SLOT_MIN_FREE_MB`, `SLOT_GAP`, `SLOT_EXTRA_FREE_MB` | empty, `auto`, `120`, empty | At most this many heavy builds or test runs at once on this machine (`auto`: by its CPU and RAM), oldest waiter first, and only with enough RAM available. Lanes run them as `cc-parallel slot CMD`. Off while empty. See [docs/SLOTS.md](docs/SLOTS.md). |
+| `SLOT_ENFORCE`, `SLOT_COMMANDS`, `SLOT_SKIP`, `SLOT_LOCKS`, `SLOT_DIR`, `SLOT_POLL` | `on`, builds and tests, `heavy-run`, empty, empty, `3` | With `BUILD_SLOTS`: refuse a Claude Code lane's heavy command outside a slot, which commands are heavy, and how to share one limit with a tool that already limits builds. |
 | `AUTO_UPDATE`, `AUTO_UPDATE_EVERY`, `AUTO_UPDATE_CI` | `restart`, `600`, `on` | `restart`: the relay restarts itself into a newer installed version. `pull`: it also fast-forwards its own checkout to a newer upstream version once that commit's CI has passed and the machine is free. `off`: neither. See [docs/UPDATE.md](docs/UPDATE.md). |
 | `AUTO_UPDATE_ROLLBACK`, `AUTO_UPDATE_WATCH`, `AUTO_UPDATE_STALL` | `on`, `600`, `240` | A version the relay pulled is watched for `AUTO_UPDATE_WATCH` seconds. If the relay stops, finishes no poll for `AUTO_UPDATE_STALL` seconds or logs script errors, the checkout goes back to the version before, the relay starts on it, and you are told. See [docs/UPDATE.md](docs/UPDATE.md#when-a-new-version-is-bad). |
 | `LANE_HOST_<X>` | — | Run lane X on another machine over SSH (`user@host`); its `LANE_DIR_<X>` is then a path on that host, where you keep a clone. One relay, one wall and one inbox stay here. Off unless set. See [docs/REMOTE.md](docs/REMOTE.md). |
@@ -464,6 +466,13 @@ This checks review and the merge queue with a stub reviewer: approve, land and r
 and reviewed again; a rebased landing; a rebase conflict and a failing `MERGE_TEST` that do not land; `MERGE_LAND=push`
 to a bare remote; and `REVIEW_BY=lane` through the relay, with the author's `--after-done` launch held until the
 verdict.
+
+```
+bash tests/slots-smoke.sh
+```
+
+This checks build slots: never more than `BUILD_SLOTS` at once, oldest first, a killed build frees its slot, the memory
+check, one limit shared with a tool that uses `flock`, and the hook that refuses a heavy command outside a slot.
 
 ```
 bash tests/claims-smoke.sh
