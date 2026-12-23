@@ -17,6 +17,8 @@ jobs:
         run: bash tests/install-smoke.sh
       - name: smoke test (stub claude)
         run: bash tests/smoke.sh
+      - name: the secret file rules
+        run: bash tests/secrets-smoke.sh
       - name: lanes on another machine (stand-in ssh)
         run: bash tests/remote-smoke.sh
       - name: lanes that follow capacity
@@ -76,6 +78,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/install-smoke.sh
       - name: smoke test (stub claude)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/smoke.sh
+      - name: the secret file rules
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/secrets-smoke.sh
       - name: lanes on another machine (stand-in ssh)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/remote-smoke.sh
       - name: lanes that follow capacity

@@ -73,7 +73,8 @@ command can do it.
 ## What stays Claude Code
 
 Supervisor rounds that Parallel runs itself, `plan new`, `plan close` and the examples in `docs/SUPERVISOR.md`, still
-use `claude -p`. Remote Control (`REMOTE_CONTROL`) and `LAUNCH_SETTINGS_EXTRA` apply to Claude Code lanes only.
+use `claude -p`. Remote Control (`REMOTE_CONTROL`) and `LAUNCH_SETTINGS_EXTRA` apply to Claude Code lanes only,
+and so do the [secret file rules](GUARDRAILS.md#secret-files): `doctor` names the lanes without them.
 Models by tag (`MODEL_TAGS`) and `MODEL_FLOOR` pick among Claude models: on another agent's lane a launch's `auto`
 is that agent's `DEFAULT_MODEL_<agent>`, and the floor does not apply. Spend caps count tokens from Claude Code
 transcripts, so they never cap another agent's lane.

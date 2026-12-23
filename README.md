@@ -370,7 +370,8 @@ change:
 | `MODEL_AUTO` | `off` | `on`: an `auto` launch no tag maps reads the task and picks `MODEL_AUTO_LIGHT`, `_MEDIUM` or `_HEAVY` (default the weakest of `MODELS`, `DEFAULT_MODEL`, the strongest), then follows `sprints.log`'s record for that kind (`MODEL_AUTO_LEARN`, `MODEL_AUTO_MIN_RUNS` 3, `MODEL_AUTO_MIN_RATE` 80). Never below `MODEL_FLOOR`. See [docs/MODELS.md](docs/MODELS.md#auto-parallel-picks-the-model). |
 | `CLAUDE_FLAGS` | empty | Extra flags for every launch. See "Permissions" below. |
 | `REMOTE_CONTROL` | `off` | `on` connects each lane's Claude Code session to Remote Control as `<SESSION>-<lane>` (e.g. `parallel-A`), so a lane can list and message a supervisor on claude.ai, the Claude app, a cloud session or another computer. Without it a lane sees only sessions on this machine. Needs a claude.ai sign-in; see [docs/SUPERVISOR.md](docs/SUPERVISOR.md#8-reaching-a-supervisor-on-another-device). |
-| `LAUNCH_SETTINGS_EXTRA` | empty | JSON object members, without the braces, put first in the `--settings` each launch passes, e.g. `'"enabledPlugins":{"some-plugin@marketplace":false}'` to turn a plugin off for lanes only. Empty: the settings are only the hooks. |
+| `LAUNCH_SETTINGS_EXTRA` | empty | JSON object members, without the braces, put first in the `--settings` each launch passes, e.g. `'"enabledPlugins":{"some-plugin@marketplace":false}'` to turn a plugin off for lanes only. Empty: the settings are only the hooks and the secret file rules. |
+| `SECRET_FILES`, `SECRET_FILES_EXTRA` | the usual sign-ins and private keys, empty | Files Claude Code may not open in a lane, as `Read` deny rules. This prevents accidental reads; a script a lane runs can still open them. `SECRET_FILES_EXTRA` adds yours, `SECRET_FILES=""` turns the rules off. See [docs/GUARDRAILS.md](docs/GUARDRAILS.md#secret-files). |
 | `ON_CHANGE` | empty | A command to run when a lane turns idle or waiting. `init` writes an example for your system: `notify-send` on Linux, `osascript` on macOS, a beep on WSL. |
 | `AGENT`, `AGENT_<X>` | `claude` | The coding agent of every lane, or of lane X: `claude`, `codex`, `gemini`, or one you define. `MODELS_<agent>` and `DEFAULT_MODEL_<agent>` (`default`: the agent's own model), `CODEX_BIN`/`CODEX_FLAGS`, `GEMINI_BIN`/`GEMINI_FLAGS`, `AGENT_IDLE_SECS` (45). See [docs/AGENTS.md](docs/AGENTS.md). |
 | `CC_PROCS` | `claude` and a version number | What Claude Code's process is called (globs). The relay types into a lane only when its pane's command, or a process in the pane's foreground group, matches. |
@@ -447,6 +448,10 @@ command access inside its worktree and beyond. Do it only on a machine and in re
 risk, and give your task files hard limits, for example "never delete", "no network" or "stop and report on
 anything unexpected". [docs/SUPERVISOR.md](docs/SUPERVISOR.md) describes the discipline that kept this safe in
 practice.
+
+Lanes are kept from opening the usual secret files (sign-ins, private keys) by accident, also with prompts off. A script
+they run can still read them; [docs/GUARDRAILS.md](docs/GUARDRAILS.md#secret-files) has the list, the limits and the stronger
+option, Claude Code's strict sandbox.
 
 A safer way to run lanes with few prompts is Claude Code's auto mode (`CLAUDE_FLAGS="--permission-mode auto"`),
 with your hard rules written as `permissions.deny` and `autoMode` rules in `LAUNCH_SETTINGS_EXTRA`.
@@ -532,6 +537,13 @@ bash tests/agents-smoke.sh
 This runs lanes on stub `codex` and `gemini` beside a stub `claude`: each agent's launch flags, state from Codex's
 notify and from the pane, relays, `done` and `--after-done`, each agent's quit line, a Codex resume after a lost
 window, `status` and `doctor`.
+
+```
+bash tests/secrets-smoke.sh
+```
+
+This checks the secret file rules in a launch's `--settings`: the default list, a private key with an unusual name, a
+config with `permissions` of its own, `SECRET_FILES` and `SECRET_FILES_EXTRA`, and `doctor`'s warnings.
 
 ```
 bash tests/bsd-smoke.sh

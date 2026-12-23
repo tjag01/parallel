@@ -2,6 +2,22 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.62 (23 Dec 2026)
+
+Lanes no longer open your sign-ins and private keys by accident. Every Claude Code lane and every headless round
+(reviews, plans) gets `Read` deny rules for the usual secret files, with nothing to set up. See
+[docs/GUARDRAILS.md](docs/GUARDRAILS.md#secret-files).
+
+- **On by default, for existing setups too**, from each lane's next launch. `SECRET_FILES_EXTRA` adds your own paths,
+  `SECRET_FILES` replaces the list, and `SECRET_FILES=""` turns the rules off. `init` writes an example.
+- **Private SSH keys are covered whatever they are called**; `config`, `known_hosts` and `*.pub` stay readable.
+- The rules are merged with `permissions` you already set in `LAUNCH_SETTINGS_EXTRA`, without repeating any.
+- **`doctor` warns** when there are no rules, when some do not reach the lanes, when a running lane started without
+  them, and when a lane runs an agent that does not read them.
+- **The limit:** this prevents accidental reads (the Read tool, `cat`, `head`). A script a lane runs can still open the
+  files. The docs describe Claude Code's strict sandbox, which stops that too, and what it breaks.
+- Tests: `tests/secrets-smoke.sh`, on Linux and macOS.
+
 ## 0.2.61 (23 Dec 2026)
 
 A laptop that is plugged in no longer stops your lanes when its lid closes. It helps only
