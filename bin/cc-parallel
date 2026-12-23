@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.64"
+VERSION="0.2.65"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -4842,7 +4842,7 @@ overlap_act() { # A B FILES: a new pair; tell the later lane
   o="$a"; [ "$t" = "$a" ] && o="$b"
   sprint_open "$o"; ocode="${SP_CODE:-no task}"; sprint_open "$t"; code="$SP_CODE"
   base="$(conflict_base)"; base="${base:-main}"
-  f="${code}_OVERLAP_$(date -u +%H%M%S).md"
+  f="$(note_name "${code}_OVERLAP_$(date -u +%H%M%S).md")" || return 0
   { printf '# %s: lane %s is changing the same files as you\n\n' "$code" "$o"
     printf 'The conflict radar sees that lane %s (task %s) and you have both changed these files since %s:\n\n' "$o" "$ocode" "$base"
     printf '%s\n' "$3" | sed '/^$/d; s/^/- /'
@@ -4868,7 +4868,7 @@ overlap_rebase() { # LANE CODE WHY MODE: tell a lane still on that task to rebas
   lane_still_on "$l" "$code" || return 0
   done_latest "$l"; [ "$DN_EPOCH" -gt "$SP_START" ] && return 0   # finished already: the merge queue rebases it
   base="$(land_base 2>/dev/null)"; [ -n "$base" ] || base="$(conflict_base)"; base="${base:-main}"
-  f="${code}_REBASE_$(date -u +%H%M%S)-$l.md"
+  f="$(note_name "${code}_REBASE_$(date -u +%H%M%S)-$l.md")" || return 0
   { printf '# %s: rebase onto %s now\n\n%s.\n\n' "$code" "$base" "$3"
     printf 'Rebase your branch onto %s now, while the overlap is small: commit what you have, %s, resolve any\n' "$base" "$(rebase_how "$base")"
     printf 'conflict keeping what both lanes meant, and run the tests. Then carry on with your task%s.\n' "$([ "$4" = pause ] && echo ': your pause is over')"
@@ -6332,6 +6332,13 @@ lane_still_on() { # LANE CODE: the lane's current task is still CODE: launched a
   [ "$SP_CODE" = "$2" ] && return 0
   local DN_EPOCH DN_CODE; done_latest "$1"; [ "$DN_CODE" = "$2" ] && [ "$DN_EPOCH" -ge "$SP_START" ]
 }
+# The name of a new note in PROMPT_DIR: the first NAME that is free, else the last one with -2, -3 ... It is taken as it is
+# chosen (the file is made, empty), so two notes written in one second, or by the relay and the merge queue at once, never
+# share a file. One that did would change under the first note's sha, and the relay would refuse the first.
+note_name() { # NAME.md...
+  local f="" i; for f in "$@"; do (set -C; : >"$PROMPT_DIR/$f") 2>/dev/null && { printf '%s' "$f"; return 0; }; done
+  for ((i = 2; i < 100; i++)); do (set -C; : >"$PROMPT_DIR/${f%.md}-$i.md") 2>/dev/null && { printf '%s' "${f%.md}-$i.md"; return 0; }; done
+  blog "NOTE not written: no free name for $f in $PROMPT_DIR"; return 1; }
 send_back() { inbox_put "$1" relay "$2 $(sha8 "$PROMPT_DIR/$2")" >/dev/null && blog "SEND-BACK $1: $2"; }   # LANE FILE: "read FILE", typed by the relay
 
 landed_watch() { # the relay, every poll before the inbox: a lane's new `done` is reviewed, or queued to land
@@ -6626,7 +6633,7 @@ review_finish() { # REVIEW-DIR BY [ERROR [final]]: record the verdict and act on
     approve) if merge_on; then merge_add "$l" "$sha" "$code" "$(basename -- "$r")"; else gate_clear "$l" "review approved"; fi ;;
     changes)
       if on_val "$REVIEW_SEND_BACK" && [ "$round" -lt "$REVIEW_MAX_ROUNDS" ] && lane_still_on "$l" "$code"; then
-        f="${code}_REVIEW_${round}.md"; [ ! -e "$PROMPT_DIR/$f" ] || f="${code}_${l}_${sha:0:8}_REVIEW_${round}.md"   # another task's, of the same code
+        f="$(note_name "${code}_REVIEW_${round}.md" "${code}_${l}_${sha:0:8}_REVIEW_${round}.md")" || return 0   # the second: another task of the same code has the first
         { printf '# %s review, round %s of %s: changes asked for\n\n' "$code" "$round" "$REVIEW_MAX_ROUNDS"
           printf 'Another reviewer (%s) read your commits up to %s and asks for the changes below before they land.\n' "$rby" "${sha:0:12}"
           printf 'Fix each numbered item (or, where you are sure it is wrong, say why in your report), run the tests, commit\n'
@@ -6902,7 +6909,7 @@ merge_result() { # ENTRY OUTCOME NEW12 DETAIL LOG [OLD NEW]: record it, tell the
     *)
       land_event MERGE_FAILED "$lg" "$l" "merge-$out"
       if on_val "$MERGE_SEND_BACK" && [ "${detail#MERGE_BUMP}" = "$detail" ] && lane_still_on "$l" "$code"; then
-        f="${code}_MERGE_$(date -u +%H%M%S).md"
+        f="$(note_name "${code}_MERGE_$(date -u +%H%M%S).md")" || return 0
         { printf '# %s could not land: %s\n\n' "$code" "$out"
           printf 'Your commit %s did not land on %s: %s.\n' "${sha:0:12}" "$(merge_target)" "$detail"
           printf 'The merge queue'"'"'s log is %s; its last lines are below.\n\n' "$lg"
