@@ -98,7 +98,7 @@ looks around your repo and writes a short report. Then `cc-parallel wall` shows 
 - **Review and a merge queue (optional):** with `REVIEW=on`, a lane's finished branch is reviewed before anyone
   else reads it, by a headless Opus round or by another free lane (a Codex lane can review Claude Code's work). A
   "changes" verdict goes back to the lane that wrote the code, which fixes it and runs `done` again. With
-  `MERGE_QUEUE=on`, approved branches land one at a time, in the order they finished: rebased onto `main` in a
+  `MERGE_QUEUE=on`, approved branches land in the order they finished, one at a time or several tested together (`MERGE_BATCH`): rebased onto `main` in a
   worktree of their own, tested with `MERGE_TEST`, then fast-forwarded; a conflict or a failing test goes back to the
   lane, and the conflict radar names the lanes that should rebase. See [docs/REVIEW.md](docs/REVIEW.md).
 - **Keeping lanes off each other's files (optional):** a task's `**Files:**` line claims what it will change, and the
@@ -379,6 +379,7 @@ change:
 | `CONFLICT_IGNORE` | empty | Globs of files an overlap never counts, e.g. `"Cargo.lock *.snap"`. |
 | `CLAIMS`, `CLAIMS_UNDECLARED` | `off`, `run` | `on`: a task's `**Files:**` line claims what it will change; the relay holds a launch whose claims meet another lane's open claim or a change not on the base yet. `reject`: a task with no Files line is refused. See [docs/CONFLICTS.md](docs/CONFLICTS.md). |
 | `CONFLICT_ACT` | `off` | A new overlap sends the lane that started later a note: `tell` (keep it small, rebase when the other lands) or `pause` (commit and wait); then a rebase note when the other lands. See [docs/CONFLICTS.md](docs/CONFLICTS.md). |
+| `MERGE_BATCH` | `1` | How many waiting branches are tested together and landed at once. A batch that fails is split: the branch that breaks it goes back to its lane, the others land ([docs/REVIEW.md](docs/REVIEW.md)). |
 | `MERGE_BUMP`, `MERGE_VERSION_FILE`, `MERGE_CHANGELOG`, `MERGE_CHANGES_DIR` | `off`, empty, `CHANGELOG.md`, `changes` | `on`: the merge queue raises the version and writes the changelog section as each branch lands; lanes write entries to `changes/<code>.md`. `MERGE_BUMP_CMD`: your own step. See [docs/CONFLICTS.md](docs/CONFLICTS.md#3-the-version-and-changelog-at-merge-time). |
 | `TASK_LANES` | empty | The lanes that take tasks from the shared queue (`cc-parallel tasks add FILE`); `all`: every lane. Empty: off. See [docs/TASKS.md](docs/TASKS.md). |
 | `ISSUES`, `ISSUES_LABEL`, `ISSUES_AUTHORS`, `ISSUES_LANES` | `off`, `parallel`, empty, empty | `on`: open issues with the label, opened by an allowed author (empty: gh's own account), are queued to a free lane as `GH<n>.md`; a `lane:C` label picks the lane. Progress is commented on the issue (`ISSUES_COMMENT`), with the branch and pull request. See [docs/ISSUES.md](docs/ISSUES.md). |
@@ -480,6 +481,14 @@ bash tests/handover-smoke.sh
 
 This checks `HANDOVER=on`: a lane's own push fails while its fetch works; approved work is pushed; refused, untested and
 unreviewed work is not, and joins the lane's next review; and a review with no verdict is tried once more.
+
+```
+bash tests/batch-smoke.sh
+```
+
+This checks batch landing: several branches tested once and landed together; a failing batch split until the branch that
+breaks it is found and sent back while the others land; branches that conflict with each other; a machine hold and a
+removal in the middle; one push per batch.
 
 ```
 bash tests/claims-smoke.sh

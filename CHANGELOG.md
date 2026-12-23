@@ -14,6 +14,21 @@ Earlier versions are described in their commit messages (`git log`).
 - Time with the machine asleep or the relay off is set apart and left out of every share.
 - Read-only, off the relay's path, and needs python3.
 
+## 0.2.56 (23 Dec 2026)
+
+Batch landing. The merge queue ran the whole of `MERGE_TEST` once per branch, so with many lanes the tests set the pace.
+
+- **`MERGE_BATCH=N`** (default 1, one by one as before) rebases up to N waiting branches onto each other, tests them
+  once and lands them together, in one push.
+- **A failing batch is split**, by a binary search. The branches before the bad one land at once, the bad one goes back
+  to its lane, and the rest are batched again without it.
+- **No blame for others' work.** A branch that conflicts with another one of its batch waits for its own turn and goes
+  back only if it conflicts with the target itself.
+- **Also without batches:** nothing is tested while the target is checked out with work going on (the tests used to run,
+  and again on every later try); the reason the queue waits is logged once, not on every try; a branch taken off the
+  queue during its test no longer lands; and one whose changes are all on the target already no longer raises the version.
+- `status`, `merge` and `doctor` show the batch size. New test: `tests/batch-smoke.sh`.
+
 ## 0.2.55 (23 Dec 2026)
 
 Review before landing. Lanes that push to the shared branch themselves are reviewed only afterwards; now they can hand
