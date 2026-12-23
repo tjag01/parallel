@@ -157,6 +157,20 @@ LOCKS=""                           # NAME=DIR ...: lock directories your agents 
                                    # LOCK_ARCHIVE_HOURS. Nothing is ever deleted.
 LOCK_WARN_MIN=90
 LOCK_ARCHIVE_HOURS=24
+# Build slots (docs/SLOTS.md): at most BUILD_SLOTS heavy builds or test runs at once on this machine, oldest waiter first.
+# A lane runs one as `cc-parallel slot CMD...`. Off while BUILD_SLOTS is empty (slot then just runs CMD).
+BUILD_SLOTS=""                     # a number, or auto: one per 8 CPU threads and per 12 GB RAM, whichever is less, at least 1
+SLOT_MIN_FREE_MB="auto"            # start a build only with this much RAM available; auto: a third of the RAM; empty: not checked
+SLOT_GAP=120                       # ... and, while another runs, this many seconds after the last start, so its memory shows first
+SLOT_EXTRA_FREE_MB=""              # one slot more while at least this much RAM is available, e.g. 18000; empty: never
+SLOT_ENFORCE="on"                  # on: a Claude Code lane's Bash call that starts one of SLOT_COMMANDS outside a slot is refused,
+                                   # with how to run it; off: the kickoff only asks for it
+SLOT_COMMANDS='cargo (\+[^ ]+ )?(build|b|test|t|clippy|check|c|bench|nextest|doc)|make|ninja|cmake --build|(\./)?gradlew?|(\./)?mvnw?|bazel (build|test)|go (build|test)|(npm|pnpm|yarn|bun) (run )?(build|test)|docker (build|buildx)|xcodebuild|swift (build|test)'   # an ERE
+SLOT_SKIP="heavy-run"              # programs that limit builds themselves: slot runs them at once, without a slot of its own
+SLOT_LOCKS=""                      # lock files another such tool takes with flock: a build here holds one of them too, so both
+                                   # share one limit (needs the flock command)
+SLOT_DIR=""                        # empty: one place for every session of yours on this machine
+SLOT_POLL=3                        # seconds between two looks while waiting
 EFFORT_task=""                     # Claude Code's --effort for a launch of each kind (low, medium, high, xhigh); empty passes no
 EFFORT_sprint=""                   # flag, so the session uses your own default. E.g. ratified sprints at medium, groundings at
 EFFORT_ground=""                   # high. Applies to Claude Code lanes only; a later /effort in the session still changes it.
@@ -1890,6 +1904,204 @@ machine_busy() { # 0 = busy (why in BUSY_WHY, worded the same while the cause la
 }
 
 # ---------------------------------------------------------------------------------------------------------------
+# Build slots (docs/SLOTS.md). `slot CMD...` waits for its turn and becomes CMD (exec), so the slot is held by CMD's own
+# process and is free the moment that ends, however it ends: nothing has to give it back. $SLOTS holds one file per
+# waiter (wait-<pid>) and per running build (run-<pid>), read and changed under a mkdir lock:
+#   <number in line> <TAB> <since> <TAB> <process start> <TAB> own|lock <TAB> <session> <TAB> <lane> <TAB> <label>
+# With SLOT_LOCKS a build also holds one of those files with flock. The shell then stays as CMD's parent and keeps the
+# lock from it, so a daemon CMD leaves behind does not hold the slot.
+# ---------------------------------------------------------------------------------------------------------------
+SLOTS="${SLOT_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/cc-parallel-slots}"
+slots_on() { case "${BUILD_SLOTS,,}" in ""|0|off|no|false) false ;; *) true ;; esac; }
+slots_max() { # how many builds at once; a value that cannot be read counts as 1 (doctor says so)
+  local c r a b
+  if [[ $BUILD_SLOTS =~ ^[1-9][0-9]*$ ]]; then echo "$BUILD_SLOTS"; return 0; fi
+  [ "${BUILD_SLOTS,,}" = auto ] || { echo 1; return 0; }
+  c="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null)"; [[ $c =~ ^[0-9]+$ ]] || c=1
+  r="$(mem_total_mb)"; a=$((c / 8)); b=$(( (${r:-0} + 2048) / 12288 ))      # a "32 GB" machine reports a little less
+  [ "$b" -lt "$a" ] && a="$b"; [ "$a" -ge 1 ] || a=1; echo "$a"
+}
+slots_min_free() { # the RAM a start needs, in MB; nothing: not checked
+  local r
+  if [ "${SLOT_MIN_FREE_MB,,}" = auto ]; then r="$(mem_total_mb)"; [ -n "$r" ] && echo $((r / 3))
+  elif [[ $SLOT_MIN_FREE_MB =~ ^[0-9]+$ ]]; then echo "$SLOT_MIN_FREE_MB"; fi; return 0; }
+slot_born() { # PID -> when it started, as this system tells it, so a reused pid is not taken for the old process
+  local s
+  if [ -r "/proc/$1/stat" ]; then { IFS= read -r s <"/proc/$1/stat"; } 2>/dev/null || return 1; s="${s##*) }"; set -- $s; printf '%s' "${20:-}"
+  else LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | tr -s ' \t' '__'; fi; }
+slot_lock() { # the short lock around $SLOTS; one older than a minute was left by a killed holder
+  local m; for _ in $(seq 1 40); do mkdir "$SLOTS/.lock" 2>/dev/null && return 0; sleep 0.05; done
+  m="$(mtime "$SLOTS/.lock")" && [ $(( $(date +%s) - m )) -gt 60 ] && rmdir "$SLOTS/.lock" 2>/dev/null
+  return 1; }
+slot_unlock() { rmdir "$SLOTS/.lock" 2>/dev/null; return 0; }
+slot_read() { # FILE -> 0 with SL_* set when its process still runs
+  local pid="${1##*-}"; SL_N=""
+  { IFS=$'\t' read -r SL_N SL_AT SL_BORN SL_KIND SL_SESS SL_LANE SL_LABEL <"$1"; } 2>/dev/null
+  [[ $SL_N =~ ^[0-9]+$ ]] && pid_alive "$pid" && [ "$(slot_born "$pid")" = "$SL_BORN" ]; }
+slot_files() { # wait|run -> those files in the order they got in line (by name, pid 1201 would come before 951)
+  local f; for f in "$SLOTS/$1"-*; do [ -f "$f" ] && printf '%s\t%s\n' "$(cut -f1 "$f" 2>/dev/null)" "$f"; done | sort -n | cut -f2-; }
+slot_who() { printf '%s %s (%s, %s)' "$([ "$SL_LANE" = - ] && echo shell || echo "lane $SL_LANE")" "$SL_LABEL" "$SL_SESS" "$(age_str $(( $(date +%s) - SL_AT )))"; }
+slot_label() { # CMD... -> its first words, for status and the log: no values, which could be secret, and no paths
+  local w o="" n=0
+  for w in "$@"; do
+    [[ $w =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] && continue
+    [ "$n" -eq 0 ] && w="${w##*/}"
+    [[ $w =~ ^[A-Za-z0-9_.+:-]{1,30}$ ]] && [[ $w != -* ]] || break
+    o="$o${o:+ }$w"; n=$((n + 1)); [ "$w" = env ] && { o=""; n=0; }; [ "$n" -ge 2 ] && break
+  done; printf '%s' "${o:-a command}"; }
+slot_inside() { # is this already in a slot, taken here or by the tool that holds one of SLOT_LOCKS?
+  local p="$$" a l
+  [[ ${CC_PARALLEL_SLOT:-} =~ ^[0-9]+$ ]] && [ -f "$SLOTS/run-$CC_PARALLEL_SLOT" ] && slot_read "$SLOTS/run-$CC_PARALLEL_SLOT" && return 0
+  [ -n "$SLOT_LOCKS" ] || return 1
+  for _ in $(seq 1 40); do
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"; [[ $p =~ ^[0-9]+$ ]] && [ "$p" -gt 1 ] || return 1
+    a="$(ps -o args= -p "$p" 2>/dev/null)"
+    case "$a" in flock\ *|*/flock\ *) for l in $SLOT_LOCKS; do case "$a " in *" $l "*) return 0 ;; esac; done ;; esac
+  done; return 1; }
+slot_try() { # (under slot_lock) may this waiter start? 0: yes, its run file is written; 1: not yet, why in SLOT_WHY
+  local f me="$SLOTS/wait-$$" n=0 max min now_s last mine="" ahead="" who="" l fd got=""
+  SLOT_WHY=""; now_s="$(date +%s)"
+  slot_read "$me" || { slot_ticket "$me" || return 1; slot_read "$me"; }     # someone removed it: back in line
+  mine="$SL_N"
+  while IFS= read -r f; do
+    [ "$f" != "$me" ] || continue
+    slot_read "$f" || { rm -f -- "$f"; continue; }
+    case "$f" in
+      */wait-*) [ "$SL_N" -lt "$mine" ] && [ -z "$ahead" ] && ahead="its turn, behind $(slot_who)" ;;
+      *) [ "$SL_KIND" = own ] && n=$((n + 1)); who="$who${who:+; }$(slot_who)" ;;
+    esac
+  done < <(slot_files wait; slot_files run)
+  [ -z "$ahead" ] || { SLOT_WHY="$ahead"; return 1; }
+  max="$(slots_max)"; min="$(slots_min_free)"; machine_read
+  [[ $SLOT_EXTRA_FREE_MB =~ ^[0-9]+$ ]] && [ -n "$M_FREE_MB" ] && [ "$M_FREE_MB" -ge "$SLOT_EXTRA_FREE_MB" ] && max=$((max + 1))
+  # Every lock file is tried, and the first free one kept: what another tool holds counts as a slot in use.
+  if [ -n "$SLOT_LOCKS" ] && command -v flock >/dev/null 2>&1; then
+    for l in $SLOT_LOCKS; do
+      { exec {fd}>>"$l"; } 2>/dev/null || continue
+      if ! flock -n "$fd"; then n=$((n + 1)); exec {fd}>&-
+      elif [ -z "$got" ]; then got="$fd"
+      else exec {fd}>&-; fi
+    done
+    [ -n "$got" ] || { SLOT_WHY="a free slot: every file in SLOT_LOCKS is held${who:+ ($who)}"; return 1; }
+  fi
+  last="$(mtime "$SLOTS/last-start" || echo 0)"
+  if [ "$n" -ge "$max" ]; then SLOT_WHY="a free slot: $n of $max in use${who:+ ($who)}"
+  elif [ -n "$min" ] && [ -n "$M_FREE_MB" ] && [ "$M_FREE_MB" -lt "$min" ]; then SLOT_WHY="memory: $M_FREE_MB MB available, a start needs $min"
+  elif [ "$n" -gt 0 ] && [[ $SLOT_GAP =~ ^[0-9]+$ ]] && [ $((now_s - last)) -lt "$SLOT_GAP" ]; then SLOT_WHY="the last build to settle: it started $((now_s - last))s ago, SLOT_GAP is ${SLOT_GAP}s"
+  fi
+  if [ -n "$SLOT_WHY" ]; then [ -z "$got" ] || exec {got}>&-; return 1; fi
+  SLOT_FD="$got"
+  slot_read "$me"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$SL_N" "$now_s" "$SL_BORN" "$([ -n "$got" ] && echo lock || echo own)" "$SL_SESS" "$SL_LANE" "$SL_LABEL" >"$SLOTS/run-$$" || {
+    [ -z "$got" ] || exec {got}>&-; SLOT_WHY="$SLOTS to be writable"; return 1; }
+  rm -f -- "$me"; : >"$SLOTS/last-start"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$now_s" "$SL_SESS" "$SL_LANE" "$((now_s - SL_AT))" "$SL_LABEL" >>"$SLOTS/slots.log"
+  return 0
+}
+slot_ticket() { # FILE: (under slot_lock) the next number in line, for this process
+  local n=0; [ -f "$SLOTS/next" ] && read -r n <"$SLOTS/next"; [[ $n =~ ^[0-9]+$ ]] || n=0
+  printf '%s\n' "$((n + 1))" >"$SLOTS/next" &&
+    printf '%s\t%s\t%s\twait\t%s\t%s\t%s\n' "$((n + 1))" "$SLOT_SINCE" "$(slot_born $$)" "$SESSION" "${CC_PARALLEL_LANE:--}" "$SLOT_NAME" >"$1"; } 2>/dev/null
+cmd_slot() {
+  case "${1:-}" in
+    ""|-h|--help|help) [ -n "${1:-}" ] && exec 3>&1 || exec 3>&2
+      cat >&3 <<'EOF'
+usage: cc-parallel slot CMD [ARGS...]
+Run a heavy build or test run in one of this machine's build slots (BUILD_SLOTS): it waits for its turn, says on stderr
+what it waits for, then runs CMD and exits as CMD does. The wait counts against your tool's time limit, so run it in the
+background or with a long one. With BUILD_SLOTS off it runs CMD at once. Who holds a slot: cc-parallel slots
+EOF
+      [ -n "${1:-}" ]; exit $(( $? * 2 )) ;;
+    --) shift; [ $# -gt 0 ] || die "slot: no command after --" ;;
+    -*) die "slot: unknown option $1 (cc-parallel slot --help)" ;;
+  esac
+  local env0=(); [[ $1 =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] && env0=(env)     # slot RUSTFLAGS=... cargo build
+  local w; for w in $SLOT_SKIP; do [ "${1##*/}" = "$w" ] && exec -- "$@"; done
+  slots_on || exec -- ${env0[@]+"${env0[@]}"} "$@"
+  if slot_inside; then exec -- ${env0[@]+"${env0[@]}"} "$@"; fi
+  if ! mkdir -p "$SLOTS" 2>/dev/null || [ ! -w "$SLOTS" ]; then
+    echo "cc-parallel slot: cannot write $SLOTS, so this runs without a slot" >&2; exec -- ${env0[@]+"${env0[@]}"} "$@"; fi
+  SLOT_SINCE="$(date +%s)"; SLOT_NAME="$(slot_label "$@")"; SLOT_FD=""
+  local said=0 why="" key rc poll="$SLOT_POLL"; [[ $poll =~ ^[1-9][0-9]*$ ]] || poll=3
+  trap 'rm -f -- "$SLOTS/wait-$$"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+  while :; do
+    if slot_lock; then
+      M_AT=""; if slot_try; then slot_unlock; break; fi
+      slot_unlock
+    else SLOT_WHY="$SLOTS/.lock"; fi
+    key="${SLOT_WHY%%[:,]*}"     # say it when the kind of reason changes, and once a minute: a waiting lane is not stuck
+    if [ "$key" != "$why" ] || [ $(( SECONDS - said )) -ge 60 ]; then
+      echo "cc-parallel slot: waiting for $SLOT_WHY [$(age_str $(( $(date +%s) - SLOT_SINCE ))) so far]" >&2; why="$key"; said="$SECONDS"; fi
+    sleep "$poll"
+  done
+  [ -z "$why" ] || echo "cc-parallel slot: starting after $(age_str $(( $(date +%s) - SLOT_SINCE )))" >&2
+  export CC_PARALLEL_SLOT="$$"
+  trap - EXIT INT TERM HUP
+  [ -n "$SLOT_FD" ] || exec -- ${env0[@]+"${env0[@]}"} "$@"
+  # The lock file must be held while CMD runs. A signal sent to this shell alone waits for CMD to end, as the slot does.
+  trap 'rm -f -- "$SLOTS/run-$$"' EXIT; trap : INT TERM HUP
+  command -- ${env0[@]+"${env0[@]}"} "$@" {SLOT_FD}>&-; rc=$?
+  exit "$rc"
+}
+slot_note() { # BIN -> what a kickoff says about slots
+  slots_on || return 0
+  printf ' Other lanes build on this machine too: run every heavy build or test run (cargo, make, gradle, npm test and the like) as "%s slot <command>". It waits for one of %s slots, oldest first, and says so while it waits; that is not a hang. The wait counts against your tool time limit, so run it in the background or with a long limit.' "$1" "$(slots_max)"
+  [ -z "$SLOT_SKIP" ] || printf ' A command already run through %s needs no slot.' "${SLOT_SKIP// / or }"; }
+slot_refuses() { # HOOK-JSON -> 0, with SLOT_CMD, when it is a Bash call that starts one of SLOT_COMMANDS outside a slot
+  local c="$1" seg i=0 re="^($SLOT_COMMANDS)([^A-Za-z0-9_.-]|\$)"
+  local pre='^([A-Za-z_][A-Za-z0-9_]*=[^ ]*|time|nice|nohup|command|exec|env|then|do|else|!|\{|timeout( -[^ ]+)* [0-9.]+[smhd]?|nice -n ?-?[0-9]+) +'
+  [[ $c =~ \"tool_name\"[[:space:]]*:[[:space:]]*\"Bash\" ]] || return 1
+  c="${c#*\"tool_input\"}"; c="${c#*\"command\"}"; c="${c#*\"}"; c="${c:0:20000}"
+  c="${c//\\\\/_}"; c="${c//\\\"/\'}"; c="${c%%\"*}"         # the JSON string's end; its quotes read as '
+  c="${c%%<<*}"; c="${c//\\n/;}"; c="${c//\\t/ }"            # a here-document is text being written, not run
+  while [[ $c == *\'*\'* ]] && [ "$i" -lt 60 ]; do seg="${c#*\'}"; c="${c%%\'*}_${seg#*\'}"; i=$((i + 1)); done   # nor is a quoted string
+  c="${c//[;|&(]/$'\n'}"
+  while IFS= read -r seg; do
+    seg="${seg#"${seg%%[! ]*}"}"
+    while [[ $seg =~ $pre ]]; do seg="${seg:${#BASH_REMATCH[0]}}"; done
+    if [[ $seg =~ $re ]]; then SLOT_CMD="${BASH_REMATCH[1]}"; return 0; fi
+  done <<<"$c"
+  return 1
+}
+slots_held() { # -> sets SH_RUN SH_WAIT (counts) and SH_LINES, read-only
+  local f; SH_RUN=0; SH_WAIT=0; SH_LINES=""
+  while IFS= read -r f; do slot_read "$f" && { SH_RUN=$((SH_RUN + 1)); SH_LINES+="  running  $(slot_who)"$'\n'; }; done < <(slot_files run)
+  while IFS= read -r f; do slot_read "$f" && { SH_WAIT=$((SH_WAIT + 1)); SH_LINES+="  waiting  $(slot_who)"$'\n'; }
+  done < <(slot_files wait)
+  return 0
+}
+slots_line() { # status's line
+  local m; slots_on || return 0
+  slots_held; m="$(slots_min_free)"
+  echo "slots:  $SH_RUN running, $SH_WAIT waiting, $(slots_max) build slot(s)${m:+, a start needs $m MB available}"; printf '%s' "$SH_LINES"; }
+cmd_slots() {
+  [ $# -eq 0 ] || die "slots: usage: cc-parallel slots (to run a command in one: cc-parallel slot CMD)"
+  slots_on || { echo "slots:  off (BUILD_SLOTS is empty; docs/SLOTS.md)"; return 0; }
+  slots_line
+  [ -f "$SLOTS/slots.log" ] && tail -n 5000 "$SLOTS/slots.log" | awk -F'\t' -v c="$(( $(date +%s) - 86400 ))" '
+    $1 >= c { n++; if ($4 > 5) { w++; s += $4 }; if ($4 > m) m = $4 }
+    END { if (n) printf "last 24 h: %d build(s), %d of them waited, %d min on average, %d min at most\n", n, w, (w ? s / w / 60 : 0), m / 60 }'
+  return 0
+}
+slots_doctor() {
+  slots_on || return 0
+  local r l m bad=""; m="$(slots_min_free)"; r="$(mem_total_mb)"
+  [[ ${BUILD_SLOTS,,} =~ ^(auto|[1-9][0-9]*)$ ]] || { d_fail "BUILD_SLOTS is \"$BUILD_SLOTS\": a number, auto or empty (1 is used)"; bad=1; }
+  [[ ${SLOT_MIN_FREE_MB,,} =~ ^(auto|[0-9]*)$ ]] || { d_fail "SLOT_MIN_FREE_MB is \"$SLOT_MIN_FREE_MB\": a number of MB, auto or empty (it is not checked)"; bad=1; }
+  for l in SLOT_GAP SLOT_POLL; do [[ ${!l} =~ ^[0-9]+$ ]] || { d_fail "$l is \"${!l}\": it must be a number of seconds"; bad=1; }; done
+  [[ $SLOT_EXTRA_FREE_MB =~ ^[0-9]*$ ]] || { d_fail "SLOT_EXTRA_FREE_MB is \"$SLOT_EXTRA_FREE_MB\": a number of MB or empty (it is not used)"; bad=1; }
+  if [ -n "$m" ] && [ -n "$r" ] && [ "$m" -ge "$r" ]; then d_fail "SLOT_MIN_FREE_MB ($m) is more than this machine's RAM ($r MB): no build would ever start"; bad=1; fi
+  [[ "" =~ $SLOT_COMMANDS ]]; [ $? -ne 2 ] || { d_fail "SLOT_COMMANDS is not a valid extended regular expression"; bad=1; }
+  if [ -e "$SLOTS" ] && [ ! -w "$SLOTS" ]; then d_fail "build slots: $SLOTS is not writable, so builds run without one"; bad=1; fi
+  if [ -n "$SLOT_LOCKS" ]; then
+    command -v flock >/dev/null 2>&1 || { d_warn "SLOT_LOCKS needs the flock command: those files are not taken"; bad=1; }
+    for l in $SLOT_LOCKS; do [[ $l == /* ]] && [ -d "$(dirname -- "$l")" ] || { d_warn "SLOT_LOCKS: $l is not a file in an existing directory (absolute path)"; bad=1; }; done
+  fi
+  any_remote && d_warn "build slots cover this machine only: lanes on other machines build without one"
+  [ -n "$bad" ] || d_ok "build slots: $(slots_max) at once${m:+, a start needs $m MB available} ($SLOTS)"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
 # Lanes that follow capacity (docs/CAPACITY.md). The shared queue says which tasks wait with no lane (tq_waiting); this
 # adds a lane for one when a machine has room for it, and parks an extra lane nobody needs. Parking ends the session
 # and closes the window; the worktree, its branch and its build cache stay, and the next lane there starts from them.
@@ -2468,6 +2680,7 @@ cmd_launch() {
     [ -n "$cg" ] && prompt+=" This task claims $cg: other lanes keep off those files while it runs. Change files outside them only where the task needs it."
   fi
   prompt+="$(tq_note "$lane" "$file" "$mode")"
+  is_remote "$lane" || prompt+="$(slot_note "$bin")"
   local lb="" picked=""
   if lessons_on; then   # the lessons that match this launch, and how to record one: at {lessons}, else after the kickoff
     lessons_harvest; lessons_block "$lane" "$mode" "$(task_tags "$path")" "$agent" "$bin" "$code"; lb="$LESSONS_TEXT"; picked="$LESSONS_PICKED"
@@ -2688,6 +2901,10 @@ cmd_hook() {
   if [ "$state" = working ] && [ "${BUDGET_ACTION,,}" = block ] && [ -f "$dir/$lane.capped" ] && [[ $in =~ $re_ev ]]; then
     local _e _s why=""; read -r _e _s why <"$dir/$lane.capped"
     echo "cc-parallel: lane $lane is over its spend cap ($why). Run no more tools: end your turn now with a short note of where the work stands. Your supervisor lifts the cap with: cc-parallel budget lift $lane" >&2
+    exit 2
+  fi
+  if [ "$state" = working ] && [ -n "$BUILD_SLOTS" ] && slots_on && on_val "$SLOT_ENFORCE" && [[ $in =~ $re_ev ]] && slot_refuses "$in"; then
+    echo "cc-parallel: \"$SLOT_CMD\" is a heavy command, and other lanes build on this machine too. Run it in a build slot: put \"$(printf '%q' "$SELF") slot\" right before it. It waits for its turn and says so, so use the background or a long time limit." >&2
     exit 2
   fi
   if [ "$state" = ended ]; then         # /exit or a logout: the lane was left at a shell on purpose, so up keeps it there
@@ -4791,6 +5008,7 @@ cmd_status() {
   if ! pressure_on; then echo "machine: not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD, HOLD_MAX_TEMP_C or HOLD_MIN_FREE_GB set)"
   elif READ_ONLY=1 machine_busy; then echo "machine: BUSY, launches wait: $BUSY_WHY · $(machine_seen)"
   else echo "machine: OK · $(machine_seen) ($(pressure_limits))"; fi
+  slots_line
   disk_line
   awake_line
   local p f n=0 why t r
@@ -5169,6 +5387,7 @@ cmd_doctor() {
     else d_ok "LOCKS ${lke%%=*}: $(lock_line "${lke%%=*}" "${lke#*=}")"; fi
   done
 
+  slots_doctor
   if dash_on; then
     command -v python3 >/dev/null 2>&1 && d_ok "python3 is there to serve the dash" || d_fail "DASH is on but python3 is not installed"
     [[ $DASH_PORT =~ ^[0-9]+$ ]] || d_fail "DASH_PORT is not a port number"
@@ -9100,6 +9319,9 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
   cc-parallel relay                      the watcher (cc-parallel up runs it in the relay window)
   cc-parallel gc [--dry-run]             remove old build caches named by GC_GLOBS (the relay also runs it when disk is low)
   cc-parallel trim [--dry-run] [LANE...] remove only the leftovers in cargo's incremental folders (docs/DISK.md)
+  cc-parallel slot CMD [ARGS...]         run a heavy build or test run in one of the machine's build slots, waiting for its
+                                         turn (BUILD_SLOTS; off: it just runs CMD; docs/SLOTS.md)
+  cc-parallel slots                      which builds run and wait now, and how long the last day's waited
   cc-parallel install-app                a desktop launcher that opens the wall
   cc-parallel autostart install [--now] [--linger] | remove | status
                                          bring this session back after a boot (a systemd user service; a LaunchAgent
@@ -9162,6 +9384,8 @@ case "$sub" in
   awake-hold) cmd_awake_hold ;;
   disk-scan) cmd_disk_scan ;;   # the relay's own (disk_watch)
   trim) cmd_trim "$@" ;;
+  slot) cmd_slot "$@" ;;
+  slots) cmd_slots "$@" ;;
   send) cmd_send "$@" ;;
   queue) cmd_queue "$@" ;;
   withdraw) cmd_withdraw "$@" ;;
