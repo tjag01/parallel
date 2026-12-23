@@ -12,7 +12,8 @@ TMUX_TMPDIR="$(mktemp -d "${T%/}/ccpl.XXXX")"; RTMUX="$(mktemp -d "${T%/}/ccpr.X
 export HOME="$WORK/home" TMUX_TMPDIR
 export XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"
 RH="$WORK/rhome"                                       # the host's home
-mkdir -p "$HOME/Downloads" "$RH" "$WORK/bin"
+mkdir -p "$HOME/Downloads" "$HOME/.ssh" "$RH" "$WORK/bin"
+echo "a made-up key" >"$HOME/.ssh/only_here"
 unset TMUX
 pass=0; fail=0
 ok() { echo "ok   $*"; pass=$((pass + 1)); }
@@ -87,6 +88,7 @@ check "it runs in lane E's directory there" grep -qx "$RH/lanes/e" "$RH/claude-p
 check "the task file was copied to the host's prompt dir" cmp -s "$HOME/Downloads/t1.md" "$RH/Downloads/t1.md"
 check "the kickoff names the host's copy" grep -q "\[T1 · lane E\] Read $RH/Downloads/t1.md" "$RH/claude-args-E"
 check "the relay copied cc-parallel to the host" cmp -s "$CCP" "$RB"
+check "the secret file rules go along, without this machine's key names" bash -c "grep -q 'Read(~/.aws/' '$RH/claude-args-E' && ! grep -q 'only_here' '$RH/claude-args-E'"
 check "the hooks run the host's copy" grep -q "$RB hook working" "$RH/claude-args-E"
 check "the kickoff's done runs the host's copy" grep -q "$RB done T1" "$RH/claude-args-E"
 check "the session's environment names the lane and the host's state" bash -c "grep -qx 'CC_PARALLEL_LANE=E' '$RH/claude-env-E' && grep -qx 'CC_PARALLEL_STATUS=$RS' '$RH/claude-env-E' && grep -qx 'CC_PARALLEL_REMOTE=1' '$RH/claude-env-E'"

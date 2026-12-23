@@ -521,9 +521,12 @@ check "status: the relay, its version and its last poll" grep -q "^relay:  runni
 check "status: recent rejects, with why" grep -q 'REJECT .*changed after it was queued' "$WORK/status.out"
 check "status: the wake and its last run" bash -c "grep -q '^wake:   on, [0-9]* event(s) queued' '$WORK/status.out' && grep -q '  last run: .*WAKE ran rc=' '$WORK/status.out'"
 check "status: a lane's task from its status line" grep -q '^A .*Opus 5.5 · T7' "$WORK/status.out"
-"$CCP" doctor >"$WORK/doctor.out" 2>&1; drc=$?
+mkdir -p "$HOME/.ssh"; "$CCP" doctor >"$WORK/doctor.out" 2>&1; drc=$?
 check "doctor passes on a healthy setup" bash -c "[ $drc = 0 ] && grep -q '^doctor: [0-9]* ok, [0-9]* warning(s), 0 failure(s)' '$WORK/doctor.out'"
 check "doctor finds the lanes' hooks in their Claude Code processes" grep -q "^ok    [0-9]* lane(s) run Claude Code with cc-parallel's hooks" "$WORK/doctor.out"
+check "doctor finds the secret file rules in those lanes" bash -c "! grep -q '^warn  running without some of the secret file rules' '$WORK/doctor.out'"
+echo "a made-up key" >"$HOME/.ssh/newer_key"; "$CCP" doctor >"$WORK/doctor-key.out" 2>&1; rm -f "$HOME/.ssh/newer_key"
+check "doctor names lanes started before a rule" grep -q '^warn  running without some of the secret file rules (started before them): .*next launch' "$WORK/doctor-key.out"
 check "doctor checks the relay's version" grep -q '^ok    the relay runs this version' "$WORK/doctor.out"
 cp "$XDG_CONFIG_HOME/cc-parallel/config" "$WORK/config-doc"
 printf 'WAKE_CMD=%q
