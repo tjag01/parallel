@@ -18,6 +18,52 @@ their work over instead. Off by default. See [docs/REVIEW.md](docs/REVIEW.md#han
 - `status`, `doctor` and the failed-review notification say when work is held back.
 - Tests: `tests/handover-smoke.sh` (50 checks); CI runs it on Linux and macOS.
 
+## 0.2.54 (23 Dec 2026)
+
+You hear about a disk that is filling up before it is full. Since 0.2.46 cleanup leaves working lanes alone, so with
+every lane busy it could free nothing and only say so in the log. See [docs/RELAY.md](docs/RELAY.md#low-disk).
+
+- **Low-disk warning.** When the disk is still under `GC_MIN_FREE_GB` after cleanup, your phone (`disk` in
+  `NTFY_EVENTS`, on by default), the dash's "Needs you" box and `status` say how much is free and which lanes hold the
+  most. Sent once, until there is clearly room again.
+- **`HOLD_MIN_FREE_GB`** (off by default): under this many GB free, new launches wait; they start by themselves once
+  there is room. Running sessions go on. `doctor` warns when it is not under `GC_MIN_FREE_GB`.
+- With `GC_TRIM=on` the warning waits until the hourly trim, and `gc` after it, have had their chance.
+- `GC_EVERY` (30): polls between two looks at the free space.
+- Tests: `tests/disk-smoke.sh` (17 checks), in CI on Linux and macOS.
+
+## 0.2.53 (23 Dec 2026)
+
+Your phone hears before lanes break. An expired sign-in, 43 failed reviews and a lane's Mac that was off for nine hours
+were each found only by reading logs. Three new kinds in the dash's **Needs you** box and in `NTFY_EVENTS`' default:
+
+- **`signin`: the Claude Code sign-in is about to end.** The relay asks `claude auth status --text` hourly (Claude Code
+  2.1.318 or later); no credential file is read, no account is kept or logged. Warns `SIGNIN_WARN_DAYS` (3) days before
+  the earliest end, when it can end any day, and when it is gone. New: `cc-parallel signin [check]`, and a line in
+  `status` and `doctor`.
+- **`reviews`: reviews keep failing.** One notification from the third failure in a row, instead of one per review.
+- **`offline`: a lane's machine is off while work waits for it.** After `NTFY_OFFLINE_MIN` (15) minutes, once per outage
+  and at most once in 12 hours. A machine closed with nothing to do, or whose lane is paused, stays quiet.
+- A config that sets its own `NTFY_EVENTS` gets the new kinds once it names them. They show on the dash either way.
+- Tests: `tests/warnings-smoke.sh`.
+
+## 0.2.52 (23 Dec 2026)
+
+One shared task queue. Add tasks without naming a lane (`cc-parallel tasks add FILE...`), and any free lane named in
+`TASK_LANES` takes the next one it may start. Off by default; lanes not named there work as before. See
+[docs/TASKS.md](docs/TASKS.md).
+
+- **Order.** `**Priority:** high | normal | low`, then oldest first. A task that must wait doesn't hold up the rest.
+- **Dependencies.** `**After:** T41` waits until T41's work has landed: by the merge queue, or found on the base as it
+  was, rebased or squashed. Until then only a lane whose branch has that work may take the task.
+- **Files.** A task waits while its `**Files:**` meet another lane's open task or unlanded change, with `CLAIMS` off too.
+- **Assigned work goes first.** A lane with its own launch or relay waiting, a pause, a cap, an open review, a STOP or an
+  unfinished task is given nothing. `cc-parallel tasks lanes` says why.
+- **Warns when it runs low.** With `TASK_LOW` (1) or fewer tasks waiting, or a lane free and nothing it can start, the wake
+  gets a `TASKS_LOW` event, once until that is over.
+- GitHub issues for those lanes join the same line.
+- Tests: `tests/tasks-smoke.sh` (50 checks), on Linux and macOS.
+
 ## 0.2.51 (23 Dec 2026)
 
 Trim tries a lane that was building again within minutes.
