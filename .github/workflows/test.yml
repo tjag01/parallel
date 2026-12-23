@@ -19,6 +19,8 @@ jobs:
         run: bash tests/smoke.sh
       - name: lanes on another machine (stand-in ssh)
         run: bash tests/remote-smoke.sh
+      - name: lanes that follow capacity
+        run: bash tests/scale-smoke.sh
       - name: agents smoke test (stub codex and gemini)
         run: bash tests/agents-smoke.sh
       - name: the relay updates itself (AUTO_UPDATE)
@@ -74,6 +76,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/smoke.sh
       - name: lanes on another machine (stand-in ssh)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/remote-smoke.sh
+      - name: lanes that follow capacity
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/scale-smoke.sh
       - name: agents smoke test (stub codex and gemini)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/agents-smoke.sh
       - name: the relay updates itself (AUTO_UPDATE)

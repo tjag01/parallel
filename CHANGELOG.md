@@ -2,6 +2,22 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.59 (23 Dec 2026)
+
+Lanes that follow capacity (docs/CAPACITY.md). Off by default: set `SCALE=watch` to see what it would do, `SCALE=on` to
+let it.
+
+- **Lanes are added** when a task of the shared queue has no free lane and a machine has the memory, load and disk for
+  one more. Free memory is promised to one lane at a time, across every cc-parallel session on the computer.
+- **Idle lanes are parked** once their work has landed: the session ends and the window closes. The worktree, branch
+  and build cache always stay. Unlanded commits, changed files, a review, a STOP or a build still running keep a lane.
+- **Other machines.** `MACHINES` names computers reached over SSH. Each task goes to the one with the most room, or to
+  the one its `**Machine:**` line or tags name. One that is asleep, on battery or only just back gets no lane.
+- `cc-parallel scale` shows the readings, the extra lanes and why each stays; `add`, `park` and `pick` work by hand.
+- **Changed for remote lanes:** this machine's memory, load and temperature thresholds no longer hold launches on lanes
+  that run on another machine. `HOLD_FILE` and `cc-parallel hold` still hold every launch.
+- Tests: `tests/scale-smoke.sh`.
+
 ## 0.2.58 (23 Dec 2026)
 
 Pacing to your Claude limits (`PACE="on"`, off by default): near the 5-hour or weekly limit the relay holds the less
