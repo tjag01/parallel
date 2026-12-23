@@ -366,6 +366,8 @@ change:
 | `PLAN_REPORT` | `on` | `on`: when every sprint of a plan has landed, the relay starts its closing round, which writes the plan's report. |
 | `METRICS_DAYS` | `30` | `status` counts the sprints that ended in the last N days. |
 | `REVIEW`, `REVIEW_BY`, `REVIEW_MODEL` | `off`, `round`, `opus` | Review a lane's finished branch (it ran `done` with commits ahead of the target) before it lands: by a headless round or by another free lane (`lane`). "Changes" go back to the lane (`REVIEW_SEND_BACK`, at most `REVIEW_MAX_ROUNDS` rounds). See [docs/REVIEW.md](docs/REVIEW.md). |
+| `HANDOVER` | `off` | `on`: lanes commit and run `done` but push nothing (a push from a lane fails); Parallel pushes the work once its review approves it. Turns on `REVIEW`, `MERGE_QUEUE` and `MERGE_LAND=push`. See [docs/REVIEW.md](docs/REVIEW.md#hand-over-review-before-anything-is-pushed). |
+| `REVIEW_RETRIES`, `REVIEW_RETRY_WAIT` | `1`, `60` | How often, and after how many seconds, a review that could not run is tried again. |
 | `MERGE_QUEUE`, `MERGE_TARGET`, `MERGE_TEST`, `MERGE_LAND` | `off`, `main`/`master`, empty, `local` | Land approved (or, without `REVIEW`, finished) branches in order: rebased onto the target in a worktree of its own, tested with `MERGE_TEST`, then fast-forwarded locally or pushed (`push`, never forced). `LAND_GATE` (on) holds a lane's `--after-done` launch until its work landed. See [docs/REVIEW.md](docs/REVIEW.md). |
 | `CONFLICT_RADAR` | `on` | The relay notes files two lanes have both changed, every `CONFLICT_EVERY` (6) polls, and shows them in `status`, the wall and `relay.log`; with `WAKE_CMD`, a new pair is a `CONFLICT` event (`CONFLICT_WAKE`, on). `off`: it never looks. See [docs/RELAY.md](docs/RELAY.md#the-conflict-radar). |
 | `CONFLICT_BASE` | empty | The ref lanes are measured against. Empty: `main` or `master`, or `origin/HEAD` when that is newer. |
@@ -470,6 +472,13 @@ This checks review and the merge queue with a stub reviewer: approve, land and r
 and reviewed again; a rebased landing; a rebase conflict and a failing `MERGE_TEST` that do not land; `MERGE_LAND=push`
 to a bare remote; and `REVIEW_BY=lane` through the relay, with the author's `--after-done` launch held until the
 verdict.
+
+```
+bash tests/handover-smoke.sh
+```
+
+This checks `HANDOVER=on`: a lane's own push fails while its fetch works; approved work is pushed; refused, untested and
+unreviewed work is not, and joins the lane's next review; and a review with no verdict is tried once more.
 
 ```
 bash tests/claims-smoke.sh
