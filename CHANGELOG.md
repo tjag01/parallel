@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.61 (23 Dec 2026)
+## 0.2.64 (23 Dec 2026)
 
 A queued launch can be taken back, and an update that waits says why. A launch someone had moved out of the inbox by hand
 looked lost, and a hung GitHub check held an update back for 45 minutes with only a log line to show for it.
@@ -13,8 +13,118 @@ looked lost, and a hung GitHub check held an update back for 45 minutes with onl
 - **Moved by hand:** the relay logs `GONE` for a held file that left the inbox another way, also during its restart.
 - **Waiting updates:** with `AUTO_UPDATE=pull`, `status`, `update` and the dash say which version waits, how long and why.
   `doctor` warns when a GitHub check failed or the wait passes an hour.
-- **Time limits on Parallel's own GitHub checks:** Linux 45 minutes, macOS 50, Windows 20, and less for the setup steps.
+- **Time limits on Parallel's own GitHub checks:** Linux 45 minutes, macOS 55, Windows 20, and less for the setup steps.
+- `cc-parallel bottleneck` counts a launch taken back as waiting until then.
 - Tests: `tests/withdraw-smoke.sh` (29 checks), and ten more in `tests/update-smoke.sh`.
+
+## 0.2.62 (23 Dec 2026)
+
+Lanes no longer open your sign-ins and private keys by accident. Every Claude Code lane and every headless round
+(reviews, plans) gets `Read` deny rules for the usual secret files, with nothing to set up. See
+[docs/GUARDRAILS.md](docs/GUARDRAILS.md#secret-files).
+
+- **On by default, for existing setups too**, from each lane's next launch. `SECRET_FILES_EXTRA` adds your own paths,
+  `SECRET_FILES` replaces the list, and `SECRET_FILES=""` turns the rules off. `init` writes an example.
+- **Private SSH keys are covered whatever they are called**; `config`, `known_hosts` and `*.pub` stay readable.
+- The rules are merged with `permissions` you already set in `LAUNCH_SETTINGS_EXTRA`, without repeating any.
+- **`doctor` warns** when there are no rules, when some do not reach the lanes, when a running lane started without
+  them, and when a lane runs an agent that does not read them.
+- **The limit:** this prevents accidental reads (the Read tool, `cat`, `head`). A script a lane runs can still open the
+  files. The docs describe Claude Code's strict sandbox, which stops that too, and what it breaks.
+- Tests: `tests/secrets-smoke.sh`, on Linux and macOS.
+
+## 0.2.61 (23 Dec 2026)
+
+A laptop that is plugged in no longer stops your lanes when its lid closes. It helps only
+while it is plugged in: on battery it sleeps as before. See [docs/AWAKE.md](docs/AWAKE.md).
+
+- **`KEEP_AWAKE`** (off by default): `work` keeps the machine from sleeping while a lane works or something waits to go,
+  and for `KEEP_AWAKE_GRACE` (900) seconds after; `on` does so whenever it is plugged in. Unplugged, it sleeps as
+  usual, unless `KEEP_AWAKE_BATTERY` names a charge to go down to.
+- Closing the lid while kept awake locks the screen, as going to sleep would have (`KEEP_AWAKE_LOCK`). Choosing Suspend
+  yourself still works.
+- `status`, `doctor` and the log say whether the machine is kept awake and why; `doctor` also says when a restart
+  would leave Parallel down (`cc-parallel autostart install --linger`).
+- Tests: `tests/awake-smoke.sh` (29 checks), in CI on Linux and macOS.
+
+## 0.2.60 (23 Dec 2026)
+
+From the CloudOS lanes' notes of 23 December.
+
+- **A task's code skips "Sprint".** `# Sprint Q1129 ROSTER` is now `Q1129`, not `Sprint`; the same for `Task`,
+  `Grounding` and `Ground` when the next word has a digit. `# Task 3` is `Task-3`. In CloudOS's record 76 of 201 tasks
+  were called "Sprint", so they shared one lesson limit and one history.
+- **The lesson limit is each task's own.** Only lessons since the lane's launch count towards `LESSONS_PER_TASK`.
+- `cc-parallel lesson --help` prints the usage instead of recording "--help" as a lesson. An unknown option is refused; a
+  lesson that starts with `-` goes after `--`. The same for `lessons add`.
+- **Memory.** With more than four lanes on this machine, `init` sets `HOLD_MIN_FREE_MB` to a quarter of its RAM, and
+  `doctor` warns when it is not set. New kind `memory` in **Needs you** and in `NTFY_EVENTS`' default: swap is 90% full
+  and under an eighth of the RAM is available (Linux and WSL), sent at most once in 12 hours.
+- **The real model.** A task's line in `sprints.log` ends with the model id its answers name (`claude-opus-5-6`).
+- `status` says which running lanes have an older Claude Code than the one installed. A lane's next launch is a new
+  process, so it gets the new version then; nothing restarts a lane.
+- Resuming or launching a lane on another machine waits up to three seconds for a session it has just made there to reach its shell.
+
+## 0.2.59 (23 Dec 2026)
+
+Lanes that follow capacity (docs/CAPACITY.md). Off by default: set `SCALE=watch` to see what it would do, `SCALE=on` to
+let it.
+
+- **Lanes are added** when a task of the shared queue has no free lane and a machine has the memory, load and disk for
+  one more. Free memory is promised to one lane at a time, across every cc-parallel session on the computer.
+- **Idle lanes are parked** once their work has landed: the session ends and the window closes. The worktree, branch
+  and build cache always stay. Unlanded commits, changed files, a review, a STOP or a build still running keep a lane.
+- **Other machines.** `MACHINES` names computers reached over SSH. Each task goes to the one with the most room, or to
+  the one its `**Machine:**` line or tags name. One that is asleep, on battery or only just back gets no lane.
+- `cc-parallel scale` shows the readings, the extra lanes and why each stays; `add`, `park` and `pick` work by hand.
+- **Changed for remote lanes:** this machine's memory, load and temperature thresholds no longer hold launches on lanes
+  that run on another machine. `HOLD_FILE` and `cc-parallel hold` still hold every launch.
+- Tests: `tests/scale-smoke.sh`.
+
+## 0.2.58 (23 Dec 2026)
+
+Pacing to your Claude limits (`PACE="on"`, off by default): near the 5-hour or weekly limit the relay holds the less
+important launches, so the important ones keep going, and starts the held ones by itself once there is room again. See
+[docs/PACING.md](docs/PACING.md).
+
+- **A task's priority** is a `**Priority:** high|normal|low` line in its first 12 lines, or comes from its tags
+  (`PRIORITY_TAGS="docs=low security=high"`). Neither: normal.
+- Low-priority launches wait from 75% used and normal ones from 90%, only while the use so far would run out before the
+  reset. Everything waits at 100% (`PACE_LOW`, `PACE_NORMAL`, `PACE_HIGH`).
+- **The numbers are Claude Code's own**, from the data it gives a status line. No credential is read. Your own status
+  line still shows. A lane reports from its next launch on.
+- A low launch with a more important one queued behind it on its lane goes, so it never blocks it.
+- `cc-parallel pace` shows the limits and each waiting launch; `pace lift` holds nothing until the reset. `status`,
+  `doctor` and the dash show the limits too. A paced launch is not counted as "Needs you" and sends no notification.
+- The shared task queue keeps a paced task in line for any lane; `cc-parallel tasks let CODE` sends it anyway.
+- Running sessions are never stopped. The model is never changed, so `MODEL_FLOOR` holds as before.
+
+## 0.2.57 (23 Dec 2026)
+
+`cc-parallel bottleneck` shows what slows the lanes ([docs/BOTTLENECK.md](docs/BOTTLENECK.md)).
+
+- For each lane and overall: how much time was work, tests, builds and landing, and how much was waiting, for a task,
+  an answer, memory, review, another lane's files, a pause or a usage limit. The biggest wait comes first, with what
+  shortens it, then how many lanes were busy at once and the longest single waits.
+- It answers for the past too: it reads `relay.log`, `sprints.log` and the lanes' transcripts as they are, so nothing
+  has to be switched on first. `--days N`, `--lane L`, `--md`, and `--json` for other programs.
+- Time with the machine asleep or the relay off is set apart and left out of every share.
+- Read-only, off the relay's path, and needs python3.
+
+## 0.2.56 (23 Dec 2026)
+
+Batch landing. The merge queue ran the whole of `MERGE_TEST` once per branch, so with many lanes the tests set the pace.
+
+- **`MERGE_BATCH=N`** (default 1, one by one as before) rebases up to N waiting branches onto each other, tests them
+  once and lands them together, in one push.
+- **A failing batch is split**, by a binary search. The branches before the bad one land at once, the bad one goes back
+  to its lane, and the rest are batched again without it.
+- **No blame for others' work.** A branch that conflicts with another one of its batch waits for its own turn and goes
+  back only if it conflicts with the target itself.
+- **Also without batches:** nothing is tested while the target is checked out with work going on (the tests used to run,
+  and again on every later try); the reason the queue waits is logged once, not on every try; a branch taken off the
+  queue during its test no longer lands; and one whose changes are all on the target already no longer raises the version.
+- `status`, `merge` and `doctor` show the batch size. New test: `tests/batch-smoke.sh`.
 
 ## 0.2.55 (23 Dec 2026)
 

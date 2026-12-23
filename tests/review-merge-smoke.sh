@@ -66,6 +66,7 @@ check "a done with commits ahead of main is queued for review" grep -q "REVIEW B
 check "the review gate holds lane B meanwhile" grep -q '^review B-' "$ST/B.gate"
 check "the round runs and approves" wait_for '[ "$(state B "$B")" = approve ]'
 check "the round runs opus, may write only its verdict" bash -c "grep -qx opus '$HOME/review-args' && grep -q 'Edit(//.*/verdict.md)' '$HOME/review-args'"
+check "the round gets the secret file rules" grep -q '"deny":\[.*"Read(~/.aws/\*\*)"' "$HOME/review-args"
 check "it may read the lane's commits, also as git -C" grep -q "Bash(git -C $B show \*)" "$HOME/review-args"
 check "the prompt names the task file" grep -q "Downloads/T1.md (read it whole first)" "$S/reviews/B-$(G -C "$B" rev-parse --short=12 HEAD)/prompt.txt"
 check "an approved branch joins the merge queue" grep -q " B $(G -C "$B" rev-parse HEAD) T1 B-" "$S/merge/queue"

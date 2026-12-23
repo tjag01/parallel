@@ -7,8 +7,8 @@ the loop:
   them first: a headless Claude Code round (`REVIEW_BY=round`, the default) or another free lane
   (`REVIEW_BY=lane`). A "changes" verdict goes back to the lane that wrote the code, which fixes it and runs `done`
   again; that starts the next round.
-- **`MERGE_QUEUE=on`**: approved work (or, with `REVIEW` off, any finished work) lands on `MERGE_TARGET` one branch at
-  a time, in the order it finished. Each branch is rebased onto the target in a worktree of the queue's own, tested
+- **`MERGE_QUEUE=on`**: approved work (or, with `REVIEW` off, any finished work) lands on `MERGE_TARGET` in the
+  order it finished, one branch at a time or several together (`MERGE_BATCH`). Each branch is rebased onto the target in a worktree of the queue's own, tested
   with `MERGE_TEST`, and only then fast-forwarded in. A conflict or a failing test goes back to the lane.
 
 Both are off by default. Neither touches a lane's worktree or branch: the review only reads, and the queue works in
@@ -129,10 +129,37 @@ move such checks into `MERGE_TEST`, or run them after the landing.
    - `MERGE_LAND=push` fetches `MERGE_REMOTE` first and pushes the result to its target branch. A push is never forced:
      a rejected push is retried on a later run (five tries in all).
 
-One branch at a time, so the second branch is rebased onto, and tested with, the first one's landing. A branch that
+The second branch is rebased onto, and tested with, the first one's landing. While the target cannot be moved (checked
+out with work going on), nothing is tested either. A branch that
 conflicts or fails its tests is taken off the queue, and with `MERGE_SEND_BACK=on` goes back to its lane (still on that
 task) as `<code>_MERGE_<time>.md` with the end of the queue's log. The next `done` puts it through review and the queue
 again. Every run's log is in `$STATE_DIR/merge/runs/`.
+
+### Several at once (`MERGE_BATCH`)
+
+With one full test run per branch, a slow `MERGE_TEST` decides how much work lands in a day. `MERGE_BATCH=8` lets the
+runner take up to eight waiting branches together. It never waits for a batch to fill: it takes what is queued, which
+is whatever finished while the last batch was tested.
+
+```
+queue: T1 T2 T3 T4 → stacked on main: main─T1─T2─T3─T4 → MERGE_TEST once at T4
+  passes → all four land in one move (one push)
+  fails  → MERGE_TEST at T2: passes → MERGE_TEST at T3: fails → T3 is the one
+             → T1 and T2 land now; T3 goes back to its lane; T4 is stacked again without T3
+```
+
+- **Finding the bad one** takes about log2 of the batch more test runs (three for eight branches), not one per branch.
+  The branches before it land first, so it is judged, as without batches, on top of what is really on the target.
+- **Conflicts.** A branch that conflicts with another one of the batch is left out and keeps its place in the queue. It
+  is sent back only if it conflicts with the target itself, so never over work that did not land.
+- **What is tested** is the batch as a whole. When it passes, the commits between its branches were not tested one by
+  one: a branch that fails alone but is fixed by a later one of the same batch lands with it.
+- **The record** is the same: every branch has its own line in `$STATE_DIR/merge/log`, its own `MERGED` or
+  `MERGE_FAILED` event, its own log, and with `MERGE_BUMP` its own version. A landed line ends in `in a batch of 3 (T1, T2, T3)`.
+- A machine hold (`HOLD_FILE`, pressure) is also looked at between the test runs of a split: what has passed lands, the
+  rest waits. `merge remove` during a test keeps that branch from landing.
+
+Start with 4 or so. If many batches fail, each split costs extra runs, and a smaller batch is faster.
 
 **The conflict radar** sees the landing: once a branch lands, the relay rescans overlaps right away, and `relay.log`
 names every other lane that is changing files that just landed ("they should rebase onto main"), with the files.
@@ -167,7 +194,8 @@ then reach you through the wake instead.
 | `MERGE_QUEUE` | `off` | Land finished work in order: rebase, test, fast-forward. |
 | `MERGE_TARGET` | empty | The branch it lands on; empty: `main` or `master`. |
 | `MERGE_TEST` | empty | Run before landing; empty lands untested (`doctor` warns). |
-| `MERGE_TIMEOUT` | `1800` | `MERGE_TEST` is stopped after this. |
+| `MERGE_BATCH` | `1` | How many waiting branches are tested together and landed at once; a failing batch is split. |
+| `MERGE_TIMEOUT` | `1800` | `MERGE_TEST` is stopped after this, each time it runs. |
 | `MERGE_LAND` | `local` | `local` (move the branch in `REPO`) or `push` (to `MERGE_REMOTE`). |
 | `MERGE_REMOTE` | `origin` | The remote for `MERGE_LAND=push`. |
 | `MERGE_SEND_BACK` | `on` | Send a conflict or failed test back to the lane. |

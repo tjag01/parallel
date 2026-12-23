@@ -136,7 +136,8 @@ the machine's own readings, so a launch never piles onto a laptop that is short 
 | `HOLD_MIN_FREE_GB` | the lanes' disk has under this many GB free | `df` on the first lane | the same |
 | `HOLD_MAX_TEMP_C` | the hottest sensor reads over this many °C | `/sys/class/thermal/thermal_zone*/temp` | nothing (needs root): ignored |
 
-- Each threshold is off while empty, and all are off by default. A starting point:
+- Each threshold is off while empty, and all are off by default, except that `init` sets `HOLD_MIN_FREE_MB` to a quarter
+  of the RAM for more than four lanes. `doctor` warns when so many lanes run here without it. A starting point:
   `HOLD_MIN_FREE_MB=4096`, `HOLD_MAX_LOAD=1.5`, `HOLD_MAX_TEMP_C=90`.
 - A reading this machine does not have (temperature on macOS, and usually in WSL) is skipped, never held on: the
   `START relay` log is followed by a `MACHINE checks:` line that names what is ignored, and `doctor` warns for it.
