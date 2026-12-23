@@ -13,6 +13,7 @@ TMUX_TMPDIR="$(mktemp -d "${T%/}/ccprm.XXXX")"
 export HOME="$WORK/home" TMUX_TMPDIR XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"
 mkdir -p "$HOME/Downloads" "$WORK/bin" "$WORK/stub"
 unset TMUX
+export GIT_ALLOW_PROTOCOL=file; cd "$WORK" || exit 1   # it pushes: only ever to local paths, never from your clone
 pass=0; fail=0
 ok() { echo "ok   $*"; pass=$((pass + 1)); }
 no() { echo "FAIL $*"; fail=$((fail + 1)); }
@@ -46,7 +47,7 @@ printf '#!/bin/sh\n! grep -rqs BROKEN --include=*.txt .\n' >"$R/check.sh"; print
 G -C "$R" add -A && G -C "$R" commit -q -m init
 "$CCP" init --repo "$R" --lanes 3 >/dev/null
 C="$XDG_CONFIG_HOME/cc-parallel/config"
-printf 'POLL=1\nCLAUDE_BIN=%q\nREVIEW=on\nMERGE_QUEUE=on\nMERGE_TEST="sh check.sh"\nMODEL_FLOOR=opus\n' "$WORK/bin/claude" >>"$C"
+printf 'POLL=1\nCLAUDE_BIN=%q\nREVIEW=on\nMERGE_QUEUE=on\nMERGE_TEST="sh check.sh"\nMODEL_FLOOR=opus\nREVIEW_RETRIES=0\n' "$WORK/bin/claude" >>"$C"
 S="$XDG_STATE_HOME/cc-parallel"; ST="$S/status"; LOG="$S/relay/log/relay.log"; mkdir -p "$ST"
 B="$R-lanes/b"; CL="$R-lanes/c"
 task() { printf '%s %s opus task -\n' "$(date +%s)" "$2" >"$ST/$1.sprint"; printf '%s.md\n' "$2" >"$ST/$1.file"; printf '# %s · a task\n' "$2" >"$HOME/Downloads/$2.md"; }   # LANE CODE: as launch records it

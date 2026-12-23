@@ -33,7 +33,7 @@ All in its first 12 lines, next to `**Tags:**`; all optional:
 |---|---|
 | `Files` | What it will change, as for claims ([CONFLICTS.md](CONFLICTS.md)). The task waits while another lane's open task claims any of them, or another lane has changed one and that change is not on the base yet. This holds with `CLAIMS` off too. Without the line nothing keeps it off other lanes' files, and `add` says so. |
 | `After` | Codes of tasks that must have landed first. `--after T41,T42` on `add` overrides it. |
-| `Priority` | `high`, `normal` (the default) or `low`. Higher goes first; within one priority, the oldest. |
+| `Priority` | `high`, `normal` (the default) or `low`. Higher goes first; within one priority, the oldest. Without the line, `PRIORITY_TAGS` may give one ([PACING.md](PACING.md)). |
 | `Lanes` | Only these lanes may take it (among `TASK_LANES`). `--lanes E,F` overrides it. |
 
 `--model` and `--mode` name a model and mode; otherwise the model is picked as for `cc-parallel queue` (tags,

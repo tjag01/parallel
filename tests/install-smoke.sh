@@ -101,6 +101,9 @@ check "init --yes sets up without asking" test "$rc" = 0
 check "it checks the tools first" grep -q "tmux .*ok" <<<"$out"
 check "it makes the lanes asked for" test "$(git -C "$R1" worktree list | wc -l)" -eq 3
 check "it writes the model floor into the config" grep -qx 'MODEL_FLOOR="opus" .*' "$C1"
+check "with few lanes the memory guard stays a comment" grep -q '^# HOLD_MIN_FREE_MB=[0-9]' "$C1"
+R6="$WORK/r6"; mkrepo "$R6"; CC_PARALLEL_CONF="$WORK/c6/config" "$CCP" init --yes --repo "$R6" --lanes 5 </dev/null >/dev/null 2>&1
+check "with five it is set, from this machine's RAM" grep -Eq '^HOLD_MIN_FREE_MB=[1-9][0-9]+ ' "$WORK/c6/config"
 check "with --yes it starts no demo" test ! -e "$HOME/Downloads/parallel-demo.md"
 check "doctor reads the config it wrote" bash -c "CC_PARALLEL_CONF='$C1' '$CCP' doctor 2>&1 | grep -q 'MODEL_FLOOR\|lane A\|ok'"
 
