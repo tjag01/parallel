@@ -289,6 +289,12 @@ cc-parallel hold "migrating the database"     # cc-parallel release
 cc-parallel pause C "reviewing its branch"     # cc-parallel resume C
 ```
 
+Take a queued launch back before it is sent, with a line in the log ([docs/RELAY.md](docs/RELAY.md#taking-one-back)):
+
+```
+cc-parallel withdraw C "rewriting the task"
+```
+
 Let any free lane take the next task: name the lanes in `TASK_LANES`, then add tasks without a lane
 ([docs/TASKS.md](docs/TASKS.md)):
 
