@@ -1,6 +1,6 @@
 # Fewer prompts, leaner lanes: auto mode and skills
 
-Two ways to make lanes need you less often, without any new code in cc-parallel. Both are set through things Parallel
+Two ways to make lanes need you less often, and the [secret file rules](#secret-files) every lane gets. The two are set through things Parallel
 already passes to every launch: `CLAUDE_FLAGS` and `LAUNCH_SETTINGS_EXTRA` (members added to each lane's
 `--settings`). Checked against the Claude Code docs on 12 Dec 2026:
 [auto mode config](https://code.claude.com/docs/en/auto-mode-config),
@@ -54,6 +54,69 @@ Run `cc-parallel doctor` afterwards: it checks that the hooks' `--settings` is v
   [SUPERVISOR.md](SUPERVISOR.md); the STOP file and the wake work as before.
 - Prompts the classifier cannot clear (a `permissions.ask` rule, a block the lane cannot route around) still need you.
   `cc-parallel status` and the wall show the lane as `waiting`.
+
+## Secret files
+
+Every Claude Code lane, and every headless round Parallel starts (reviews, plan rounds), gets `permissions.deny` rules
+for the usual secret files. They are on by default and need no setup:
+
+- Parallel's own dash and ntfy tokens, the ntfy client's config;
+- sign-ins: GitHub CLI, git, netrc, Claude Code, Codex, Gemini, AWS, Azure, Google Cloud, Kubernetes, Docker, npm, PyPI, cargo;
+- private SSH keys: on this machine every file in `~/.ssh`, whatever its name, but `config`, `known_hosts`,
+  `authorized_keys`, `allowed_signers` and `*.pub`. A [lane on another machine](REMOTE.md) gets the usual key names and `*.pem` only;
+- GnuPG, `pass`, the desktop's saved passwords (GNOME, KDE, macOS), and the Android debugging key.
+
+```bash
+SECRET_FILES_EXTRA="~/.config/my-app/token ~/keys/**"   # add your own
+SECRET_FILES="~/.ssh/id_* ~/.aws/**"                    # or replace the whole list; SECRET_FILES="" turns the rules off
+```
+
+Paths are separated by spaces, `~/` is the home directory, `*` and `**` work as in `.gitignore`, and `?` stands for a
+space in a name. The rules are merged into any `permissions` you set in `LAUNCH_SETTINGS_EXTRA`, and a rule you already have there is not
+repeated. A lane gets a change at its next launch. `cc-parallel doctor` warns when there are no rules, when some do not
+reach the lanes, when a running lane started without them, and when a lane runs another agent (the rules are Claude
+Code's; Codex and Gemini lanes do not have them).
+
+A lane that must read or change one of these files cannot: say so in the task, or replace the list. Programs are not
+affected, so `git push`, `gh`, `aws` and `docker` go on using their own sign-ins.
+
+### What this does not stop
+
+**It prevents accidents. It is not a security boundary.** Tried with made-up files on Claude Code 2.1.357, also with
+permission prompts off:
+
+| A lane tries to open a listed file with | Rules (the default) | Rules and the strict sandbox |
+| --- | --- | --- |
+| the Read tool | blocked | blocked |
+| `cat`, `head` | blocked | blocked |
+| a script (`python3 -c "open(...)"`) | **reads it** | blocked |
+
+A search that does not name the file (`grep -r` from a folder above it) and environment variables are not covered by the
+rules either.
+
+### The strict sandbox: stronger, with a cost
+
+Claude Code can also run every shell command in an [operating-system sandbox](https://code.claude.com/docs/en/sandboxing),
+where the same rules hold for scripts too:
+
+```bash
+LAUNCH_SETTINGS_EXTRA='"sandbox":{"enabled":true,"allowUnsandboxedCommands":false,"failIfUnavailable":true}'
+```
+
+`allowUnsandboxedCommands: false` is what makes it strict: without it, a lane with prompts off can simply run the
+command again outside the sandbox. Linux and WSL2 need `bubblewrap` and `socat`. Parallel leaves it off, because much
+ordinary lane work fails in it or needs exceptions:
+
+- Docker and Podman, virtual machines, Android builds and phone tests, local test servers;
+- git over SSH: the sandbox hides `~/.ssh`, and making the key readable again gives up the protection;
+- writes outside the worktree: build caches, reports in `PROMPT_DIR`, Parallel's own state (`cc-parallel done`). Each
+  folder has to be allowed (`sandbox.filesystem.allowWrite`);
+- `excludedCommands` runs a command outside the sandbox with no protection at all, and does not match every way of writing it, such
+  as one chained after `cd`.
+
+It suits lanes that only edit and test code inside their worktree; try it on one before relying on it. Claude Code's
+documentation says even this is not a full security boundary. For work you do not trust, use a container or a
+virtual machine that never held the secrets.
 
 ## 2. Skills instead of long grounding prompts
 

@@ -103,6 +103,22 @@ CLAUDE_FLAGS=""                    # extra flags for every launch, e.g. "--dange
 REMOTE_CONTROL="off"               # on: connect each lane's session to Remote Control, named <SESSION>-<lane>, so the
                                    # lane can list and message a supervisor on another device (docs/SUPERVISOR.md, section 8)
 LAUNCH_SETTINGS_EXTRA=""           # JSON object members (no braces) put first in every launch's --settings, e.g. '"enabledPlugins":{"x@y":false}'
+# Secret files (docs/GUARDRAILS.md): Claude Code gets a Read deny rule for each, in every lane and every headless round.
+# Separated by spaces or newlines; ~/ is the home directory (a remote lane's own), * and ** as in .gitignore, ? for a
+# space. It stops accidental reads (the Read, Edit and Grep tools, cat, head); a script a lane runs can still open them.
+# While there is any rule, these are added: Parallel's own dash and ntfy token files and, for lanes on this machine,
+# every file in ~/.ssh by name but config, known_hosts, authorized_keys, allowed_signers and *.pub (keys have any name).
+SECRET_FILES="
+~/.config/cc-parallel*/dash.token ~/.config/cc-parallel*/ntfy* ~/.config/ntfy/client.yml
+~/.config/gh/hosts.yml ~/.git-credentials ~/.config/git/credentials ~/.netrc
+~/.claude/.credentials.json ~/.claude.json ~/.codex/auth.json ~/.gemini/oauth_creds.json
+~/.aws/** ~/.azure/** ~/.config/gcloud/**
+~/.kube/config ~/.docker/config.json ~/.npmrc ~/.pypirc ~/.cargo/credentials.toml
+~/.ssh/id_rsa ~/.ssh/id_ed25519 ~/.ssh/id_ecdsa ~/.ssh/id_ed25519_sk ~/.ssh/id_ecdsa_sk ~/.ssh/*.pem
+~/.gnupg/** ~/.password-store/** ~/.local/share/keyrings/** ~/.local/share/kwalletd/** ~/Library/Keychains/**
+~/.android/adbkey
+"                                  # your own list replaces this one; empty: no rules (doctor warns)
+SECRET_FILES_EXTRA=""              # more of them, beside the list above, e.g. "~/.config/my-app/token ~/keys/**"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/cc-parallel"
 CC_PROCS="claude [0-9]*.[0-9]*.[0-9]*"   # pane commands (globs) that mean "Claude Code is running in this lane". tmux on
                                    # macOS names a pane by its executable, and the native installer's is named by version
@@ -1005,6 +1021,8 @@ $memline
 # HOLD_MIN_FREE_GB=25              # free space on the lanes' disk, GB
 # A laptop: do not sleep, lid closed or not, while it is plugged in and lanes have work (docs/AWAKE.md):
 # KEEP_AWAKE="work"
+# Lanes may not open the usual secret files (sign-ins, private keys; SECRET_FILES). Add this project's own:
+# SECRET_FILES_EXTRA="~/.config/my-app/token ~/keys/**"
 EOF
     echo "wrote $CONF"
   fi
@@ -2713,13 +2731,49 @@ remote_control_warnings() { # what keeps Remote Control off whatever the flag sa
     echo "cc-parallel: warning: Remote Control will likely stay off in this lane: $w. The lane will then see only sessions on this machine." >&2
   done
 }
-launch_settings() { # [BIN]: the --settings every lane session gets: the status hooks, after LAUNCH_SETTINGS_EXTRA's members
+SECRET_RULES=()
+secret_rules() { # [remote] -> SECRET_RULES: one Read(path) deny rule per secret file. A Read rule covers the Edit and Write tools too
+  local all=() own=() p listed=$'\n'; SECRET_RULES=()
+  read -r -d '' -a all <<<"$SECRET_FILES $SECRET_FILES_EXTRA"   # no globbing: the patterns are Claude Code's to match
+  [ "${#all[@]}" -gt 0 ] || return 0
+  own=("$(dash_token_file)"); [ -z "$NTFY_TOKEN_FILE" ] || own+=("$NTFY_TOKEN_FILE")
+  if [ -z "${1:-}" ]; then   # names only: no key is opened. Another machine's keys are not this one's, so not for its lanes
+    for p in "$HOME"/.ssh/*; do
+      [ -f "$p" ] || continue
+      case "${p##*/}" in config|known_hosts*|authorized_keys*|allowed_signers|rc|*.pub) ;; *) own+=("$p") ;; esac
+    done
+  fi
+  for p in "${all[@]}" "${own[@]}"; do
+    case "$p" in "$HOME"/*) p="~${p#"$HOME"}" ;; //*) ;; /*) p="/$p" ;; esac   # in a rule, //path is absolute and /path is not
+    case "$listed" in *$'\n'"$p"$'\n'*) continue ;; esac
+    listed+="$p"$'\n'; SECRET_RULES+=("Read($p)")
+  done
+}
+secret_settings() { # [MEMBERS] [remote]: JSON members (no braces) with the secret file rules added to their permissions.deny
+  # One "permissions" member only: with two, Claude Code would keep the last and silently drop the other's rules.
+  local m="${1:-}" x j="" re_deny='"deny"[[:space:]]*:[[:space:]]*\[' re_perm='"permissions"[[:space:]]*:[[:space:]]*\{' at rest close
+  secret_rules "${2:-}"
+  for x in ${SECRET_RULES[@]+"${SECRET_RULES[@]}"}; do
+    x="${x//\\/\\\\}"; x="\"${x//\"/\\\"}\""
+    case "$m" in *"$x"*) ;; *) j+="${j:+,}$x" ;; esac   # a rule the config already has is not repeated
+  done
+  [ -n "$j" ] || { printf '%s' "$m"; return 0; }
+  # Inside a JSON string these keys' quotes are escaped, so a match is the key itself (hard_deny and soft_deny differ).
+  if [[ $m =~ $re_deny ]]; then at="${BASH_REMATCH[0]}"; close="]"
+  elif [[ $m =~ $re_perm ]]; then at="${BASH_REMATCH[0]}"; close="}"; j="\"deny\":[$j]"
+  else printf '"permissions":{"deny":[%s]}%s' "$j" "${m:+,$m}"; return 0; fi
+  rest="${m#*"$at"}"; x="${rest#"${rest%%[![:space:]]*}"}"
+  [ "${x:0:1}" = "$close" ] || j+=","
+  printf '%s%s%s%s' "${m%%"$at"*}" "$at" "$j" "$rest"
+}
+launch_settings() { # [BIN]: the --settings every lane session gets: LAUNCH_SETTINGS_EXTRA's members and the secret file rules, then the status hooks
   local q settings; q="$(printf '%q' "${1:-$SELF}")"
   q="${q//\\/\\\\}"; q="${q//\"/\\\"}"        # as a JSON string: a path with a space is quoted with a backslash
   settings=$(printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s hook started"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"PreToolUse":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"Notification":[{"hooks":[{"type":"command","command":"%s hook waiting"}]}],"Stop":[{"hooks":[{"type":"command","command":"%s hook idle"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"%s hook ended"}]}]}}' "$q" "$q" "$q" "$q" "$q" "$q")
   # PACE: a lane on this machine reports the account's usage through its status line (pace_export set these)
   [ -n "${1:-}" ] || [ -z "${CC_PARALLEL_PACE:-}" ] || settings="${settings%\}},\"statusLine\":{\"type\":\"command\",\"command\":\"$q statusline\"${CC_PARALLEL_LINE_EXTRA:-}}}"
-  [ -z "$LAUNCH_SETTINGS_EXTRA" ] || settings="{$LAUNCH_SETTINGS_EXTRA,${settings:1}"   # the config's members first
+  local extra; extra="$(secret_settings "$LAUNCH_SETTINGS_EXTRA" "${1:+remote}")"   # BIN: a remote lane's cc-parallel
+  [ -z "$extra" ] || settings="{$extra,${settings:1}"   # the config's members first
   printf '%s' "$settings"
 }
 
@@ -4380,7 +4434,7 @@ plan_new() { # GOAL file in PROMPT_DIR -> a planner round writes $PLANS/<code>/ 
   # Headless, and allowed nothing that would ask: it reads the repository and writes only into the plan's directory.
   # The prompt goes on stdin, named inside the command: run_timeout may run it in the background, where stdin is empty.
   # Edit(path) is the rule for every file-writing tool: Claude Code never matches a Write(path) rule, and refuses the write.
-  ( cd "$REPO" && run_timeout "$PLAN_TIMEOUT" bash -c '"$@" <"$0"' "$d/planner-prompt.txt" "$CLAUDE_BIN" -p --model "$PLAN_MODEL" \
+  ( cd "$REPO" && run_timeout "$PLAN_TIMEOUT" bash -c '"$@" <"$0"' "$d/planner-prompt.txt" "$CLAUDE_BIN" -p --model "$PLAN_MODEL" --settings "{$(secret_settings)}" \
       --permission-mode dontAsk --add-dir "$d" --allowedTools "Read,Grep,Glob,Edit(/$d/**)" >"$d/planner.log" 2>&1 )
   rc=$?; [ "$rc" = 0 ] || { echo "plan $code: the planner round failed (rc=$rc); its output is in $d/planner.log" >&2; return 1; }
   [ -f "$d/plan.md" ] || { echo "plan $code: the planner wrote no plan.md (see $d/planner.log)" >&2; return 1; }
@@ -4416,7 +4470,7 @@ plan_close() { # code: a headless closing round reads each sprint's report and w
   printf '%s\n' "$prompt" >"$d/close-prompt.txt"
   local dirs=() x; for l in $LANES; do is_remote "$l" && continue; x="$(lane_dir "$l")"; [ -d "$x" ] && [ "$x" != "$REPO" ] && dirs+=(--add-dir "$x"); done
   echo "plan $code: closing round ($PLAN_MODEL), writing only $d/${code}_REPORT.md"
-  ( cd "$REPO" && run_timeout "$PLAN_TIMEOUT" bash -c '"$@" <"$0"' "$d/close-prompt.txt" "$CLAUDE_BIN" -p --model "$PLAN_MODEL" \
+  ( cd "$REPO" && run_timeout "$PLAN_TIMEOUT" bash -c '"$@" <"$0"' "$d/close-prompt.txt" "$CLAUDE_BIN" -p --model "$PLAN_MODEL" --settings "{$(secret_settings)}" \
       --permission-mode dontAsk --add-dir "$d" --add-dir "$PROMPT_DIR" ${dirs[@]+"${dirs[@]}"} \
       --allowedTools "Read,Grep,Glob,Bash(git log *),Bash(git show *),Edit(/$d/${code}_REPORT.md)" >"$d/close.log" 2>&1 )
   rc=$?; [ "$rc" = 0 ] && [ -f "$d/${code}_REPORT.md" ] || { echo "plan $code: the closing round wrote no report (rc=$rc; see $d/close.log)" >&2; return 1; }
@@ -4994,6 +5048,26 @@ cmd_status() {
 # as status is: it changes no file, types into no window, starts and stops nothing, and prints no config value but
 # paths and names (never a command line, which may hold a token). Exit 1 when a check fails, 0 otherwise.
 # ---------------------------------------------------------------------------------------------------------------
+doctor_secrets() { # SETTINGS: do the lanes' settings keep Claude Code off the secret files? Names no file it finds
+  local l other="" missing=""; secret_rules
+  if [ "${#SECRET_RULES[@]}" = 0 ]; then
+    case "$LAUNCH_SETTINGS_EXTRA" in
+      *'"Read('*) d_ok "secret files: SECRET_FILES is empty; LAUNCH_SETTINGS_EXTRA has Read rules of its own" ;;
+      *) d_warn "secret files: no rules (SECRET_FILES is empty), so a lane may open your sign-ins and private keys by accident (docs/GUARDRAILS.md)" ;;
+    esac
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    missing="$(python3 -I -c 'import json,sys
+try: d = json.loads(sys.argv[1]).get("permissions", {}).get("deny", [])
+except Exception: sys.exit()   # not valid JSON: said above
+print(sum(r not in d for r in sys.argv[2:]) or "")' "$1" "${SECRET_RULES[@]}" 2>/dev/null)"
+  fi
+  if [ -n "$missing" ]; then d_warn "secret files: $missing of ${#SECRET_RULES[@]} rules do not reach the lanes (does LAUNCH_SETTINGS_EXTRA name \"permissions\" or \"deny\" twice?)"
+  else d_ok "secret files: ${#SECRET_RULES[@]} rules keep Claude Code from opening sign-ins and private keys (accidents, not scripts: docs/GUARDRAILS.md)"; fi
+  for l in $LANES; do [ "$(lane_agent "$l")" = claude ] || other="$other $l"; done
+  [ -z "$other" ] || d_warn "secret files: the rules are Claude Code's; these lanes run another agent without them:$other"
+}
 cmd_doctor() {
   local nok=0 nwarn=0 nfail=0 now_s; now_s="$(date +%s)"
   d_ok() { echo "ok    $*"; nok=$((nok + 1)); }
@@ -5091,8 +5165,9 @@ cmd_doctor() {
   if command -v python3 >/dev/null 2>&1; then
     python3 -c 'import json,sys; json.loads(sys.argv[1])' "$js" 2>/dev/null && d_ok "the hooks' --settings is valid JSON" || d_fail "the hooks' --settings is not valid JSON (check LAUNCH_SETTINGS_EXTRA)"
   fi
+  doctor_secrets "$js"
   [ -x "$SELF" ] && d_ok "the hook command $SELF is executable" || d_fail "the hook command $SELF is not executable"
-  local procs pp args hp st ts hooked=0
+  local procs pp args hp st ts hooked=0 sr unruled=""; secret_rules
   procs="$(ps -A -ww -o pid= -o ppid= -o args= 2>/dev/null)"
   for l in $LANES; do
     is_remote "$l" && continue
@@ -5108,6 +5183,7 @@ cmd_doctor() {
     fi
     hp="$(sed -n 's/.*"command":"\(.*\) hook working".*/\1/p' <<<"$args" | head -n 1)"; hp="${hp%%\"*}"; hp="${hp//\\/}"
     hooked=$((hooked + 1))
+    for sr in ${SECRET_RULES[@]+"${SECRET_RULES[@]}"}; do [[ $args == *"$sr"* ]] || { unruled="$unruled $l"; break; }; done
     if [ ! -x "$hp" ]; then d_fail "lane $l's hooks run $hp, which is gone or not executable: its state will not update (relaunch or restore the lane)"
     elif [ "$(abs_path "$hp")" != "$SELF" ]; then d_warn "lane $l's hooks run $hp, not this cc-parallel ($SELF)"
     fi
@@ -5119,6 +5195,7 @@ cmd_doctor() {
     elif [ "$st" = ended ] || [ "$st" = "-" ]; then d_warn "lane $l runs Claude Code but its state is '$st': its hooks may not be firing"; fi
   done
   [ "$hooked" -gt 0 ] && d_ok "$hooked lane(s) run Claude Code with cc-parallel's hooks"
+  [ -z "$unruled" ] || d_warn "running without some of the secret file rules (started before them):$unruled. Each gets them at its next launch"
 
   # Remote lanes (docs/REMOTE.md): each host and each lane's directory there. Read-only: nothing is installed.
   local rh out rr rsha lsha sshe; sshe="$(mktemp "${TMPDIR:-/tmp}/ccp-doctor-ssh.XXXXXX")"
@@ -6423,7 +6500,7 @@ review_round() { # REVIEW-DIR: a headless Claude Code round writes verdict.md (i
   blog "REVIEW $(kv "$r/info" lane): $(kv "$r/info" code) round started ($m)"
   # As plan close: headless, allowed nothing that would ask. The prompt goes on stdin, named inside the command.
   # Edit(path), not Write(path), is what lets the Write tool make this one file (see plan new).
-  ( cd "$d" && run_timeout "$REVIEW_TIMEOUT" bash -c '"$@" <"$0"' "$r/prompt.txt" "$CLAUDE_BIN" -p --model "$m" \
+  ( cd "$d" && run_timeout "$REVIEW_TIMEOUT" bash -c '"$@" <"$0"' "$r/prompt.txt" "$CLAUDE_BIN" -p --model "$m" --settings "{$(secret_settings)}" \
       --permission-mode dontAsk --add-dir "$r" --add-dir "$PROMPT_DIR" \
       --allowedTools "Read,Grep,Glob,Bash(git log *),Bash(git show *),Bash(git diff *),Bash(git -C $d log *),Bash(git -C $d show *),Bash(git -C $d diff *),Edit(/$r/verdict.md)" >"$r/round.log" 2>&1 )
   rc=$?
