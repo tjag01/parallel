@@ -2,6 +2,21 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.61 (23 Dec 2026)
+
+Parallel drafts the next tasks when the shared queue runs low, so lanes don't sit idle for want of one. Off by default.
+See [docs/TASKS.md](docs/TASKS.md#drafting-the-next-tasks).
+
+- **`TASK_DRAFT=you`**: a headless round reads the files in `TASK_DRAFT_FROM` (your roadmap) and the newest code, and
+  drafts at most `TASK_DRAFT_MAX` tasks. They wait for your yes: `cc-parallel tasks drafts`, `accept`, `drop`.
+  **`auto`** puts them straight into the queue.
+- **Checked first.** A draft without its files, or one that waits for a task nobody has, is refused and kept with why.
+- **Bounded.** No round while drafts wait, within an hour of the last, under a hold, or after three failures in a row.
+  When nothing is left to draft it says so once, and waits until the roadmap changes.
+- **Fixed:** claims, the queue and `plan check` missed an overlap on a file that doesn't exist yet (`src/new.c` and
+  `src/*`) when they ran inside the repository.
+- Tests: `tests/draft-smoke.sh` (34 checks, with a stub claude), on Linux and macOS.
+
 ## 0.2.55 (23 Dec 2026)
 
 Review before landing. Lanes that push to the shared branch themselves are reviewed only afterwards; now they can hand

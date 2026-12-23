@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.55"
+VERSION="0.2.61"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -273,6 +273,14 @@ TASK_LANES=""                      # the lanes that take shared tasks (cc-parall
                                    # A lane not named here is never given one
 TASK_LOW=1                         # the wake gets a TASKS_LOW event when this many or fewer tasks wait, or a lane is free and none
                                    # of them can start (once, until that is over). Empty: never
+TASK_DRAFT="off"                   # you | auto: when the queue runs low (TASK_LOW), a headless round (PLAN_MODEL) reads
+                                   # TASK_DRAFT_FROM and the code and drafts the next tasks. you: they wait for your yes
+                                   # (cc-parallel tasks drafts); auto: they join the queue at once
+TASK_DRAFT_FROM=""                 # the files that say what comes next, space separated: a path in the repository (read as it is
+                                   # on the base), e.g. "docs/ROADMAP.md", or an absolute one
+TASK_DRAFT_MAX=3                   # tasks per round; no round starts while drafts wait for a yes, or this many wait for a lane
+TASK_DRAFT_GAP=3600                # at least this many seconds from one round to the next
+TASK_DRAFT_CODE="AUTO"             # drafted tasks are named AUTO1, AUTO2, ...
 # GitHub issues as tasks (docs/ISSUES.md). Off by default. Needs gh (signed in) and python3.
 ISSUES="off"                       # on: open issues labelled ISSUES_LABEL become task files (GH<n>.md) queued for a free lane
 ISSUES_REPO=""                     # owner/name; empty: REPO's origin, when it is on GitHub
@@ -2784,8 +2792,9 @@ plan_lines() { # plan.md -> its lane lines, one per row: lane file model mode to
 }
 glob_prefix() { local g="$1"; g="${g%%[\*\?\[]*}"; printf '%s' "${g#./}"; }   # the literal start of a glob
 globs_overlap() { # "a,b" "c,d" -> 0 when any two may name the same file (by literal prefix: errs towards overlap)
-  local x y px py; local IFS=,
-  for x in $1; do for y in $2; do
+  local x y px py; local -a a b   # split by read, which leaves the globs alone: a bare $1 would become the files that exist where this runs
+  IFS=, read -r -a a <<<"$1"; IFS=, read -r -a b <<<"$2"
+  for x in ${a[@]+"${a[@]}"}; do for y in ${b[@]+"${b[@]}"}; do
     px="${x%%[\*\?\[]*}"; px="${px#./}"; py="${y%%[\*\?\[]*}"; py="${py#./}"   # as glob_prefix, without a fork: the queue asks often
     case "$px" in "$py"*) return 0 ;; esac; case "$py" in "$px"*) return 0 ;; esac
   done; done; return 1
@@ -3738,6 +3747,7 @@ cmd_doctor() {
   review_doctor
   claims_doctor
   tq_doctor
+  draft_doctor
   issues_doctor
   if [ -n "$ON_CHANGE" ]; then
     local oc; oc="$(cmd_name "$ON_CHANGE")"
@@ -4367,11 +4377,13 @@ ntfy_need() { # KIND LANE TEXT: a needs_list line as a notification, with the bu
   esac
 }
 ntfy_land() { # ON_CHANGE-EVENT LANE: a review or merge outcome, as it happens (land_event)
-  local k; case "$1" in review-changes|review-error) k=review ;; merge-conflict|merge-failed) k=merge ;; merged) k=merged ;; review-approve) k=approved ;; tasks-low) k=tasks ;; *) return 0 ;; esac
+  local k; case "$1" in review-changes|review-error) k=review ;; merge-conflict|merge-failed) k=merge ;; merged) k=merged ;; review-approve) k=approved ;; tasks-low|tasks-drafted|tasks-empty) k=tasks ;; *) return 0 ;; esac
   ntfy_on && ntfy_wants "$k" && command -v curl >/dev/null 2>&1 || return 0
   case "$1" in
     review-changes) ntfy_send review "Parallel: lane $2 review asks for changes" "Lane $2's review asked for changes. It goes back to the lane$(gate_holds "$2" && echo ", and its next task waits"): let the next task start if you'll take it as it is." default memo "ctl:ungate:$2:Let next task start" "view:Open dash" ;;
     tasks-low) ntfy_send tasks "Parallel: the task queue runs low" "$(first_line "$STATE_DIR/tasks/low"). Add more: cc-parallel tasks add FILE" default hourglass "view:Open dash" ;;
+    tasks-drafted) [ -z "$(draft_waiting)" ] || ntfy_send tasks "Parallel: new tasks need your yes" "Drafted: $(first_line "$STATE_DIR/tasks/draft/last"). Read them and answer: cc-parallel tasks drafts" default memo "view:Open dash" ;;
+    tasks-empty) ntfy_send tasks "Parallel: no next task to draft" "$(sed -n 2p "$STATE_DIR/tasks/draft/empty")" default hourglass "view:Open dash" ;;
     review-error) review_on && ntfy_wants reviews && [ "$(review_failing)" -ge 3 ] && return 0   # one "reviews" line tells the rest
       ntfy_send review "Parallel: lane $2 review failed" "The review of lane $2's work could not finish$(handover_on && echo ", so it was not pushed") (cc-parallel review)." high warning "ctl:ungate:$2:Let next task start" "view:Open dash" ;;
     merge-conflict) ntfy_send merge "Parallel: lane $2 conflicts" "Lane $2's work conflicts with the target; it did not land (cc-parallel merge)." high warning "view:Open dash" ;;
@@ -5608,6 +5620,7 @@ tq_low() { # WAITING FREE-LANES: tell the wake, ON_CHANGE and the phone, once un
   if [ -n "$2" ]; then why="no task for free lane(s)$2 ($1 waiting)"
   elif [[ $TASK_LOW =~ ^[0-9]+$ ]] && [ "$1" -le "$TASK_LOW" ]; then why="$1 task(s) left waiting"; fi
   if [ -z "$why" ] || ! [[ $TASK_LOW =~ ^[0-9]+$ ]]; then rm -f -- "$TQ/low"; return 0; fi
+  tq_draft_due "$why"
   [ -f "$TQ/low" ] && return 0
   printf '%s\n' "$why" >"$TQ/low"; blog "TASKS LOW: $why"; land_event TASKS_LOW "$TQ/low" - tasks-low
 }
@@ -5695,9 +5708,9 @@ tq_list() {
   for r in "$TQ"/rejected/*.task; do [ -f "$r" ] && tq_load "$r" && [ $(( now_s - ${T_sent:-0} )) -lt 86400 ] && echo "refused by the relay: $T_code ($T_file, lane $T_lane); fix it and add it again"; done
   return 0
 }
-cmd_tasks() { # tasks [add FILE... [--model M] [--mode MODE] [--after CODES] [--lanes LANES] | cancel CODE | let CODE | lanes | waiting]
+cmd_tasks() { # tasks [add FILE... [--model M] [--mode MODE] [--after CODES] [--lanes LANES] | cancel CODE | let CODE | lanes | waiting | draft | drafts | accept CODE...|all | drop CODE...|all]
   local a="${1:-list}"; shift || true
-  local u="usage: cc-parallel tasks [add FILE... [--model M] [--mode MODE] [--after CODES] [--lanes LANES] | cancel CODE | let CODE | lanes | waiting]"
+  local u="usage: cc-parallel tasks [add FILE... [--model M] [--mode MODE] [--after CODES] [--lanes LANES] | cancel CODE | let CODE | lanes | waiting | draft | drafts | accept CODE...|all | drop CODE...|all]"
   case "$a" in
     list) tq_list ;;
     add)
@@ -5723,6 +5736,9 @@ cmd_tasks() { # tasks [add FILE... [--model M] [--mode MODE] [--after CODES] [--
       local l; tq_on || die "tasks: the shared queue is off: TASK_LANES is empty (docs/TASKS.md)"
       for l in $(tq_lanes); do if tq_lane_ok "$l"; then echo "lane $l: free"; else echo "lane $l: $TQ_LWHY"; fi; done ;;
     waiting) tq_waiting ;;
+    draft) draft_round "$@" ;;
+    drafts) tq_drafts ;;
+    accept|drop) draft_answer "$a" "$@" ;;
     *) die "tasks: $u" ;;
   esac
 }
@@ -5737,6 +5753,7 @@ tq_status() { # status's line on the shared queue (read-only)
     k=$((k + 1)); run+=", $T_lane $T_code"
   done
   echo "tasks: shared queue for lanes $(tq_lanes): $n waiting ($rd ready, lacking only a lane), $k with a lane${run:+ (${run#, })} (cc-parallel tasks)"
+  n="$(draft_waiting | grep -c '')"; [ "$n" = 0 ] || echo "tasks: $n drafted, waiting for your yes (cc-parallel tasks drafts)"
 }
 tq_doctor() {
   tq_on || return 0
@@ -5744,6 +5761,235 @@ tq_doctor() {
   if [ "${TASK_LANES,,}" != all ]; then for l in ${TASK_LANES//,/ }; do is_lane "$l" || d_fail "TASK_LANES names $l, which is not a lane"; done; fi
   [ -z "$(tq_lanes)" ] || d_ok "the shared queue gives tasks to lanes $(tq_lanes) (TASK_LANES)"
   conflict_on || d_warn "the shared queue sees only what tasks declare (**Files:**), not what lanes have changed: CONFLICT_RADAR is off"
+}
+
+# --- drafting the next tasks (TASK_DRAFT) ----------------------------------------------------------------------
+# When the queue runs low the relay starts one detached `cc-parallel tasks draft`: a headless round, as `plan new`, that
+# reads the files in TASK_DRAFT_FROM and the code as it is on the base (in a worktree of its own, since $REPO's checkout
+# may be old) and writes at most TASK_DRAFT_MAX task files, nothing else. Each is checked before anyone sees it.
+#   $TQ/draft/wait/<code>.md     drafted, waiting for a yes (tasks accept | drop); dropped/, bad/ (with <code>.why)
+#   $TQ/draft/rounds/<time>/     one round: from/ (what it read), prompt.txt, round.log, NONE.md
+#   $TQ/draft/at, fails, empty   the last start; failures in a row; the sources' checksum when nothing was left, and why
+#   $TQ/draft/made               the code of each drafted task that joined the queue, one per line
+TQD="$TQ/draft"
+draft_on() { case "${TASK_DRAFT,,}" in you|auto) tq_on ;; *) return 1 ;; esac; }
+draft_max() { if [[ $TASK_DRAFT_MAX =~ ^[1-9][0-9]?$ ]]; then printf '%s' "$TASK_DRAFT_MAX"; else printf 3; fi; }
+draft_waiting() { # -> the codes of the drafts that wait for a yes, in the order they were drafted
+  local f n; for f in "$TQD"/wait/*.md; do [ -f "$f" ] || continue; f="${f##*/}"; f="${f%.md}"; n="${f##*[!0-9]}"; printf '%s %s\n' "${n:-0}" "$f"; done | sort -n | cut -d' ' -f2-
+}
+draft_unrun() { # -> how many drafted tasks are in line and not yet given to a lane
+  local c n=0; [ -f "$TQD/made" ] || { echo 0; return 0; }
+  while read -r c; do tq_find "$c" queue >/dev/null && n=$((n + 1)); done < <(tail -n 50 "$TQD/made"); echo "$n"
+}
+draft_num() { local v=""; [ -f "$1" ] && read -r v _ <"$1"; if [[ $v =~ ^[0-9]+$ ]]; then printf '%s' "$v"; else printf 0; fi; }
+tq_draft_due() { # WHY: the relay, while the queue is low: start a round unless one was started lately, or drafts still wait
+  draft_on || return 0
+  local gap=3600; [[ $TASK_DRAFT_GAP =~ ^[0-9]+$ ]] && gap="$TASK_DRAFT_GAP"
+  [ "$(draft_num "$TQD/fails")" -lt 3 ] || return 0   # said when the third failed; a round by hand that works starts it again
+  [ $(( $(date +%s) - $(draft_num "$TQD/at") )) -ge "$gap" ] || return 0
+  [ -z "$(draft_waiting)" ] && [ "$(draft_unrun)" -lt "$(draft_max)" ] || return 0
+  machine_hold && return 0
+  if declare -F pace_held >/dev/null && pace_held /dev/null; then return 0; fi   # what it drafts would only wait
+  mkdir -p "$TQD" && date +%s >"$TQD/at" || return 0
+  blog "TASKS DRAFT: a round starts ($1)"
+  detach "$SELF" tasks draft --auto
+}
+draft_known() { # -> the tasks a round must not draft again, one per line
+  local r l f lab
+  for r in "$TQ"/queue/*.task "$TQ"/sent/*.task; do
+    [ -f "$r" ] && tq_load "$r" || continue
+    echo "- $T_code (waits in the queue): $(first_line "$PROMPT_DIR/$T_file"); files: $(task_files "$PROMPT_DIR/$T_file")"
+  done
+  for l in $LANES; do
+    sprint_open "$l" || continue; sprint_outcome "$l"
+    lab=""; [ -f "$STATUS/$l.label" ] && lab="$(first_line "$STATUS/$l.label")"
+    case "$SP_OUT" in left) r="under way" ;; *) r="$SP_OUT" ;; esac
+    echo "- $SP_CODE (lane $l, $r): $lab"
+  done
+  [ -f "$STATUS/sprints.log" ] && tail -n 30 "$STATUS/sprints.log" | awk '{ print "- " $3 " (earlier; ended: " $6 ")" }'
+  while IFS= read -r f; do [ ! -f "$TQD/dropped/$f" ] || echo "- $(first_line "$TQD/dropped/$f") (drafted before and turned down)"; done < <(ls -t "$TQD/dropped" 2>/dev/null | head -n 30)
+  return 0
+}
+draft_next() { # -> the first number no task file, draft or finished task has used
+  local n=0 x p="$TASK_DRAFT_CODE"
+  while read -r x; do
+    x="${x##*/}"; x="${x%.md}"; x="${x#"$p"}"; [[ $x =~ ^[0-9]{1,8}$ ]] && [ "$((10#$x))" -gt "$n" ] && n="$((10#$x))"
+  done < <(printf '%s\n' "$PROMPT_DIR/$p"*.md "$TQD"/*/"$p"*.md; cat "$TQD/made" 2>/dev/null
+    [ -f "$STATUS/sprints.log" ] && awk '{ print $3 }' "$STATUS/sprints.log")
+  echo "$((n + 1))"
+}
+write_draft_prompt() { # the round's prompt template, once; edit it in $CONF_DIR/draft-prompt.txt
+  local f="$CONF_DIR/draft-prompt.txt"; [ -f "$f" ] && return 0
+  cat >"$f" <<'EOF'
+You draft the next tasks for coding agents that work side by side on this repository, each alone in its own worktree.
+Their queue is running low. What comes next is written in:
+{from}
+Read those whole, then the code and `git log` to see what is done already: the repository you are in is its newest
+version. Draft at most {max} tasks, the next ones in the order those files give, and only work they ask for. Do not
+invent goals. Leave out anything they mark as undecided or blocked, and anything a person has to decide or do
+(releases, money, accounts, credentials, legal text).
+
+Known already, so not to be drafted again:
+{known}
+
+Write each task to a file of its own in {dir}, named, in this order, {names}
+(fewer when fewer are ready), and write nothing anywhere else. Each file starts with these lines:
+
+# <CODE> · <short title>
+**Files:** <every file it may change, as globs relative to the repository, comma separated>
+**After:** <codes of the tasks that must land first, from the list above or from this round; no such line when none>
+**Priority:** normal
+
+<CODE> is the file's name without .md. A read-only task has "**Kind:** a read-only task" instead of the Files line.
+Then: the goal and scope; what is known, with file:line for every fact you rely on; what it may not touch; steps that
+each end in a commit; how to check that it is finished; and when to stop and ask instead of guessing. Give each task one
+design problem that one agent can finish in one sitting. Tasks that could run at the same time must not share files;
+when they must, put one behind the other with an After line.
+
+When nothing in those files is ready to be worked on, write no task; write {dir}/NONE.md, saying why in one line.
+Do not edit the repository, run builds, commit or push.
+EOF
+}
+draft_check() { # FILE CODES-OF-THIS-ROUND -> 0 when the drafted task can join the queue; else 1 and why on stdout
+  local f="$1" c x; c="${f##*/}"; c="${c%.md}"
+  [ -f "$f" ] && [ ! -L "$f" ] || { echo "not a plain file"; return 1; }
+  [ "$(wc -c <"$f")" -le 65536 ] || { echo "larger than 64 KB"; return 1; }
+  [ "$(task_code "$f")" = "$c" ] && [[ $(first_line "$f") == '#'* ]] || { echo "its heading does not start with its code"; return 1; }
+  [ ! -e "$PROMPT_DIR/$c.md" ] || { echo "$PROMPT_DIR/$c.md exists already"; return 1; }
+  if [ -z "$(task_files "$f")" ] && ! head -n 12 -- "$f" | grep -i '^\*\*Kind:\*\* a read-only' >/dev/null; then echo "no **Files:** line"; return 1; fi
+  for x in $(task_line after "$f"); do
+    [ "$x" != "$c" ] || { echo "it waits for itself"; return 1; }
+    [ -f "${f%/*}/$x.md" ] && case " $2 " in *" $x "*) true ;; *) false ;; esac && continue
+    tq_code_state "$x"; [ "$TC_STATE" != none ] || { echo "it waits for $x, which nobody has queued or run"; return 1; }
+  done
+  return 0
+}
+draft_accept() { # CODE: a waiting draft becomes a task in line; 1 (TQ_ERR) when it cannot. The file moves; nothing is deleted
+  local c="$1" w="$TQD/wait/$1.md" p="$PROMPT_DIR/$1.md"
+  [ -f "$w" ] || { TQ_ERR="no draft $c waits (cc-parallel tasks drafts)"; return 1; }
+  [ ! -e "$p" ] && mv -n -- "$w" "$p" && [ ! -e "$w" ] || { TQ_ERR="$p exists already"; return 1; }
+  tq_put "$c.md" "" "" "" "" || { mv -n -- "$p" "$w"; return 1; }
+  printf '%s\n' "$c" >>"$TQD/made"; blog "TASK $c: drafted, now in line"
+}
+draft_fail() { # WHY: count it; after three in a row the relay starts no more
+  local n; n="$(( $(draft_num "$TQD/fails") + 1 ))"; echo "$n" >"$TQD/fails"
+  blog "TASKS DRAFT: failed: $1$([ "$n" -lt 3 ] || echo " ($n in a row: no more until cc-parallel tasks draft works)")"
+  echo "cc-parallel: tasks draft: $1" >&2; return 1
+}
+draft_tree() { # -> $TQD/work at the newest base, DR_BASE its commit; 1 (DR_WHY) when it cannot be made
+  local b w="$TQD/work"
+  if git -C "$REPO" remote get-url "$MERGE_REMOTE" >/dev/null 2>&1; then
+    GIT_TERMINAL_PROMPT=0 run_timeout 120 git -C "$REPO" fetch -q "$MERGE_REMOTE" </dev/null >/dev/null 2>&1 || blog "TASKS DRAFT: could not fetch $MERGE_REMOTE; it reads what is here"
+  fi
+  b="$(conflict_base)"; DR_BASE="$(cgit -C "$REPO" rev-parse -q --verify "${b:-HEAD}^{commit}")" || { DR_WHY="$REPO has no commit to read"; return 1; }
+  if [ ! -e "$w/.git" ] || ! git -C "$w" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+    git -C "$REPO" worktree prune 2>/dev/null
+    git -C "$REPO" worktree add -q -f --detach "$w" "$DR_BASE" >/dev/null 2>&1 || { DR_WHY="cannot make the worktree $w (if something is there, move it away)"; return 1; }
+  fi
+  git -C "$w" checkout -q -f --detach "$DR_BASE" 2>/dev/null || { DR_WHY="cannot check out ${DR_BASE:0:12} in $w"; return 1; }
+}
+draft_round() { # [--auto]: one round, in the foreground
+  draft_on || die "tasks: drafting is off: set TASK_DRAFT to you or auto, and TASK_LANES (docs/TASKS.md)"
+  need_repo; [[ $TASK_DRAFT_CODE =~ ^[A-Za-z][A-Za-z0-9_-]*$ ]] && [[ $TASK_DRAFT_CODE != *[0-9] ]] || die "tasks: TASK_DRAFT_CODE $TASK_DRAFT_CODE must be a plain word that does not end in a digit"
+  if machine_hold; then [ "${1:-}" = --auto ] && return 0; die "tasks: held: $HOLD_WHY"; fi
+  mkdir -p "$TQD"/{wait,dropped,bad,rounds} || die "tasks: cannot write to $TQD"
+  mk_lock "$TQD/lock" || die "tasks: a drafting round is running already"
+  local rc=0; date +%s >"$TQD/at"; draft_run "$@" || rc=1
+  rm -rf -- "${TQD:?}/lock"; return "$rc"
+}
+draft_run() { # (draft_round, holding the lock)
+  local d f src=() list="" n first names="" codes="" print prompt rc model c x why good="" kept bad="" i=0
+  model="$(floored "$PLAN_MODEL")" || { draft_fail "PLAN_MODEL $PLAN_MODEL is below MODEL_FLOOR $MODEL_FLOOR"; return 1; }
+  draft_tree || { draft_fail "$DR_WHY"; return 1; }
+  read -r -a src <<<"$TASK_DRAFT_FROM"; [ "${#src[@]}" -gt 0 ] || { draft_fail "TASK_DRAFT_FROM names no file"; return 1; }
+  for f in "${src[@]}"; do case "$f" in /*) ;; *) f="$TQD/work/$f" ;; esac; [ -f "$f" ] || { draft_fail "TASK_DRAFT_FROM: no file $f"; return 1; }; done
+  print="$(for f in "${src[@]}"; do case "$f" in /*) cat -- "$f" ;; *) cat -- "$TQD/work/$f" ;; esac; done | cksum)"
+  # Nothing was left the last time, and nothing new has been written since.
+  [ "${1:-}" = --auto ] && [ -f "$TQD/empty" ] && [ "$(first_line "$TQD/empty")" = "$print" ] && return 0
+  d="$TQD/rounds/$(date -u +%Y%m%dT%H%M%S)-$$"; mkdir -p "$d/from" || { draft_fail "cannot write to $d"; return 1; }
+  for f in "${src[@]}"; do
+    i=$((i + 1)); x="$d/from/$i-${f##*/}"; case "$f" in /*) ;; *) f="$TQD/work/$f" ;; esac
+    cp -- "$f" "$x" || { draft_fail "cannot copy $f"; return 1; }; list+="- $x"$'\n'
+  done
+  n="$(draft_max)"; first="$(draft_next)"
+  for ((i = first; i < first + n; i++)); do codes+=" $TASK_DRAFT_CODE$i"; names+=", $TASK_DRAFT_CODE$i.md"; done
+  write_draft_prompt; prompt="$(<"$CONF_DIR/draft-prompt.txt")"; x="$(draft_known)"
+  prompt="${prompt//\{from\}/"${list%$'\n'}"}"; prompt="${prompt//\{max\}/$n}"; prompt="${prompt//\{names\}/"${names#, }"}"
+  prompt="${prompt//\{dir\}/"$d"}"; prompt="${prompt//\{known\}/"${x:-- nothing yet}"}"
+  if lessons_on; then lessons_harvest; lessons_block "" plan "" "" "" ""; [ -z "$LESSONS_TEXT" ] || prompt+=$'\n\n'"$LESSONS_TEXT"; fi
+  printf '%s\n' "$prompt" >"$d/prompt.txt"
+  echo "drafting ($model) from $TASK_DRAFT_FROM as of ${DR_BASE:0:12}; it writes only to $d"
+  # Allowed what the planner is, and git log: it reads, and writes only into its own directory.
+  ( cd "$TQD/work" && run_timeout "$PLAN_TIMEOUT" bash -c '"$@" <"$0"' "$d/prompt.txt" "$CLAUDE_BIN" -p --model "$model" \
+      --permission-mode dontAsk --add-dir "$d" --allowedTools "Read,Grep,Glob,Bash(git log *),Bash(git show *),Edit(/$d/**)" >"$d/round.log" 2>&1 )
+  rc=$?; [ "$rc" = 0 ] || { draft_fail "the round failed (rc=$rc); see $d/round.log"; return 1; }
+  # Only files under the names it was given count. First each on its own, then those that wait for one that was refused.
+  for c in $codes; do
+    [ -e "$d/$c.md" ] || [ -L "$d/$c.md" ] || continue
+    if why="$(draft_check "$d/$c.md" "$codes")"; then good+=" $c"; else bad+="; $c: $why"; printf '%s\n' "$why" >"$TQD/bad/$c.why"; fi
+  done
+  while :; do
+    kept=""
+    for c in $good; do
+      why=""; for x in $(task_line after "$d/$c.md"); do [ ! -f "$TQD/bad/$x.why" ] || why="it waits for $x, which was refused"; done
+      if [ -z "$why" ]; then kept+=" $c"; else bad+="; $c: $why"; printf '%s\n' "$why" >"$TQD/bad/$c.why"; fi
+    done
+    [ "$kept" != "$good" ] || break; good="$kept"
+  done
+  for c in $codes; do
+    [ -e "$d/$c.md" ] || [ -L "$d/$c.md" ] || continue
+    case "$good " in *" $c "*) x="wait" ;; *) x="bad" ;; esac; mv -f -- "$d/$c.md" "$TQD/$x/$c.md"
+  done
+  good="${good# }"; [ -z "$bad" ] || { blog "TASKS DRAFT: refused${bad#;} (kept in $TQD/bad)"; echo "refused${bad#;} (kept in $TQD/bad)" >&2; }
+  if [ -z "$good" ]; then
+    [ -z "$bad" ] && [ -s "$d/NONE.md" ] || { draft_fail "the round wrote no usable task; see $d/round.log"; return 1; }
+    rm -f -- "$TQD/fails"; why="$(tr -d '\000-\011\013-\037' <"$d/NONE.md" | awk 'NF { print substr($0, 1, 300); exit }')"
+    printf '%s\n%s\n' "$print" "$why" >"$TQD/empty"
+    blog "TASKS DRAFT: nothing left to draft: $why (no more until TASK_DRAFT_FROM changes)"; echo "nothing left to draft: $why"
+    land_event TASKS_DRAFT_EMPTY "$TQD/empty" - tasks-empty; return 0
+  fi
+  rm -f -- "$TQD/fails" "$TQD/empty"
+  if [ "${TASK_DRAFT,,}" = auto ]; then
+    for c in $good; do if draft_accept "$c"; then echo "in line: $c"; else blog "TASK $c: drafted, but not added: $TQ_ERR"; echo "$c: not added: $TQ_ERR" >&2; fi; done
+  else blog "TASKS DRAFT: waiting for a yes: ${good// /, } (cc-parallel tasks drafts)"; tq_drafts; fi
+  printf '%s\n' "${good// /, }" >"$TQD/last"; land_event TASKS_DRAFTED "$TQD/last" - tasks-drafted
+}
+tq_drafts() { # the drafts that wait for a yes
+  local c n=0 a w
+  for c in $(draft_waiting); do
+    n=$((n + 1)); [ "$n" -gt 1 ] || echo "drafted, waiting for your yes:"
+    w="$TQD/wait/$c.md"; a="$(task_line after "$w")"
+    echo "  $(first_line "$w" | sed 's/^# *//')"; echo "    files: $(task_files "$w")${a:+; after ${a// /, }}"; echo "    $w"
+  done
+  if [ "$n" -gt 0 ]; then echo "cc-parallel tasks accept CODE...|all puts them in line; tasks drop CODE...|all turns them down"
+  else echo "no drafts wait"; fi
+}
+draft_answer() { # accept|drop CODE...|all
+  local a="$1" c x bad=0 codes=(); shift
+  [ $# -gt 0 ] || die "tasks: usage: cc-parallel tasks $a CODE...|all"
+  if [ "$1" = all ]; then while IFS= read -r c; do codes+=("$c"); done < <(draft_waiting); else codes=("$@"); fi
+  [ "${#codes[@]}" -gt 0 ] || { echo "no drafts wait"; return 0; }
+  for c in "${codes[@]}"; do
+    [[ $c =~ ^[A-Za-z][A-Za-z0-9_-]*$ ]] && [ -f "$TQD/wait/$c.md" ] || { echo "cc-parallel: tasks: no draft $c waits (cc-parallel tasks drafts)" >&2; bad=2; continue; }
+    if [ "$a" = drop ]; then
+      mkdir -p "$TQD/dropped" && mv -f -- "$TQD/wait/$c.md" "$TQD/dropped/$c.md" && blog "TASK $c: draft turned down" && echo "turned down: $c"
+    elif draft_accept "$c"; then
+      echo "in line: $c"; for x in $T_after; do tq_code_state "$x"; [ "$TC_STATE" != none ] || echo "  note: it waits for $x, which is not in line"; done
+    else echo "cc-parallel: tasks: $c: $TQ_ERR" >&2; bad=2; fi
+  done
+  return "$bad"
+}
+draft_doctor() {
+  case "${TASK_DRAFT,,}" in off|"") return 0 ;; you|auto) ;; *) d_fail "TASK_DRAFT $TASK_DRAFT is not off, you or auto"; return 0 ;; esac
+  tq_on || { d_warn "TASK_DRAFT is ${TASK_DRAFT,,}, but the shared queue is off (TASK_LANES)"; return 0; }
+  local f src=() b n; read -r -a src <<<"$TASK_DRAFT_FROM"; b="$(conflict_base)"
+  [ "${#src[@]}" -gt 0 ] || { d_fail "TASK_DRAFT needs TASK_DRAFT_FROM: the files that say what comes next"; return 0; }
+  for f in "${src[@]}"; do
+    case "$f" in /*) [ -f "$f" ] ;; *) cgit -C "$REPO" cat-file -e "${b:-HEAD}:$f" 2>/dev/null ;; esac || { d_fail "TASK_DRAFT_FROM: no file $f${b:+ (on $b)}"; return 0; }
+  done
+  [[ $TASK_LOW =~ ^[0-9]+$ ]] || d_warn "TASK_LOW is empty, so nothing starts a drafting round"
+  n="$(draft_num "$TQD/fails")"; [ "$n" -lt 3 ] || d_warn "drafting failed $n times in a row and stopped; see relay.log, then: cc-parallel tasks draft"
+  d_ok "the next tasks are drafted from $TASK_DRAFT_FROM when the queue runs low ($([ "${TASK_DRAFT,,}" = auto ] && echo "straight into the queue" || echo "they wait for your yes"))"
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -7354,6 +7600,8 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
   cc-parallel tasks [add FILE... [--after CODES] [--lanes L] | cancel CODE | let CODE | lanes]   the shared queue
                                          (TASK_LANES): a free lane takes the next task whose After tasks have landed and
                                          whose Files no other lane is changing; alone: what waits and why (docs/TASKS.md)
+  cc-parallel tasks [draft | drafts | accept CODE...|all | drop CODE...|all]   TASK_DRAFT: draft the next tasks from
+                                         TASK_DRAFT_FROM now; list the drafts; put them in line, or turn them down
   cc-parallel issues [list | sync | forget N]   GitHub issues as tasks (ISSUES=on): an issue labelled ISSUES_LABEL by an
                                          allowed author is queued to a free lane; its progress is commented back (docs/ISSUES.md)
   cc-parallel plan [new GOAL|show|check|go CODE]   one goal split across lanes: plan it, list, show, check

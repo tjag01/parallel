@@ -161,5 +161,6 @@ check "it is said once per time it runs low, not on every poll" bash -c "[ \"\$(
 check "a finished task may be added again" bash -c "'$CCP' tasks | grep -q '^  OWN '"
 check "the relay logged no script errors" bash -c "! grep 'cc-parallel: line' '$S/relay/log/relay.err'"
 check "no launch was refused" bash -c "! grep -q ' REJECT ' '$LOG'"
+[ "$fail" = 0 ] || { echo "--- relay.log"; cat "$LOG"; }   # a failure on a machine nobody can log in to
 echo; echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]
