@@ -2,6 +2,18 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.57 (23 Dec 2026)
+
+`cc-parallel bottleneck` shows what slows the lanes ([docs/BOTTLENECK.md](docs/BOTTLENECK.md)).
+
+- For each lane and overall: how much time was work, tests, builds and landing, and how much was waiting, for a task,
+  an answer, memory, review, another lane's files, a pause or a usage limit. The biggest wait comes first, with what
+  shortens it, then how many lanes were busy at once and the longest single waits.
+- It answers for the past too: it reads `relay.log`, `sprints.log` and the lanes' transcripts as they are, so nothing
+  has to be switched on first. `--days N`, `--lane L`, `--md`, and `--json` for other programs.
+- Time with the machine asleep or the relay off is set apart and left out of every share.
+- Read-only, off the relay's path, and needs python3.
+
 ## 0.2.56 (23 Dec 2026)
 
 Batch landing. The merge queue ran the whole of `MERGE_TEST` once per branch, so with many lanes the tests set the pace.

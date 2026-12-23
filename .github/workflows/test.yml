@@ -47,6 +47,8 @@ jobs:
         run: bash tests/auto-model-smoke.sh
       - name: disk cleanup never removes a cache in use
         run: bash tests/gc-smoke.sh
+      - name: where lane time goes (bottleneck)
+        run: bash tests/bottleneck-smoke.sh
       - name: trim removes only the leftovers of cargo builds
         run: bash tests/trim-smoke.sh
       - name: a low disk that cleanup cannot fix
@@ -98,6 +100,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/auto-model-smoke.sh
       - name: disk cleanup never removes a cache in use
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/gc-smoke.sh
+      - name: where lane time goes (bottleneck)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/bottleneck-smoke.sh
       - name: trim removes only the leftovers of cargo builds
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/trim-smoke.sh
       - name: a low disk that cleanup cannot fix
