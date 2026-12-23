@@ -19,6 +19,8 @@ jobs:
         run: bash tests/smoke.sh
       - name: lanes on another machine (stand-in ssh)
         run: bash tests/remote-smoke.sh
+      - name: lanes that follow capacity
+        run: bash tests/scale-smoke.sh
       - name: agents smoke test (stub codex and gemini)
         run: bash tests/agents-smoke.sh
       - name: the relay updates itself (AUTO_UPDATE)
@@ -29,6 +31,8 @@ jobs:
         run: bash tests/resume-locks-smoke.sh
       - name: review and the merge queue
         run: bash tests/review-merge-smoke.sh
+      - name: batch landing smoke test (several branches tested and landed together)
+        run: bash tests/batch-smoke.sh
       - name: hand-over (lanes push nothing) and the review retry
         run: bash tests/handover-smoke.sh
       - name: claims, acting on overlaps, version at merge time
@@ -45,10 +49,14 @@ jobs:
         run: bash tests/auto-model-smoke.sh
       - name: disk cleanup never removes a cache in use
         run: bash tests/gc-smoke.sh
+      - name: where lane time goes (bottleneck)
+        run: bash tests/bottleneck-smoke.sh
       - name: trim removes only the leftovers of cargo builds
         run: bash tests/trim-smoke.sh
       - name: a low disk that cleanup cannot fix
         run: bash tests/disk-smoke.sh
+      - name: pacing to the Claude limits
+        run: bash tests/pace-smoke.sh
       - name: awake while lanes have work (stand-in systemd-inhibit and caffeinate)
         run: bash tests/awake-smoke.sh
       - name: smoke test with BSD-style tools (a GNU-only flag fails here before it reaches a Mac)
@@ -70,6 +78,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/smoke.sh
       - name: lanes on another machine (stand-in ssh)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/remote-smoke.sh
+      - name: lanes that follow capacity
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/scale-smoke.sh
       - name: agents smoke test (stub codex and gemini)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/agents-smoke.sh
       - name: the relay updates itself (AUTO_UPDATE)
@@ -80,6 +90,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/resume-locks-smoke.sh
       - name: review and the merge queue
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/review-merge-smoke.sh
+      - name: batch landing smoke test (several branches tested and landed together)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/batch-smoke.sh
       - name: hand-over (lanes push nothing) and the review retry
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/handover-smoke.sh
       - name: claims, acting on overlaps, version at merge time
@@ -96,10 +108,14 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/auto-model-smoke.sh
       - name: disk cleanup never removes a cache in use
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/gc-smoke.sh
+      - name: where lane time goes (bottleneck)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/bottleneck-smoke.sh
       - name: trim removes only the leftovers of cargo builds
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/trim-smoke.sh
       - name: a low disk that cleanup cannot fix
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/disk-smoke.sh
+      - name: pacing to the Claude limits
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/pace-smoke.sh
       - name: awake while lanes have work (stand-in systemd-inhibit and caffeinate)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/awake-smoke.sh
 
