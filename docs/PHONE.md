@@ -20,6 +20,7 @@ The dash's **Needs you** box and the notifications read the same list:
 | `capped` | A lane went over its own spend cap | Lift caps (a plan's cap: `cc-parallel budget lift --plan CODE`) |
 | `held` | A launch has waited in the inbox `NTFY_HELD_MIN` minutes, with the relay's reason | Release launches, when the hold is yours |
 | `hold` | You (or a dash button) held every launch by hand | Release launches |
+| `rollback` | A Parallel update broke the relay, and Parallel went back to the version before ([UPDATE.md](UPDATE.md)) | none |
 | `machine` | `HOLD_FILE` or machine pressure holds launches (off by default: that hold is routine) | none: Parallel never touches `HOLD_FILE` |
 | `paused` | A lane is paused (on the dash; not sent by default) | Resume the lane |
 | `gate` | A lane's next task waits on its review or the merge queue (on the dash; not sent by default) | Let next task start |
@@ -135,7 +136,7 @@ Never a prompt, a task file's text, a pane's screen, a path under `~/.config`, t
 |---|---|---|
 | `NTFY_URL` | empty | The topic's url. Empty: no notifications. |
 | `NTFY_TOKEN_FILE` | empty | A file holding an ntfy access token. |
-| `NTFY_EVENTS` | `stop waiting capped held hold review merge signin reviews offline` | What is sent. Add `merged`, `approved`, `machine`, `paused` or `gate`. |
+| `NTFY_EVENTS` | `stop waiting capped held hold review merge rollback signin reviews offline` | What is sent. Add `merged`, `approved`, `machine`, `paused` or `gate`. |
 | `NTFY_HELD_MIN` | `10` | A launch held this many minutes is sent (`held`). |
 | `NTFY_OFFLINE_MIN` | `15` | A lane's machine unreachable this many minutes, with work waiting, is sent (`offline`). |
 | `SIGNIN_CHECK` | `on` | Ask Claude Code hourly when its sign-in ends (only with `NTFY_URL` or `DASH=on`). |

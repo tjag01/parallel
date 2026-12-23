@@ -23,6 +23,8 @@ jobs:
         run: bash tests/agents-smoke.sh
       - name: the relay updates itself (AUTO_UPDATE)
         run: bash tests/update-smoke.sh
+      - name: a bad update is taken back (AUTO_UPDATE_ROLLBACK)
+        run: bash tests/rollback-smoke.sh
       - name: API resume and watched locks
         run: bash tests/resume-locks-smoke.sh
       - name: review and the merge queue
@@ -39,6 +41,8 @@ jobs:
         run: bash tests/auto-model-smoke.sh
       - name: disk cleanup never removes a cache in use
         run: bash tests/gc-smoke.sh
+      - name: trim removes only the leftovers of cargo builds
+        run: bash tests/trim-smoke.sh
       - name: smoke test with BSD-style tools (a GNU-only flag fails here before it reaches a Mac)
         run: bash tests/bsd-smoke.sh
 
@@ -62,6 +66,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/agents-smoke.sh
       - name: the relay updates itself (AUTO_UPDATE)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/update-smoke.sh
+      - name: a bad update is taken back (AUTO_UPDATE_ROLLBACK)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/rollback-smoke.sh
       - name: API resume and watched locks
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/resume-locks-smoke.sh
       - name: review and the merge queue
@@ -78,6 +84,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/auto-model-smoke.sh
       - name: disk cleanup never removes a cache in use
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/gc-smoke.sh
+      - name: trim removes only the leftovers of cargo builds
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/trim-smoke.sh
 
   windows-wsl:
     runs-on: windows-latest
