@@ -102,6 +102,15 @@ set_use 96 $(( $(date +%s) + 8 )) 20 "$W"
 sleep 1; check "still held before the reset" bash -c "! grep -q 'launched C D1.md' '$LOG'"
 check "the held launch goes by itself after the reset" wait_for "log_has 'launched C D1.md'"
 
+# The shared task queue: a paced task stays in line, and tasks let sends it all the same.
+set_use 80 $(( $(date +%s) + 9000 )) 20 "$W"; printf 'TASK_LANES="D"\n' >>"$C"
+"$CCP" "done" D2 --lane D >/dev/null; task Q1 '**Tags:** docs'
+tmux kill-window -t "=$(sed -n 's/^SESSION=//p' "$C" | tail -n 1 | tr -d '"'):relay"; sleep 1; "$CCP" up >/dev/null 2>&1   # the relay reads the config at its start
+"$CCP" tasks add Q1.md >/dev/null
+check "tasks: a paced task waits in the queue, with why" wait_for "log_has 'TASK Q1 waits: paced: low priority'"
+"$CCP" tasks let Q1 >/dev/null
+check "tasks let: it goes to a lane though its launch would be paced" wait_for "log_has 'launched D Q1.md'"
+
 # Lift.
 set_use 100 $(( $(date +%s) + 9000 )) 20 "$W"
 task X1; "$CCP" pause B >/dev/null; "$CCP" pace lift >/dev/null

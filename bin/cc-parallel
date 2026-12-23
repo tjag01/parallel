@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.48"
+VERSION="0.2.58"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -111,12 +111,24 @@ ON_CHANGE=""                       # run when a lane turns idle or waiting; gets
 POLL=10                            # relay poll, seconds
 GC_GLOBS=""                        # build caches the relay may remove, as globs under each lane dir, e.g. "target/*-scratch/clone/target"
 GC_MIN_FREE_GB=100                 # the relay collects when the lanes' disk has less free than this (and after any lane says done)
+GC_EVERY=30                        # polls between two looks at the free space (30: every 5 minutes with POLL=10)
 GC_MIN_AGE_MIN=60                  # never remove a cache with any file changed in the last N minutes (nor one a working lane or a process uses)
+# Trim (docs/DISK.md): remove only what cargo no longer needs from the lanes' incremental folders. The build cache stays usable.
+GC_TRIM="off"                      # on: the relay trims every GC_TRIM_EVERY s, and when the disk is low before gc removes whole caches
+GC_TRIM_EVERY=3600
+GC_TRIM_HOURS=24                   # also drop a crate's incremental folder not written for this many hours (its next change compiles
+                                   # in full once); empty: only the leftovers beside a newer session, which cost nothing
+GC_TRIM_SKIP="target/*-scratch"    # globs under each lane dir that trim never enters (task drafts and evidence); empty: none
 AUTO_UPDATE="restart"              # restart: the relay restarts itself, between two polls, when the installed cc-parallel is a
                                    # newer version than the one it runs. pull: also fetch this checkout's upstream every
                                    # AUTO_UPDATE_EVERY s and fast-forward to a newer version first. off: neither (docs/UPDATE.md)
 AUTO_UPDATE_EVERY=600              # pull: seconds between two fetches
 AUTO_UPDATE_CI="on"                # pull: only a commit whose GitHub checks have all passed (gh, or the public API with curl)
+AUTO_UPDATE_ROLLBACK="on"          # on: a version the relay pulled is watched for AUTO_UPDATE_WATCH s by a process of the version
+                                   # before it; when the relay stops, stalls or logs script errors, the checkout goes back,
+                                   # the relay is started again on it, and that version is not pulled again (docs/UPDATE.md)
+AUTO_UPDATE_WATCH=600              # seconds a pulled version is watched; no other version is pulled meanwhile
+AUTO_UPDATE_STALL=240              # a watched relay that has not finished a poll for this many seconds has stalled
 API_RESUME="on"                    # a Claude Code lane left idle on a dropped API call (API_RESUME_RE on its screen, unchanged for
                                    # API_RESUME_AFTER s) gets API_RESUME_TEXT typed, at most API_RESUME_MAX times an hour; off: never
 API_RESUME_RE='API Error: Connection lost|API Error: Connection error|API Error: Request timed out|API Error: 5[0-9][0-9]|API Error: Overloaded|Connection dropped .*attempt 10/10'
@@ -148,6 +160,8 @@ HOLD_FILE=""                       # a file whose first line says HOLD or FREE; 
 HOLD_MIN_FREE_MB=""                # hold while available RAM is under this many MB, e.g. 4096
 HOLD_MAX_LOAD=""                   # hold while the 1-minute load average per CPU core is over this, e.g. 1.5
 HOLD_MAX_TEMP_C=""                 # hold while the hottest CPU temperature sensor reads over this many °C, e.g. 90
+HOLD_MIN_FREE_GB=""                # hold while the lanes' disk has under this many GB free, e.g. 25. Keep it well under
+                                   # GC_MIN_FREE_GB: cleanup and the low-disk warning come first, this pause last
 HOLD_COOLDOWN=120                  # after the last reading over a threshold, keep holding this many seconds (no flapping)
 HOLD_LAUNCH_GAP=30                 # with any threshold set: at least this many seconds between two launches, so the
                                    # next reading sees the last one's Claude Code loaded before another starts
@@ -226,9 +240,15 @@ REVIEW_TIMEOUT=1800                # a round is stopped, or a reviewing lane giv
 REVIEW_MAX_ROUNDS=3                # reviews of one task in one lane; after that a "changes" verdict waits for you
 REVIEW_SEND_BACK="on"              # on: a "changes" verdict is sent to the author lane (still on that task) to fix, then done again
 REVIEW_MAX_DIFF_KB=400             # the diff handed to the reviewer is cut here (it can read the rest with git)
+REVIEW_RETRIES=1                   # a review that could not run (no verdict, a failed round, no answer) is tried again this many times
+REVIEW_RETRY_WAIT=60               # ... after this many seconds
+HANDOVER="off"                     # on: lanes push nothing; they commit and run done, and Parallel pushes the work to MERGE_REMOTE's
+                                   # target only once a review approved it (sets REVIEW=on, MERGE_QUEUE=on, MERGE_LAND=push)
 MERGE_QUEUE="off"                  # on: approved work (or, with REVIEW off, any finished work) lands in order: rebased, tested, fast-forwarded
 MERGE_TARGET=""                    # the branch it lands on; empty: main or master
 MERGE_TEST=""                      # a command (sh -c) run in the merge worktree before a branch lands, e.g. "make test"
+MERGE_BATCH=1                      # how many waiting branches are rebased and tested together, then landed at once (1: one by one); a failing
+                                   # batch is split to find the branch that breaks it, and the others still land
 MERGE_TIMEOUT=1800                 # MERGE_TEST is stopped (and the branch does not land) after this many seconds
 MERGE_LAND="local"                 # local: move the target branch in REPO; push: push it to MERGE_REMOTE (never forced)
 MERGE_REMOTE="origin"
@@ -249,6 +269,12 @@ MERGE_VERSION_LINE=""              # an ERE picking its line, e.g. '^VERSION="';
 MERGE_CHANGELOG="CHANGELOG.md"     # where the entry goes, as a "## <version> (<date>)" section above the newest one
 MERGE_CHANGES_DIR="changes"        # the lanes' changelog entries, one file per task; the queue moves them into the changelog
 MERGE_BUMP_CMD=""                  # instead of the built-in step: a command (sh -c) run in the merge worktree after the rebase
+# The shared task queue (docs/TASKS.md). Off while TASK_LANES is empty.
+TASK_LANES=""                      # the lanes that take shared tasks (cc-parallel tasks add FILE), e.g. "E F G"; all: every lane.
+                                   # A free one gets the next task whose After tasks have landed and whose Files are clear.
+                                   # A lane not named here is never given one
+TASK_LOW=1                         # the wake gets a TASKS_LOW event when this many or fewer tasks wait, or a lane is free and none
+                                   # of them can start (once, until that is over). Empty: never
 # GitHub issues as tasks (docs/ISSUES.md). Off by default. Needs gh (signed in) and python3.
 ISSUES="off"                       # on: open issues labelled ISSUES_LABEL become task files (GH<n>.md) queued for a free lane
 ISSUES_REPO=""                     # owner/name; empty: REPO's origin, when it is on GitHub
@@ -310,8 +336,11 @@ DASH_CONTROLS="off"                # on: the page gets buttons (pause/resume a l
 # Your phone (docs/PHONE.md): ntfy notifications when something needs you, with buttons that go through the relay.
 NTFY_URL=""                        # the ntfy topic's url, e.g. https://ntfy.sh/<a long random topic>; empty: no notifications
 NTFY_TOKEN_FILE=""                 # a file holding an ntfy access token (sent as a header, never on a command line); empty: none
-NTFY_EVENTS="stop waiting capped held hold review merge"   # what notifies you; also: merged approved machine
+NTFY_EVENTS="stop waiting capped held hold review merge rollback signin reviews offline disk"   # what notifies you; also: merged approved machine tasks
 NTFY_HELD_MIN=10                   # held: a launch has waited this many minutes in the inbox
+NTFY_OFFLINE_MIN=15                # offline: a lane's machine has been unreachable this many minutes, with work of its own waiting
+SIGNIN_CHECK="on"                  # on, with NTFY_URL or DASH: ask Claude Code hourly when its sign-in here ends
+SIGNIN_WARN_DAYS=3                 # signin: warn this many days before the sign-in can end
 NTFY_ACTIONS="on"                  # on, with DASH_CONTROLS=on: buttons on the notification (pause, release, lift, let the
                                    # next task start); each is a one-use link to the dash, good for NTFY_ACTION_TTL
 NTFY_ACTION_TTL=3600               # seconds a notification's button works (once)
@@ -377,6 +406,7 @@ codex_transcript() { # thread id -> its rollout file under CODEX_HOME, if there 
 
 # shellcheck source=/dev/null
 [ -f "$CONF" ] && . "$CONF"
+case "${HANDOVER,,}" in on|1|true|yes) REVIEW="on"; MERGE_QUEUE="on"; MERGE_LAND="push" ;; esac   # one switch (docs/REVIEW.md)
 
 die() { echo "cc-parallel: $*" >&2; exit 2; }
 lanes() { local l; for l in $LANES; do printf '%s\n' "$l"; done; }
@@ -894,6 +924,7 @@ CLAUDE_FLAGS=""
 # HOLD_MIN_FREE_MB=4096            # available RAM, MB
 # HOLD_MAX_LOAD=1.5                # 1-minute load average per CPU core
 # HOLD_MAX_TEMP_C=90               # hottest temperature sensor, °C (none on macOS)
+# HOLD_MIN_FREE_GB=25              # free space on the lanes' disk, GB
 EOF
     echo "wrote $CONF"
   fi
@@ -1385,7 +1416,18 @@ ver_newer() { # A B: 0 when version A is newer than B (numeric parts compared in
     ((10#$a > 10#$b)) && return 0; ((10#$a < 10#$b)) && return 1
   done; return 1; }
 script_runs() { # FILE VERSION: the script parses and, run, reports that version (what the relay checks before it runs one)
-  bash -n "$1" 2>/dev/null && [ "$(bash "$1" version 2>/dev/null)" = "cc-parallel $2" ]; }
+  bash -n "$1" 2>/dev/null && [ "$(bash "$1" version 2>/dev/null)" = "cc-parallel $2" ] && hooks_run "$1"; }
+hooks_run() { # FILE: each hook a lane calls works in it, tried on a made-up lane in a directory of its own. A hook that
+  # fails would reach every lane at its next tool call, relay or no relay, so this is asked before a version is installed.
+  local d st rc=0; d="$(mktemp -d "${TMPDIR:-/tmp}/ccp-hooks.XXXXXX")" || return 1
+  for st in started working waiting idle ended; do
+    printf '{"session_id":"probe","transcript_path":"/nonexistent","hook_event_name":"PreToolUse"}' \
+      | CC_PARALLEL_LANE=probe CC_PARALLEL_STATUS="$d" bash "$1" hook "$st" >/dev/null 2>"$d/err" || rc=1
+    [ "$st" = started ] || grep -q "^$st " "$d/probe" 2>/dev/null || rc=1
+    [ -z "$(script_errors <"$d/err")" ] || rc=1
+  done
+  rm -rf -- "${d:?}"; return "$rc"
+}
 ci_state() { # DIR SHA: "success", or why not ("pending ...", "failure ...", "unknown ..."): the GitHub check runs of SHA
   local up url repo json
   up="$(git -C "$1" rev-parse --abbrev-ref '@{u}' 2>/dev/null)"; url="$(git -C "$1" remote get-url "${up%%/*}" 2>/dev/null)"
@@ -1403,6 +1445,163 @@ if not runs: print("pending (no checks have run yet)"); sys.exit()
 busy = [r["name"] for r in runs if r.get("status") != "completed"]
 bad = [r["name"] for r in runs if r.get("status") == "completed" and r.get("conclusion") not in ("success", "neutral", "skipped")]
 print("failure (%s)" % ", ".join(bad) if bad else "pending (%s)" % ", ".join(busy) if busy else "success")'
+}
+
+# Taking an update back (docs/UPDATE.md). A pull is recorded in the checkout's git directory, which every session that
+# runs from the checkout shares: $UPD_G/pulled "FROM-SHA TO-SHA FROM-VERSION TO-VERSION EPOCH", and each version taken
+# back in $UPD_G/bad "VERSION SHA EPOCH SESSION WHY". Before a relay restarts into a pulled version it starts a guard:
+# the version before it, from a copy, in a process of its own, so a relay that dies or hangs is still noticed.
+UPD_DIR="$STATE_DIR/update"
+UPD_G=""
+upd_g() { # sets UPD_G, the shared directory; 1 when cc-parallel does not run from a git checkout of its own
+  [ -z "$UPD_G" ] || { [ "$UPD_G" != - ]; return; }
+  local self="${CC_PARALLEL_INSTALLED:-$SELF}" g; UPD_G=-
+  UPD_D="$(cd "$(dirname "$self")/.." 2>/dev/null && pwd -P)" && [ -e "$UPD_D/.git" ] || return 1
+  g="$(git -C "$UPD_D" rev-parse --absolute-git-dir 2>/dev/null)" && [ -n "$g" ] || return 1
+  UPD_G="$g/cc-parallel"
+}
+upd_watch() { if [[ $AUTO_UPDATE_WATCH =~ ^[1-9][0-9]*$ ]]; then echo "$AUTO_UPDATE_WATCH"; else echo 600; fi; }
+upd_record() { upd_g && mkdir -p "$UPD_G" && printf '%s\n' "$*" >"$UPD_G/.pulled.$$" && mv -f -- "$UPD_G/.pulled.$$" "$UPD_G/pulled"; }
+upd_last() { # sets UP_FROM UP_TO UP_V0 UP_V1 UP_AT: the last pull; 1 when there is none, or the checkout has moved since
+  UP_FROM="" UP_TO="" UP_V0="" UP_V1="" UP_AT=""
+  upd_g && [ -s "$UPD_G/pulled" ] && read -r UP_FROM UP_TO UP_V0 UP_V1 UP_AT <"$UPD_G/pulled" || return 1
+  [[ $UP_AT =~ ^[0-9]+$ ]] && [ "$(git -C "$UPD_D" rev-parse HEAD 2>/dev/null)" = "$UP_TO" ]; }
+upd_on_trial() { on_val "$AUTO_UPDATE_ROLLBACK" && upd_last && [ $(( $(date +%s) - UP_AT )) -le $(( $(upd_watch) + POLL )) ]; }
+upd_is_bad() { # VERSION: it was taken back here (sets UB_V UB_AT UB_WHY)
+  upd_g && [ -s "$UPD_G/bad" ] || return 1
+  local v _sha at _s why
+  while read -r v _sha at _s why; do [ "$v" = "$1" ] && { UB_V="$v" UB_AT="$at" UB_WHY="$why"; return 0; }; done <"$UPD_G/bad"
+  return 1; }
+upd_rolled_back() { # the newest version taken back is still newer than the installed one (sets UB_*)
+  upd_g && [ -s "$UPD_G/bad" ] || return 1
+  local v; v="$(tail -n 1 "$UPD_G/bad")"; upd_is_bad "${v%% *}" || return 1
+  UB_IN="$(file_version "${CC_PARALLEL_INSTALLED:-$SELF}")"; ver_newer "$UB_V" "$UB_IN"; }
+upd_bad_text() { printf 'Parallel went back from v%s to v%s: %s. It waits for a version newer than v%s' "$UB_V" "$UB_IN" "$UB_WHY" "$UB_V"; }
+# The errors bash itself reports for a script that is broken, from stdin, without line numbers. A tool's own complaint
+# (a missing file, an offline host) is not one.
+script_errors() { sed -nE 's/^.*: line [0-9]+: (.*(command not found|unbound variable|bad substitution|syntax error|unexpected end of file|bad array subscript|ambiguous redirect|not a valid identifier|readonly variable|division by 0).*)$/\1/p'; }
+pid_alive() { [[ ${1:-} =~ ^[0-9]+$ ]] && kill -0 "$1" 2>/dev/null || return 1; case "$(ps -o stat= -p "$1" 2>/dev/null)" in *Z*) return 1 ;; esac; return 0; }
+upd_guard() { # NEW-VERSION [RELAY-ARG...]: the relay, just before it restarts into a version a relay pulled
+  local v="$1" n; shift
+  on_val "$AUTO_UPDATE_ROLLBACK" && upd_last && [ "$UP_V1" = "$v" ] || return 0
+  mkdir -p "$UPD_DIR"
+  git -C "$UPD_D" show "$UP_FROM:bin/cc-parallel" >"$UPD_DIR/cc-parallel" 2>/dev/null && grep -q '^cmd_update()' "$UPD_DIR/cc-parallel" \
+    || { blog "UPDATE v$v is not watched: v$UP_V0 has no rollback"; return 0; }
+  { echo -; script_errors <"$RELAY/log/relay.err" 2>/dev/null | sort -u; } >"$UPD_DIR/known-errors"   # what this relay logged already is not the update's
+  n="$(fsize "$RELAY/log/relay.err")"
+  CC_PARALLEL_INSTALLED="$SELF" detach "${BASH:-bash}" "$UPD_DIR/cc-parallel" update guard "$$" "${n:-0}" "${TMUX_PANE:--}" "$@"
+  blog "UPDATE v$v is watched for $(upd_watch)s; v$UP_V0 comes back if the relay stops, stalls or logs script errors"
+}
+upd_new_errors() { # OFFSET: the script errors relay.err got after that byte that the version before did not log
+  local n; n="$(fsize "$RELAY/log/relay.err" || echo 0)"; [ "$n" -ge "$1" ] || set -- 0
+  tail -c "+$(($1 + 1))" "$RELAY/log/relay.err" 2>/dev/null | script_errors | grep -vxF -f "$UPD_DIR/known-errors"; }
+upd_take_back() { # WHY: the checkout goes from the last pulled version to the one before it. 0: it is off that version
+  local why="$1" i ok=1 v; why="$(tr -cd 'A-Za-z0-9 .,:;()/+_$-' <<<"$why")"; why="${why:0:160}"
+  for ((i = 0; i < 30; i++)); do mkdir "$UPD_G/lock" 2>/dev/null && break
+    v="$(mtime "$UPD_G/lock")"; [ -n "$v" ] && [ $(( $(date +%s) - v )) -gt 60 ] && rmdir "$UPD_G/lock" 2>/dev/null; sleep 1; done
+  if upd_is_bad "$UP_V1"; then :   # another session was first
+  else printf '%s %s %s %s %s\n' "$UP_V1" "$UP_TO" "$(date +%s)" "$SESSION" "$why" >>"$UPD_G/bad"; fi
+  if [ "$(git -C "$UPD_D" rev-parse HEAD 2>/dev/null)" != "$UP_TO" ]; then
+    [ "$(file_version "${CC_PARALLEL_INSTALLED:-$SELF}")" != "$UP_V1" ] && ok=0
+  elif [ -n "$(git -C "$UPD_D" status --porcelain --untracked-files=no 2>/dev/null)" ]; then blog "UPDATE v$UP_V1 stays installed: $UPD_D has local changes"
+  else
+    for i in 1 2 3; do git -C "$UPD_D" reset -q --keep "$UP_FROM" >/dev/null 2>&1 && { ok=0; break; }; sleep 1; done
+    if [ "$ok" = 0 ]; then rm -f -- "$UPD_G/pulled"; blog "UPDATE $UPD_D is back on v$UP_V0 (${UP_FROM:0:8})"
+    else blog "UPDATE v$UP_V1 stays installed: git reset --keep failed in $UPD_D"; fi
+  fi
+  rmdir "$UPD_G/lock" 2>/dev/null; return "$ok"
+}
+upd_relay_start() { # PANE [RELAY-ARG...]: the relay again, in the window it had, never typed into it
+  local pane="$1" cmd a te=(); shift
+  cmd="$(printf '%q' "$CC_PARALLEL_INSTALLED") relay"; for a in "$@"; do cmd+=" $(printf '%q' "$a")"; done
+  [ -n "${CC_PARALLEL_CONF:-}" ] && te=(-e "CC_PARALLEL_CONF=$CC_PARALLEL_CONF")
+  cmd+="; exec \"\${SHELL:-bash}\""
+  if [ "$pane" != - ] && upd_pane "$pane"; then tmux respawn-pane -k ${te[@]+"${te[@]}"} -t "$pane" "$cmd"
+  elif tmux has-session -t "=$SESSION" 2>/dev/null; then tmux new-window -d ${te[@]+"${te[@]}"} -t "=$SESSION:" -n relay "$cmd"
+  else detach "$CC_PARALLEL_INSTALLED" relay "$@"; fi
+}
+upd_pane() { [ "$(tmux display-message -p -t "$1" '#{pane_id}' 2>/dev/null)" = "$1" ]; }
+cmd_update_guard() { # PID ERR-OFFSET PANE [RELAY-ARG...]: watch the relay that has just been updated; take the update back if it fails
+  local pid="$1" off="$2" pane="$3" t t0 last awake end hb base seen="" why="" p rv errs step=5; shift 3
+  upd_last || return 0
+  [ "$(upd_watch)" -ge 60 ] || step=1
+  t0="$(date +%s)"; last="$t0"; awake="$t0"; end=$((t0 + $(upd_watch)))
+  while [ -z "$why" ]; do
+    sleep "$step"; t="$(date +%s)"
+    if [ $((t - last)) -gt $((step + 60)) ]; then end=$((end + t - last)); awake="$t"; fi   # the machine slept: that is not a stall
+    last="$t"; rv="$(cat "$RELAY/log/relay.version" 2>/dev/null)"
+    if ! pid_alive "$pid"; then
+      sleep 2; p="$(cat "$RELAY/log/relay.pid" 2>/dev/null)"
+      if [ "$p" != "$pid" ] && pid_alive "$p"; then pid="$p"; continue; fi   # restarted by hand: watch that one
+      if grep -qE " (TERM|HUP) relay \(pid $pid\)" <<<"$(tail -n 1000 "$RELAY/log/relay.log")" || { [ "$pane" != - ] && ! upd_pane "$pane"; }; then
+        blog "UPDATE v$UP_V1: the relay was stopped by hand; no longer watched"; return 0
+      fi
+      p="$(tail -c "+$((off + 1))" "$RELAY/log/relay.err" 2>/dev/null | script_errors | tail -n 1)"
+      why="the relay stopped $((t - t0))s after the update${p:+ ($p)}"; break
+    fi
+    if [ "$rv" = "$UP_V1" ]; then seen=1
+    elif [ -n "$seen" ]; then return 0; fi   # it went on to another version, or followed another session back
+    errs="$(upd_new_errors "$off")"
+    if [ -n "$errs" ] && [ "$(grep -c '' <<<"$errs")" -ge 3 ]; then why="the relay logs script errors ($(tail -n 1 <<<"$errs"))"; break; fi
+    hb="$(mtime "$RELAY/log/heartbeat")"; base="$awake"; [ -n "$hb" ] && [ "$hb" -gt "$base" ] && base="$hb"
+    if [ $((t - base)) -gt $((AUTO_UPDATE_STALL + POLL)) ] && ! tail -n 1000 "$RELAY/log/relay.log" | awk '$2 == "GC" && ($3 == "start" || $3 == "end") { g = $3 } END { exit g != "start" }'; then
+      why="the relay has not finished a poll for $((t - base))s"; break   # a disk cleanup may take that long; nothing else should
+    fi
+    if [ "$t" -ge "$end" ] && [ -n "$seen" ] && [ -n "$hb" ] && [ "$hb" -gt "$t0" ]; then
+      blog "UPDATE v$UP_V1 stays: watched for $((t - t0))s without a fault"; return 0; fi
+  done
+  blog "UPDATE v$UP_V1 fails: $why. Going back to v$UP_V0"
+  local v i now0 up="" stuck=""
+  upd_take_back "$why" || stuck=1
+  # Before the relay starts again: its start wakes the supervisor for whatever is pending.
+  if [ -n "$WAKE_CMD" ] && wake_lock; then printf '%s - ROLLBACK %s\n' "$(now)" "$UPD_G/bad" >>"$WAKE/pending"; wlog "EVENT - ROLLBACK $UPD_G/bad"; wake_unlock; fi
+  if [ -z "$stuck" ] || ! pid_alive "$pid"; then
+    if pid_alive "$pid" && [ "$(cat "$RELAY/log/relay.version" 2>/dev/null)" = "$UP_V1" ]; then
+      kill "$pid" 2>/dev/null; for ((i = 0; i < POLL + 5; i++)); do pid_alive "$pid" || break; sleep 1; done
+      if pid_alive "$pid"; then
+        kill -9 "$pid" 2>/dev/null; sleep 1   # it could not run its exit: its dash server goes too, or it keeps the port
+        p="$(cat "$DASH_DIR/server.pid" 2>/dev/null)"
+        pid_alive "$p" && case "$(ps -o args= -p "$p" 2>/dev/null)" in *cc-parallel*|*python*) kill "$p" 2>/dev/null ;; esac
+      fi
+    fi
+    now0="$(date +%s)"; v="$(file_version "$CC_PARALLEL_INSTALLED")"
+    relay_running || upd_relay_start "$pane" "$@"
+    for ((i = 0; i < 60 + POLL; i++)); do
+      hb="$(mtime "$RELAY/log/heartbeat")"
+      relay_running && [ "$(cat "$RELAY/log/relay.version" 2>/dev/null)" = "$v" ] && [ -n "$hb" ] && [ "$hb" -ge "$now0" ] && { up=1; break; }; sleep 1
+    done
+  fi
+  [ -z "$ON_CHANGE" ] || LANE=- STATE=rollback EVENT=rollback bash -c "$ON_CHANGE" >>"$RELAY/log/relay.log" 2>&1
+  if [ -n "$up" ] && [ -z "$stuck" ]; then blog "UPDATE rolled back: v$UP_V1 -> v$v, the relay polls again"; return 0; fi
+  wake_scan ""
+  # Nobody is left to send this one: the relay that would is the one that is down, or still on the bad version.
+  why="Parallel v$UP_V1 fails ($why) and could not be taken back by itself: $([ -n "$stuck" ] && echo "v$UP_V1 is still installed" || echo "the relay does not run on v$v either"). Look at the relay log on $SESSION."
+  blog "WARN UPDATE $why"
+  ntfy_on && command -v curl >/dev/null 2>&1 && NTFY_FG=1 ntfy_send rollback "Parallel: an update failed and needs you" "$why" urgent rotating_light "view:Open dash"
+  return 1
+}
+cmd_update() {
+  case "${1:-}" in
+    guard) shift; [ $# -ge 3 ] && [ -n "${CC_PARALLEL_INSTALLED:-}" ] || die "update guard: started by the relay only"; cmd_update_guard "$@" ;;   # internal
+    "")
+      echo "installed: v$(file_version "$SELF") · AUTO_UPDATE=$AUTO_UPDATE"
+      upd_g || { echo "not a git checkout: nothing is pulled here"; return 0; }
+      if upd_last; then
+        echo "last pull: v$UP_V0 -> v$UP_V1 (${UP_TO:0:8}), $(age_str $(( $(date +%s) - UP_AT ))) ago$(upd_on_trial && echo ", still being watched")"
+        echo "           go back to v$UP_V0: cc-parallel update rollback"
+      else echo "last pull: none to go back from"; fi
+      if [ -s "$UPD_G/bad" ]; then echo "taken back:"; local v _s at s why
+        while read -r v _s at s why; do echo "  v$v, $(age_str $(( $(date +%s) - at ))) ago by session $s: $why"; done <"$UPD_G/bad"
+      fi ;;
+    rollback) shift
+      upd_last || die "update rollback: no pulled version to go back from (cc-parallel update)"
+      upd_take_back "by hand${*:+: $*}" || die "update rollback: v$UP_V1 is still installed: $(tail -n 1 "$RELAY/log/relay.log")"
+      echo "back on v$UP_V0; v$UP_V1 is not pulled again (cc-parallel update retry allows it)"
+      if [ "$AUTO_UPDATE" = off ] || ! relay_running; then echo "start the relay on it: cc-parallel up"; else echo "each relay follows on its next poll"; fi ;;
+    retry) upd_g && [ -s "$UPD_G/bad" ] || { echo "no version was taken back"; return 0; }
+      mv -f -- "$UPD_G/bad" "$UPD_G/bad.$(date +%s)"; echo "versions taken back may be pulled again" ;;
+    *) die "update: usage: cc-parallel update [rollback [WHY] | retry]" ;;
+  esac
 }
 lock_list() { local e; for e in $LOCKS; do [[ $e == *=* ]] && printf '%s\t%s\n' "${e%%=*}" "${e#*=}"; done; }   # NAME<TAB>DIR per configured lock
 lock_line() { # NAME DIR: "free", or "held by <owner> for <N>m" (a lock dir with no owner file says so)
@@ -1502,12 +1701,13 @@ ctl_take() { # the relay, each poll: apply the dash's requests in $RELAY/control
 }
 
 # Machine pressure. machine_read sets M_FREE_MB (available RAM), M_LOAD (1-minute load per core, two decimals) and
-# M_TEMP (hottest sensor, whole °C); each is empty when this machine has no such reading. Cached for 2 seconds.
-pressure_on() { [ -n "$HOLD_MIN_FREE_MB$HOLD_MAX_LOAD$HOLD_MAX_TEMP_C" ]; }
+# M_TEMP (hottest sensor, whole °C), and with HOLD_MIN_FREE_GB set M_DISK_GB (free on the lanes' disk); each is empty when this machine has no such reading. Cached for 2 seconds.
+pressure_on() { [ -n "$HOLD_MIN_FREE_MB$HOLD_MAX_LOAD$HOLD_MAX_TEMP_C$HOLD_MIN_FREE_GB" ]; }
 M_AT=""
 machine_read() {
   [ -n "$M_AT" ] && [ $((SECONDS - M_AT)) -lt 2 ] && return 0
-  M_AT="$SECONDS"; M_FREE_MB=""; M_LOAD=""; M_TEMP=""
+  M_AT="$SECONDS"; M_FREE_MB=""; M_LOAD=""; M_TEMP=""; M_DISK_GB=""
+  [ -z "$HOLD_MIN_FREE_GB" ] || M_DISK_GB="$(free_gb)"
   local cores l1 f t v best=""
   if [ -r "$MEMINFO" ]; then
     M_FREE_MB="$(awk '$1 == "MemAvailable:" { print int($2 / 1024); exit }' "$MEMINFO" 2>/dev/null)"
@@ -1532,24 +1732,27 @@ pressure_limits() { # "holds under 4096 MB free, over 1.5 load/core" for the thr
   [ -z "$HOLD_MIN_FREE_MB" ] || o+="${o:+, }under $HOLD_MIN_FREE_MB MB free"
   [ -z "$HOLD_MAX_LOAD" ] || o+="${o:+, }over $HOLD_MAX_LOAD load/core"
   [ -z "$HOLD_MAX_TEMP_C" ] || o+="${o:+, }over $HOLD_MAX_TEMP_C°C"
+  [ -z "$HOLD_MIN_FREE_GB" ] || o+="${o:+, }under $HOLD_MIN_FREE_GB GB free disk"
   printf 'holds %s' "$o"
 }
 machine_seen() { # the readings, for the log and status: "free RAM 3021 MB · load 0.42/core · temp 64°C"
   machine_read
   printf 'free RAM %s · load %s · temp %s' "${M_FREE_MB:-n/a}${M_FREE_MB:+ MB}" "${M_LOAD:-n/a}${M_LOAD:+/core}" "${M_TEMP:-n/a}${M_TEMP:+°C}"
+  [ -z "$HOLD_MIN_FREE_GB" ] || printf ' · free disk %s' "${M_DISK_GB:-n/a}${M_DISK_GB:+ GB}"
 }
 machine_busy() { # 0 = busy (why in BUSY_WHY, worded the same while the cause lasts, so a hold logs once); 1 = not.
   # Writes $STATE_DIR/machine-busy ("<epoch> <cause>") on a reading over a threshold, unless READ_ONLY is set (status,
   # doctor): for HOLD_COOLDOWN seconds after that, still busy ("cooling down"), so a launch does not flap the reading.
   BUSY_WHY=""; pressure_on || return 1
   local over="" bad="" k v
-  for k in HOLD_MIN_FREE_MB HOLD_MAX_TEMP_C; do v="${!k}"; [ -z "$v" ] || [[ "$v" =~ ^[0-9]+$ ]] || bad+=" $k=$v"; done
+  for k in HOLD_MIN_FREE_MB HOLD_MAX_TEMP_C HOLD_MIN_FREE_GB; do v="${!k}"; [ -z "$v" ] || [[ "$v" =~ ^[0-9]+$ ]] || bad+=" $k=$v"; done
   [ -z "$HOLD_MAX_LOAD" ] || [[ "$HOLD_MAX_LOAD" =~ ^[0-9]+(\.[0-9]+)?$ ]] || bad+=" HOLD_MAX_LOAD=$HOLD_MAX_LOAD"
   [ -z "$bad" ] || { BUSY_WHY="machine hold (not a number:$bad)"; return 0; }
   machine_read
   [ -n "$HOLD_MIN_FREE_MB" ] && [ -n "$M_FREE_MB" ] && [ "$M_FREE_MB" -lt "$HOLD_MIN_FREE_MB" ] && over+="${over:+, }free RAM under $HOLD_MIN_FREE_MB MB"
   [ -n "$HOLD_MAX_LOAD" ] && [ -n "$M_LOAD" ] && awk -v l="$M_LOAD" -v m="$HOLD_MAX_LOAD" 'BEGIN { exit !(l > m) }' && over+="${over:+, }load over $HOLD_MAX_LOAD per core"
   [ -n "$HOLD_MAX_TEMP_C" ] && [ -n "$M_TEMP" ] && [ "$M_TEMP" -gt "$HOLD_MAX_TEMP_C" ] && over+="${over:+, }temperature over $HOLD_MAX_TEMP_C°C"
+  [ -n "$HOLD_MIN_FREE_GB" ] && [ -n "$M_DISK_GB" ] && [ "$M_DISK_GB" -lt "$HOLD_MIN_FREE_GB" ] && over+="${over:+, }free disk under $HOLD_MIN_FREE_GB GB"
   local mf="$STATE_DIR/machine-busy" at cause
   if [ -n "$over" ]; then
     BUSY_WHY="machine busy ($over)"
@@ -1633,9 +1836,11 @@ cmd_launch() {
   prompt="${prompt//\{done\}/$bin done $code}"
   if [ "$mode" != ground ]; then
     prompt+="$(bump_note "$code")"
+    is_remote "$lane" || prompt+="$(handover_note "$bin done $code")"
     local cg=""; claims_on && cg="$(task_files "$path")"
     [ -n "$cg" ] && prompt+=" This task claims $cg: other lanes keep off those files while it runs. Change files outside them only where the task needs it."
   fi
+  prompt+="$(tq_note "$lane" "$file" "$mode")"
   local lb="" picked=""
   if lessons_on; then   # the lessons that match this launch, and how to record one: at {lessons}, else after the kickoff
     lessons_harvest; lessons_block "$lane" "$mode" "$(task_tags "$path")" "$agent" "$bin" "$code"; lb="$LESSONS_TEXT"; picked="$LESSONS_PICKED"
@@ -1655,7 +1860,7 @@ cmd_launch() {
   if budget_capped "$lane"; then echo "lane $lane was capped ($(capped_why "$lane")); the new task starts uncapped, and the relay checks again" >&2; fi
   rm -f -- "$STATUS/$lane.capped" "$STATUS/$lane.lift" "$STATUS/$lane.spend"                 # caps count from this task
   printf '%s %s %s %s %s\n' "$(date +%s)" "$code" "$model" "$mode" "$tag" >"$STATUS/$lane.sprint"  # what sprint_close reads
-  claims_on && claims_take "$lane" "$file" "$mode"                                         # what other lanes keep off (CLAIMS)
+  claims_kept && claims_take "$lane" "$file" "$mode"                                         # what other lanes keep off (CLAIMS)
   if lessons_on; then printf '%s\n' "$picked" >"$STATUS/$lane.lessons-used"; else rm -f -- "$STATUS/$lane.lessons-used"; fi
   local lab; if [ "$agent" != claude ] && [ "$model" = default ]; then lab="$(agent_label "$agent")"; else lab="$(label_model "$model")"; fi
   printf '%s · %s\n' "$lab" "$(sprint_name "$path")" >"$STATUS/$lane.label"  # the status line's
@@ -1679,6 +1884,7 @@ cmd_launch() {
   export CC_PARALLEL_LANE="$lane" CC_PARALLEL_STATUS="$STATUS" CC_PARALLEL_BIN="$SELF" CC_PARALLEL_AGENT="$agent"
   [ "$agent" != claude ] || pace_export "$lane" "$dir"
   CC_PARALLEL_EFFORT="$(launch_effort "$mode")"; export CC_PARALLEL_EFFORT
+  handover_guard "$dir"
   "agent_${agent}_launch" "$model" "$prompt"
   die "launch: agent_${agent}_launch returned instead of starting $(agent_label "$agent")"
 }
@@ -1758,6 +1964,7 @@ cmd_restore() {
   cd "$dir" || die "restore: cannot cd to $dir"
   export CC_PARALLEL_LANE="$lane" CC_PARALLEL_STATUS="$STATUS" CC_PARALLEL_BIN="$SELF" CC_PARALLEL_AGENT="$agent"
   [ "$agent" != claude ] || pace_export "$lane" "$dir"
+  handover_guard "$dir"
   "agent_${agent}_resume" "$id" "$model"
   die "restore: agent_${agent}_resume returned instead of resuming $(agent_label "$agent")"
 }
@@ -2454,9 +2661,8 @@ pace_pct() { [[ $1 =~ ^[0-9]+(\.[0-9]+)?$ ]]; }
 task_priority() { # task file -> high | normal | low: its "**Priority:** low" line (first 12 lines), else its first tag that
   # PRIORITY_TAGS maps, else high for a review (it finishes work already paid for), else normal
   local p t x
-  p="$(head -n 12 -- "$1" 2>/dev/null | awk '{ l = tolower($0); sub(/\r$/, "", l)
-    if (match(l, /^[ \t]*(\*\*)?priority(\*\*)?:(\*\*)?[ \t]*/)) { r = substr(l, RLENGTH + 1); if (match(r, /^(high|normal|low)([^a-z]|$)/)) { sub(/[^a-z].*/, "", r); print r }; exit } }')"
-  [ -n "$p" ] && { printf '%s' "$p"; return 0; }
+  p="$(task_line priority "$1")"; p="${p%% *}"
+  case "${p,,}" in high|normal|low) printf '%s' "${p,,}"; return 0 ;; esac
   for t in $(task_tags "$1"); do for x in $PRIORITY_TAGS; do
     [ "${x%%=*}" = "$t" ] && case "${x#*=}" in high|normal|low) printf '%s' "${x#*=}"; return 0 ;; esac
   done; done
@@ -2492,6 +2698,9 @@ pace_waits() { # LANE INBOX-FILE -> 0, with PACE_WHY, while pacing holds that la
   local e f p r=0 top=""; PACE_WHY=""
   pace_lane_on "$1" && ! pace_lifted || return 1
   pace_gate; [ "$PG_GATE" -gt 0 ] || return 1
+  for e in "$TQ"/sent/*.task; do   # a shared task let through by hand (tasks let) is not paced
+    [ -e "$e" ] && [ "$(kv "$e" inbox)" = "$2" ] && [ -n "$(kv "$e" let)" ] && return 1
+  done
   for e in "$RELAY/inbox/$1"-*-launch.txt; do
     [ -e "$e" ] || break; [[ "${e##*/}" < "$2" ]] && continue
     read -r f _ <<<"$(inbox_line "$e")"; p="$(task_priority "$PROMPT_DIR/$f")"
@@ -2758,6 +2967,438 @@ cmd_report() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
+# bottleneck: where the lanes' time went, and what they waited for (docs/BOTTLENECK.md). Read-only. It needs no counting
+# ahead of time: relay.log has every state change, hold and launch, sprints.log every task's start and end, and the
+# lanes' transcripts what ran between two messages (tests, builds) and what ended each pause.
+#   bottleneck [--days N] [--lane L] [--md | --json]   the last N days (REPORT_DAYS)
+# ---------------------------------------------------------------------------------------------------------------
+bn_py() { # the reader: python3's standard library only; it opens files to read and writes none
+  cat <<'PY'
+import calendar, glob, json, os, re, statistics, sys, time
+status, relay, now, days, only, mode, session, holdfile, locks = sys.argv[1:10]
+now, days = int(now), int(days)
+cut = now - days * 86400
+lanes = []                                             # (lane, its directory, "own" when no one else works there)
+for line in sys.stdin:
+    p = line.rstrip("\n").split("\t")
+    if len(p) == 3: lanes.append(p)
+
+# What a stretch of lane time is. The order is the order of the tables; "hint" is what shortens that wait.
+KINDS = [
+    ("work", "working (thinking, reading, editing)", ""),
+    ("test", "running tests", "run fewer or narrower tests per step, or share a build cache between lanes"),
+    ("build", "building", "share a build cache between lanes"),
+    ("land", "committing, pushing, rebasing, with their checks", "land finished work through one queue, several changes at a time"),
+    ("job", "its own timer or other background job", "check what its waits are for; a sleep loop often waits longer than the job"),
+    ("lock", "a lock another lane holds", "hold the lock for less time"),
+    ("machine", "machine hold (memory, load, disk, HOLD_FILE)", "smaller builds, fewer lanes at once, or another machine"),
+    ("review", "review or the merge queue", "faster reviews, or let the next task start before the verdict"),
+    ("files", "files another lane is changing", "queue tasks that touch other files"),
+    ("held", "paused, capped or its host is away", "lift the pause or cap, or bring the host back"),
+    ("start", "its next launch getting under way", "see the HOLD lines in relay.log"),
+    ("answer", "stopped mid-task, for an answer", "answer stops sooner, or say in the task what to do in the usual cases"),
+    ("note", "paused by a note sent to it", "send the resume note sooner"),
+    ("limit", "a Claude usage limit", "pace low-value tasks so the limit is not reached"),
+    ("task", "finished, nothing queued for it", "queue more tasks, for any free lane to take (cc-parallel tasks, TASK_LANES)"),
+]
+NAME = {k: n for k, n, _ in KINDS}
+HINT = {k: h for k, _, h in KINDS}
+BUSY = ("work", "test", "build", "land")
+
+def iso(s):
+    try: return calendar.timegm(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError: return None
+def lines(path):
+    try:
+        with open(path, errors="replace") as f: yield from f
+    except OSError: return
+def minus(a, b, cuts):                                 # [a,b) without the sorted, disjoint intervals in cuts
+    for x, y in cuts:
+        if y <= a: continue
+        if x >= b: break
+        if x > a: yield a, x
+        a = max(a, y)
+        if a >= b: return
+    if a < b: yield a, b
+def clip(a, b, ivs):
+    for x, y in ivs:
+        if y > a and x < b: yield max(a, x), min(b, y)
+def merged(ivs):
+    out = []
+    for a, b in sorted(ivs):
+        if b <= a: continue
+        if out and a <= out[-1][1]: out[-1][1] = max(b, out[-1][1])
+        else: out.append([a, b])
+    return out
+
+# --- relay.log: states, launches queued and sent, why each was held, the relay's own gaps -------------------------
+states, queued, notes, hold_on = {}, {}, {}, []        # queued: lane -> file -> [from, to, [(t, reason)...]]
+off, crash, asleep, pipe = [], [], [], {"review": [], "merge": []}
+last, last_k, hold_from, rq, mq = None, None, None, {}, {}
+NAMED = re.compile(r"^([A-Za-z0-9]+)-(\d{8}T\d{6})(?:-\d\d)?-(relay|launch)\.txt$")
+def q_at(m, t):
+    try: at = calendar.timegm(time.strptime(m.group(2), "%Y%m%dT%H%M%S"))
+    except ValueError: at = t
+    return at if at <= t else t
+for line in lines(os.path.join(relay, "log", "relay.log")):
+    w = line.rstrip("\n").split(" ", 3)
+    t = iso(w[0]) if len(w) > 1 else None
+    if t is None: continue
+    k, rest = w[1], " ".join(w[2:])
+    if k == "START":
+        if last is not None and t - last > 120:
+            off.append((last, t))
+            if last_k not in ("EXIT", "TERM"): crash.append((last, t))   # it did not say goodbye: a reboot, a lost tmux server
+    elif k == "RESUME":
+        m = re.match(r"after (\d+)s", rest)
+        if m and int(m.group(1)) > 120: asleep.append((t - int(m.group(1)), t))
+    elif k == "STATE":
+        m = re.match(r"(\S+) \S+ -> (\S+)", rest)
+        if m: states.setdefault(m.group(1), []).append((t, m.group(2)))
+    elif k == "MACHINE":
+        if rest.startswith("HOLD"): hold_from = hold_from or t
+        elif rest.startswith("FREE"):
+            if hold_from: hold_on.append((hold_from, t))
+            hold_from = None
+    elif k in ("HOLD", "SENT", "REJECT", "STALE") and ": " in rest:
+        f, why = rest.split(": ", 1); m = NAMED.match(f)
+        if m and m.group(3) == "launch":
+            q = queued.setdefault(m.group(1), {}).setdefault(f, [q_at(m, t), None, []])
+            if k == "HOLD": q[2].append((t, why))
+            else: q[1] = t
+        elif m and k == "SENT":
+            x = re.search(r"\(([^ )]+)", why); notes.setdefault(m.group(1), []).append((t, x.group(1) if x else ""))
+    elif k == "REVIEW":
+        m = re.match(r"(\S+): (.+) ([0-9a-f]{8}) (queued|approve|changes|error)\b", rest)
+        if m:
+            key = (m.group(1), m.group(3))
+            if m.group(4) == "queued": rq[key] = t
+            elif key in rq: pipe["review"].append((t, t - rq.pop(key), m.group(4)))
+    elif k == "MERGE":
+        m = re.match(r"(\S+): (.+) ([0-9a-f]{8}) (queued to land|landed|\S+)", rest)
+        if m:
+            key = (m.group(1), m.group(3))
+            if m.group(4) == "queued to land": mq[key] = t
+            elif key in mq:
+                took = t - mq.pop(key)
+                if m.group(4) == "landed": pipe["merge"].append((t, took, "landed"))
+    last, last_k = t, k
+if hold_from: hold_on.append((hold_from, now))
+for v in queued.values():                              # taken out of the inbox by hand: nothing logs that, so it waited till its last HOLD
+    for f, q in v.items():
+        if q[1] is None and not os.path.exists(os.path.join(relay, "inbox", f)): q[1] = q[2][-1][0] if q[2] else q[0]
+off, asleep, hold_on = merged(off), merged(asleep), merged(hold_on)
+
+def why_kind(why):
+    for k, rx in (("limit", r"^paced: "), ("machine", r"^machine |^host hold|^held by hand|HOLD_LAUNCH_GAP|HOLD_M(IN|AX)_|memory|\bload\b|temperature"),
+                  ("review", r"in review|review asked|merge queue"), ("files", r"claims let"),
+                  ("held", r"is paused|is capped|cannot be reached"),
+                  ("start", r"still running|has not run|exit dialog|feedback-draft|no window|is at '|queued earlier|another follow-on")):
+        if re.search(rx, why): return k
+    return "held"
+
+# --- each lane's tasks: closed ones from sprints.log, the current one from its status files ------------------------
+tasks = {}
+for line in lines(os.path.join(status, "sprints.log")):
+    f = line.split()
+    if len(f) >= 7 and f[0].isdigit() and f[6].isdigit(): tasks.setdefault(f[1], []).append([int(f[6]), int(f[0]), f[2], f[5]])
+for l, _, _ in lanes:
+    f = next(lines(os.path.join(status, l + ".sprint")), "").split()
+    if len(f) < 2 or not f[0].isdigit(): continue
+    end = None
+    for x in (".done", ".done.used"):
+        d = next(lines(os.path.join(status, l + x)), "").split()
+        if len(d) > 1 and d[1].isdigit() and int(d[1]) > int(f[0]): end = max(end or 0, int(d[1]))
+    tasks.setdefault(l, []).append([int(f[0]), end, f[1], "done" if end else "running"])
+for v in tasks.values(): v.sort(key=lambda x: x[0])
+
+# --- transcripts: what the lane was doing between any two of its messages ------------------------------------------
+hold_name = re.escape(os.path.basename(holdfile)) if holdfile else r"(?!)"
+lock_names = "|".join([re.escape(os.path.basename(x.split("=", 1)[1])) for x in locks.split() if "=" in x] + [r"\bflock\b"])
+LOOPS = re.compile(r"\bsleep(\s+[\d$\"]|\()|\buntil\b|\bwhile\b")
+CLASS = [
+    ("test", re.compile(r"\bcargo\s+(\+\S+\s+)?(nextest|test|kani|fuzz|miri|bench)\b|\bkani\b|\b(py|vi)test\b|\bjest\b|\bplaywright\s+test|\bgo\s+test\b|\bctest\b"
+                        r"|\bmake\b[^|;&\n]*\b(test|check|verify)|\b(npm|pnpm|yarn)\s+(run\s+)?test|\bgradlew?\b[^|;&\n]*([tT]est|[cC]heck)|\bsmoke\S*\.sh|\b(run|bash|sh|\./)\S*tests?\S*\.sh")),
+    ("build", re.compile(r"\bcargo\s+(\+\S+\s+)?(build|check|clippy|run|doc|ndk|xtask|install)\b|\bmake\b|\bgradlew?\b|\b(npm|pnpm|yarn)\s+(run\s+)?build|\btsc\b|\bdocker\s+build|\bninja\b|\bgo\s+build\b|\bqemu-system")),
+    ("land", re.compile(r"\bgit\b[^|;&\n]*\s(commit|push|pull|fetch|rebase|merge)\b|\bgh\s+(pr|run)\b")),
+]
+WORDS = [                                              # a loop names the log or marker of what it waits for, not the command
+    ("machine", re.compile(r"\b(until|while)\b[^;\n]*(loadavg|MemAvailable)|\bwait\S*quiet|\bquiet\S*\.sh")),   # not one that only prints the load
+    ("test", re.compile(r"(?<![a-z])tests?(?![a-z])|test(ign|s?[._-])|\bTI_RC|nextest|kani|smoke|proof", re.I)),
+    ("land", re.compile(r"commit|push|gate|merge|rebase", re.I)),
+    ("build", re.compile(r"clippy|build|compil|wasm|\bcargo\b", re.I)),
+]
+def classify(tool, inp):
+    if tool in ("AskUserQuestion", "ExitPlanMode"): return "answer"
+    if tool in ("ScheduleWakeup", "CronCreate"): return "job"
+    if tool == "Poll": return "job"                    # until its result says which eval it waited for
+    inp = inp if isinstance(inp, dict) else {}
+    cmd = inp.get("command")
+    if not isinstance(cmd, str): cmd = inp.get("code") if tool == "REPL" else None
+    if not isinstance(cmd, str): return "work"         # reads, edits, helpers: the lane's own work
+    if LOOPS.search(cmd):
+        if re.search(hold_name, cmd): return "machine"
+        if re.search(lock_names, cmd): return "lock"
+    for k, rx in CLASS:
+        if rx.search(cmd): return k
+    if not LOOPS.search(cmd) and tool != "REPL": return "work"
+    return next((k for k, rx in WORDS if rx.search(cmd)), "job")
+LIMIT = re.compile(r"(hit|reached) your .{0,40}limit|usage limit|limit reached", re.I)
+
+def projects(d):
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    return {os.path.join(base, "projects", re.sub(r"[^A-Za-z0-9]", "-", p)) for p in (d, os.path.realpath(d))}
+
+def records(l, d, own):                                # the lane's messages: (t, what, detail, session)
+    known, dirs, out, seen, jobs = set(), projects(d), [], set(), {}     # jobs: tool call -> its kind
+    for line in lines(os.path.join(status, l + ".sessions")):
+        p = line.rstrip("\n").split(" ", 1)
+        if len(p) == 2 and p[1]: known.add(p[1])
+    files = {f for x in dirs for f in glob.glob(os.path.join(glob.escape(x), "*.jsonl"))} | known
+    starts = [x[0] for x in tasks.get(l, [])]
+    for f in sorted(files):
+        try:
+            if os.path.getmtime(f) < cut: continue
+        except OSError: continue
+        got, mine, evals, polls = [], own == "own" or f in known, {}, set()
+        for line in lines(f):
+            if '"type":"assistant"' not in line and '"type":"user"' not in line: continue
+            try: r = json.loads(line)
+            except ValueError: continue
+            if not isinstance(r, dict) or r.get("isSidechain") or r.get("type") not in ("assistant", "user"): continue
+            if r.get("entrypoint") == "sdk-cli" or r.get("isCompactSummary"): continue   # a headless review round; a compaction while idle
+            t = iso(r.get("timestamp") or ""); msg = r.get("message")
+            if t is None or not isinstance(msg, dict): continue
+            if not got and not mine:                   # a directory shared with other work: only sessions this lane's launches began
+                mine = any(-5 <= t - s <= 180 for s in starts)
+                if not mine: break
+            u = r.get("uuid")
+            if u in seen: continue
+            seen.add(u)
+            c = msg.get("content"); parts = c if isinstance(c, list) else [{"type": "text", "text": c if isinstance(c, str) else ""}]
+            parts = [p for p in parts if isinstance(p, dict)]
+            text = " ".join(p.get("text") or "" for p in parts if p.get("type") == "text")
+            if r["type"] == "assistant":
+                uses = [(p.get("id"), classify(p.get("name"), p.get("input"))) for p in parts if p.get("type") == "tool_use"]
+                jobs.update(uses); polls.update(p.get("id") for p in parts if p.get("name") == "Poll")
+                if r.get("isApiErrorMessage"): got.append((t, "limit" if LIMIT.search(text) else "end", None, f))
+                elif uses: got.append((t, "use", uses, f))
+                elif msg.get("stop_reason") in ("end_turn", "stop_sequence", "refusal", "max_tokens"): got.append((t, "end", None, f))
+                else: got.append((t, "say", None, f))
+            else:
+                res = [p.get("tool_use_id") for p in parts if p.get("type") == "tool_result"]
+                for p in parts:                        # REPL answers "(dispatched #N)" at once; a Poll then waits for eval N
+                    if p.get("type") != "tool_result": continue
+                    i, body = p.get("tool_use_id"), json.dumps(p.get("content"))
+                    for n in re.findall(r"\(dispatched #(\d+)", body): evals[n] = jobs.get(i, "work")
+                    if i in polls:
+                        ks = {evals.get(a or b) for a, b in re.findall(r'eval=\\?"(\d+)|#(\d+) (?:running|settled)', body)}
+                        jobs[i] = next((k for k in ("machine", "lock", "test", "build", "land") if k in ks), "job")
+                if res: got.append((t, "result", res, f))
+                elif text.startswith("[Request interrupted"): got.append((t, "end", None, f))
+                elif text.lstrip().startswith(("<command-", "<local-command")): continue
+                elif "<task-notification>" in text[:200]:
+                    m = re.search(r"<tool-use-id>([^<]+)", text); got.append((t, "job", m.group(1) if m else None, f))
+                elif r.get("turnOrigin") == "scheduled": got.append((t, "job", None, f))   # its own timer
+                else: got.append((t, "prompt", None, f))
+        out += got
+    out.sort(key=lambda x: x[0])
+    return [(t, k, (jobs.get(x) or "job") if k == "job" else {i: jobs[i] for i, _ in x} if k == "use" else x, f) for t, k, x, f in out]
+
+AUTO = re.compile(r"_(REBASE|OVERLAP|REVIEW|MERGE)_")   # notes the relay writes itself: they lift no pause
+PAUSE = re.compile(r"pause|hold|(then|and)[ _-]?stop|stand[ _-]?down|wind[ _-]?down", re.I)
+
+def lane_time(l, d, own):                              # -> the lane's stretches: [from, to, kind, task]
+    tk = tasks.get(l, [])
+    if not tk or (tk[0][0] >= now): return []
+    begin = max(cut, tk[0][0])
+    st = states.get(l, [])
+    def ivs(name): return [(t, st[i + 1][0] if i + 1 < len(st) else now) for i, (t, s) in enumerate(st) if s == name]
+    waiting, rec = ivs("waiting"), records(l, d, own)
+    segs, idle = [], []                                # busy stretches, and idle ones the transcript explains
+    pend, ends = {}, True
+    for i, (t, k, x, f) in enumerate(rec):
+        nt, nk, nx, nf = rec[i + 1] if i + 1 < len(rec) else (now, None, None, None)
+        if k == "use": pend.update(x)
+        elif k == "result":
+            for u in x: pend.pop(u, None)
+        elif k in ("end", "limit", "prompt", "job"): pend = {}
+        if nt <= t: continue
+        gap, live = nt - t, nf == f
+        if not live:                                   # its session ended here, or this is where it stands now
+            live = nk is None and gap < 3600 and bool(st) and st[-1][1] == "working"
+        if k == "limit": idle.append((t, nt, "limit")); continue
+        if k == "end" or not live:
+            idle.append((t, nt, nx if nk == "job" and nx != "answer" else None)); pend = {} if not live else pend; continue
+        cut_out = []                                   # asleep, or down and back up, inside one silent stretch: not the command's time
+        if gap >= 600: cut_out = merged(list(clip(t, nt, asleep)) + [(a, b) for a, b in off if b <= nt and b - a >= 600 and (a >= t - 60 or (a, b) in crash)])
+        for a, b in cut_out: segs.append((max(a, t), b, "off"))
+        kinds = set(pend.values()) or {"work"}
+        kind = next((q for q in ("answer", "machine", "lock", "test", "build", "land", "job") if q in kinds), "work")
+        if gap < 2: kind = "work"
+        ask = [] if kind == "answer" or gap < 60 or cut_out else list(clip(t, nt, waiting))    # a permission prompt: its state says waiting
+        for a, b in ask: segs.append((a, b, "answer"))
+        for a, b in minus(t, nt, merged(ask + cut_out)): segs.append((a, b, kind))
+    spans = [(r[0], r[1]) for r in idle] + [(a, b) for a, b, _ in segs]
+    for i, x in enumerate(tk):                         # a task with no transcript here (another agent, another host): its states
+        a, b = x[0], tk[i + 1][0] if i + 1 < len(tk) else now
+        if not any(clip(a, b, spans)): segs += [(p, q, "work") for p, q in clip(a, b, ivs("working"))]
+    busy = merged([(a, b) for a, b, _ in segs]); dark = merged(off + asleep)
+    qs = sorted(((q[0], q[1] or now, q[2]) for q in queued.get(l, {}).values()), key=lambda q: q[0])
+    out = []
+    def put(a, b, k, c):
+        a, b = max(a, begin), min(b, now)
+        if b > a: out.append([a, b, k, c])
+    def code(t):
+        c = "-"
+        for x in tk:
+            if x[0] <= t: c = x[2]
+        return c
+    for a, b, k in segs: put(a, b, k, code(a))
+    def nothing(a, b, k, c):                           # idle time, less what the relay was not there to see
+        for p, q in clip(a, b, dark): put(p, q, "off", c)
+        for p, q in minus(a, b, dark): put(p, q, k, c)
+    def between(a, b, c):                              # after done: held for a reason, or nothing queued
+        rest = [(a, b)]
+        for qa, qb, why in qs:
+            nxt = []
+            for p, q in rest:
+                x, y = max(p, qa), min(q, qb)
+                if x >= y: nxt.append((p, q)); continue
+                if p < x: nxt.append((p, x))
+                if y < q: nxt.append((y, q))
+                marks = [(t, why_kind(w)) for t, w in why] or [(qa, "start")]
+                marks = [(qa, marks[0][1])] + marks[1:] + [(qb, None)]
+                for (m, k), (n, _) in zip(marks, marks[1:]):
+                    if min(n, y) > max(m, x): nothing(max(m, x), min(n, y), k, c)
+            rest = nxt
+        for p, q in rest: nothing(p, q, "task", c)
+    def inside(a, b, c, since):                               # mid-task and idle: what ended it says what it waited for
+        known = []
+        for p, q, k in idle:
+            if k and p < b and q > a: x, y = max(a, p), min(b, q); known.append((x, y)); nothing(x, y, k, c)
+        ns = [(t, n) for t, n in notes.get(l, []) if t >= since and not AUTO.search(n)]
+        for p, q in minus(a, b, merged(known)):
+            if q - p < 300 and any(p == x[0] for x in tk): nothing(p, q, "start", c); continue   # its session is coming up
+            before = [n for t, n in ns if t <= p + 60]
+            nothing(p, q, "note" if before and PAUSE.search(before[-1]) and not re.search(r"resume", before[-1], re.I) else "answer", c)
+    for i, (s, e, c, o) in enumerate(tk):
+        nxt = tk[i + 1][0] if i + 1 < len(tk) else now
+        e = min(e, nxt) if e else nxt
+        for a, b in minus(max(s, begin), max(e, begin), busy): inside(a, b, c, s)
+        for a, b in minus(max(e, begin), max(nxt, begin), busy): between(a, b, c)
+    out.sort(key=lambda x: x[0])
+    join = []
+    for x in out:                                      # one wait is one wait, though several records make it up
+        if join and join[-1][2] == x[2] and x[0] - join[-1][1] <= 1: join[-1][1] = max(x[1], join[-1][1])
+        else: join.append(x)
+    return join
+
+every = {l: lane_time(l, d, own) for l, d, own in lanes if only in ("", l)}
+every = {l: v for l, v in every.items() if v}
+def dur(s): return "%dh%02dm" % (s // 3600, s % 3600 // 60) if s >= 3600 else "%dm%02ds" % (s // 60, s % 60)
+def med(v): return int(statistics.median(v)) if v else 0
+def stamp(t): return time.strftime("%d %b %H:%M", time.gmtime(t))
+
+tot, per, runs = {}, {}, {}
+for l, v in every.items():
+    p = per.setdefault(l, {})
+    for a, b, k, c in v:
+        tot[k] = tot.get(k, 0) + b - a; p[k] = p.get(k, 0) + b - a
+        if b - a >= 60: runs.setdefault(k, []).append(b - a)
+on = sum(s for k, s in tot.items() if k != "off")
+edges = []                                             # how many lanes were busy, or building and testing, at once
+for v in every.values():
+    for a, b, k, c in v:
+        if k in BUSY: edges += [(a, 1, 0), (b, -1, 0)]
+        if k in ("test", "build"): edges += [(a, 0, 1), (b, 0, -1)]
+edges.sort(); at, n, h = None, 0, 0; busy_at, heavy_at = {}, {}
+for t, x, y in edges:
+    if at is not None: busy_at[n] = busy_at.get(n, 0) + t - at; heavy_at[h] = heavy_at.get(h, 0) + t - at
+    at = t; n += x; h += y
+span = now - min((v[0][0] for v in every.values()), default=now)
+dark_s = sum(b - a for a, b in clip(now - span, now, merged(off + asleep)))
+ended = [x for l in every for x in tasks.get(l, []) if x[1] and x[1] >= now - span and x[3] != "running"]
+landed = [x for x in ended if x[3] == "done"]
+hold_s = sum(b - a for a, b in clip(now - span, now, hold_on))
+waits = sorted(((b - a, l, a, k, c) for l, v in every.items() for a, b, k, c in v if k not in BUSY + ("off",)), reverse=True)
+after = {k: [x for x in v if x[0] >= now - span] for k, v in pipe.items()}
+
+if mode == "json":
+    print(json.dumps({"session": session, "from": now - span, "to": now, "seconds": tot, "lanes": per, "tasks_ended": len(ended), "tasks_done": len(landed),
+        "median_wait": {k: med(v) for k, v in runs.items()}, "waits": {k: len(v) for k, v in runs.items()}, "busy_lanes_seconds": busy_at, "building_lanes_seconds": heavy_at,
+        "relay_off_seconds": dark_s, "machine_hold_seconds": hold_s, "after_done": {k: {"count": len(v), "median": med([x[1] for x in v])} for k, v in after.items()},
+        "longest": [{"lane": l, "from": a, "seconds": s, "kind": k, "task": c} for s, l, a, k, c in waits[:20]]}, sort_keys=True))
+    sys.exit()
+
+md = mode == "md"
+def head(s): print("\n### %s\n" % s if md else "\n" + s)
+def table(rows):
+    if md:
+        for i, r in enumerate(rows):
+            print("| " + " | ".join(r) + " |")
+            if i == 0: print("|" + "---|" * len(r))
+        return
+    w = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows: print("  " + "  ".join(c.ljust(w[i]) for i, c in enumerate(r)).rstrip())
+print(("## What slows the lanes: %s, last %d day(s)%s\n" if md else "bottleneck: %s, the last %d day(s)%s") % (session, days, ", lane " + only if only else ""))
+if not on: print("no lane had a task on record in that time"); sys.exit()
+if now - span > cut + 3600: print("(the record of tasks starts %s UTC, so this covers %s)" % (stamp(now - span), dur(span)))
+pct = lambda s, of=on: "%d%%" % (100 * s / of + 0.5) if of else "-"
+b = sum(tot.get(k, 0) for k in BUSY); lost = sorted(((s, k) for k, s in tot.items() if k not in BUSY + ("off",)), reverse=True)
+print("%s of lane time: %s busy, %s waiting. %d task(s) done, %.1f a day" % (dur(on), pct(b), pct(on - b), len(landed), len(landed) * 86400 / max(span, 1)))
+if dark_s >= 3600: print("the machine was asleep or the relay off for %s of %s (%s): left out of every share below" % (dur(dark_s), dur(span), pct(dark_s, span)))
+if lost:
+    s, k = lost[0]
+    print("biggest wait: %s, %s of lane time (%s). What helps: %s" % (NAME[k], pct(s), dur(s), HINT[k]))
+head("Where lane time went")
+rows = [["WHAT", "TIME", "SHARE", "TIMES", "MEDIAN", "LONGEST"]]
+for k, name, _ in KINDS:
+    if tot.get(k): r = runs.get(k, []); rows.append([name, dur(tot[k]), pct(tot[k]), str(len(r)), dur(med(r)) if r else "-", dur(max(r)) if r else "-"])
+table(rows)
+print(("\n" if md else "  ") + "(TIMES counts stretches of a minute or more)")
+head("By lane, share of its time")
+cols = [k for k, _, _ in KINDS if tot.get(k, 0) >= on / 200]
+rows = [["LANE", "TIME"] + [k.upper() for k in cols]]
+for l, p in per.items():
+    o = sum(s for k, s in p.items() if k != "off"); rows.append([l, dur(o)] + [pct(p.get(k, 0), o) for k in cols])
+table(rows)
+if len(per) > 1:
+    head("Lanes busy at once")
+    live = max(span - dark_s, 1); most = max(busy_at, default=0)
+    print(("" if md else "  ") + "%.1f of %d on average, %d at most; %.1f building or testing on average, %d at most" % (
+        sum(n * s for n, s in busy_at.items()) / live, len(per), most, sum(n * s for n, s in heavy_at.items()) / live, max(heavy_at, default=0)))
+    if hold_s: print(("\n" if md else "  ") + "HOLD_FILE or a machine limit held launches for %s of it" % dur(hold_s))
+if after["review"] or after["merge"]:
+    head("After a task is done (a lane may already be on its next one)")
+    for k, what in (("review", "review: done to verdict"), ("merge", "merge queue: approved to landed")):
+        v = [x[1] for x in after[k]]
+        if v: print(("- " if md else "  ") + "%s: %d, median %s, longest %s" % (what, len(v), dur(med(v)), dur(max(v))))
+head("Longest waits")
+table([["LANE", "FROM (UTC)", "TIME", "TASK", "WAITING FOR"]] + [[l, stamp(a), dur(s), c, NAME[k]] for s, l, a, k, c in waits[:10]])
+PY
+}
+cmd_bottleneck() {
+  local days="$REPORT_DAYS" lane="" mode=text l d own use="usage: cc-parallel bottleneck [--days N] [--lane L] [--md | --json]"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --days) [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "bottleneck: --days takes a whole number of days"; days="$2"; shift 2 ;;
+      --lane) is_lane "${2:-}" || die "bottleneck: no lane '${2:-}'"; lane="$2"; shift 2 ;;
+      --md) mode=md; shift ;;
+      --json) mode=json; shift ;;
+      *) die "bottleneck: $use" ;;
+    esac
+  done
+  [[ $days =~ ^[1-9][0-9]*$ ]] || die "bottleneck: REPORT_DAYS must be a whole number of days"
+  command -v python3 >/dev/null 2>&1 || die "bottleneck: python3 is needed to read the lanes' transcripts"
+  need_repo
+  for l in $LANES; do
+    d="$(lane_dir "$l")"; own=own; [ "$d" = "$REPO" ] && own=shared   # the main checkout may hold sessions that were no lane's
+    printf '%s\t%s\t%s\n' "$l" "$d" "$own"
+  done | python3 -I -c "$(bn_py)" "$STATUS" "$RELAY" "$(date +%s)" "$days" "$lane" "$mode" "$SESSION" "$HOLD_FILE" "$LOCKS"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
 # plan: one goal split across lanes (docs/PLANS.md). A plan is a directory $PLANS/<code>/ holding plan.md and its
 # sprint files. Lines of plan.md that start with "lane" are the plan; everything else is for people:
 #   lane <LANE> <sprint file> <model> <mode> touch=<glob>[,<glob>...]
@@ -2779,7 +3420,7 @@ glob_prefix() { local g="$1"; g="${g%%[\*\?\[]*}"; printf '%s' "${g#./}"; }   # 
 globs_overlap() { # "a,b" "c,d" -> 0 when any two may name the same file (by literal prefix: errs towards overlap)
   local x y px py; local IFS=,
   for x in $1; do for y in $2; do
-    px="$(glob_prefix "$x")"; py="$(glob_prefix "$y")"
+    px="${x%%[\*\?\[]*}"; px="${px#./}"; py="${y%%[\*\?\[]*}"; py="${py#./}"   # as glob_prefix, without a fork: the queue asks often
     case "$px" in "$py"*) return 0 ;; esac; case "$py" in "$px"*) return 0 ;; esac
   done; done; return 1
 }
@@ -3169,6 +3810,7 @@ cmd_conflicts() { # conflicts [--now]: the overlaps the relay last saw; --now re
 # A ground (read-only) or resume launch claims nothing and is never held. `cc-parallel claims let LANE` lets the
 # lane's next launch through once.
 # ---------------------------------------------------------------------------------------------------------------
+claims_kept() { claims_on || tq_on; }   # the shared queue keeps off open tasks' Files too, so it needs them noted
 claims_on() { case "${CLAIMS,,}" in on|1|true|yes) true ;; *) false ;; esac; }
 task_files() { # task file -> its claimed globs, comma separated ("" when it has none): "**Files:** a/*, b.md" or "Files: a/"
   head -n 12 -- "$1" 2>/dev/null | awk '{ l = $0; sub(/\r$/, "", l)
@@ -3203,24 +3845,25 @@ claims_take() { # LANE FILE MODE: the lane's claim for this launch (none for gro
   if [ -z "$g" ]; then rm -f -- "$STATUS/$1.claims"; return 0; fi
   printf '%s %s\n%s\n' "$(task_code "$PROMPT_DIR/$2")" "$(date +%s)" "$g" >"$STATUS/.$1.claims.$$" && mv -f -- "$STATUS/.$1.claims.$$" "$STATUS/$1.claims"
 }
-claims_block() { # LANE FILE MODE -> 0, with CLAIM_WHY, when the launch must wait: its claims meet another lane's work
+claims_block() { # LANE FILE MODE -> 0, with CLAIM_WHY (and CLAIM_BY, that lane), when the launch must wait: its claims meet another lane's work
   claims_on || return 1
   case "$3" in ground|resume) return 1 ;; esac
   case "$(task_code "$PROMPT_DIR/$2")" in REVIEW-*) return 1 ;; esac
   [ -f "$STATUS/$1.claims-let" ] && return 1
-  local mine o f g hit b bs="" d; local -a gs
+  local mine o f g hit b bs="" d; local -a gs; CLAIM_BY=""
   mine="$(task_files "$PROMPT_DIR/$2")"; [ -n "$mine" ] || return 1
   IFS=, read -r -a gs <<<"$mine"
   if conflict_on; then b="$(conflict_base)"; [ -n "$b" ] && bs="$(cgit -C "$REPO" rev-parse -q --verify "$b^{commit}" 2>/dev/null)"; fi
   for o in $LANES; do
     [ "$o" = "$1" ] && continue
+    CLAIM_BY="$o"
     if claim_open "$o" && globs_overlap "$mine" "$CL_GLOBS"; then
       CLAIM_WHY="its Files ($mine) overlap lane $o's open task $CL_CODE ($CL_GLOBS); waits for $o to run done (or: cc-parallel claims let $1)"
       return 0
     fi
     conflict_on && ! is_remote "$o" && [ -s "$STATUS/$o.files" ] || continue
     d="$(lane_dir "$o")"; hit=""
-    [ "$d" = "$(lane_dir "$1")" ] && continue
+    [ "$1" != - ] && [ "$d" = "$(lane_dir "$1")" ] && continue   # -: no lane yet (the shared queue asks)
     while IFS= read -r f; do
       [ -n "$f" ] || continue
       for g in "${gs[@]}"; do
@@ -3354,7 +3997,7 @@ overlap_landed() { # LANE LANDED-FILES: the merge queue landed LANE's work; lane
   done
   act_mode >/dev/null || return 0
   for o in $LANES; do
-    [ "$o" = "$l" ] && continue; [ -f "$STATUS/$o.files" ] || continue
+    [ "$o" = "$l" ] && continue; [ -f "$STATUS/$o.files" ] || continue; batch_mate "$o" && continue
     case "$told" in *" $o "*) continue ;; esac
     n="$(grep -Fx -f <(printf '%s\n' "$2") "$STATUS/$o.files" 2>/dev/null)"; [ -n "$n" ] || continue
     sprint_open "$o" || continue
@@ -3400,7 +4043,9 @@ cmd_status() {
   local pg; for pg in "$PLANS"/*/go; do [ -e "$pg" ] || continue; pg="$(basename -- "$(dirname -- "$pg")")"; echo "plan $pg: $(plan_summary "$pg")"; done
   conflict_status
   claims_status
+  handover_status
   review_status
+  tq_status
   issues_status
   merge_status
   echo
@@ -3412,6 +4057,7 @@ cmd_status() {
     [ -n "$rv" ] && [ "$rv" != "$VERSION" ] && printf ' (this cc-parallel is %s: restart the relay window to pick it up)' "$VERSION"
     echo
   else echo "relay:  not running (cc-parallel up starts it)"; fi
+  upd_rolled_back && echo "update: $(upd_bad_text)"
   local rh rs rt rw
   while read -r rh; do
     rs=""; rt=""; rw=""; [ -f "$REMOTE/$(host_key "$rh").state" ] && read -r rs rt rw <"$REMOTE/$(host_key "$rh").state"
@@ -3427,9 +4073,10 @@ cmd_status() {
   elif file_hold; then echo "hold:   HOLD, launches wait: $HOLD_WHY"
   else echo "hold:   FREE ($HOLD_FILE)"; fi
   local lkn lkd; while IFS=$'\t' read -r lkn lkd; do echo "lock:   $lkn $(lock_line "$lkn" "$lkd")"; done < <(lock_list)
-  if ! pressure_on; then echo "machine: not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD or HOLD_MAX_TEMP_C set)"
+  if ! pressure_on; then echo "machine: not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD, HOLD_MAX_TEMP_C or HOLD_MIN_FREE_GB set)"
   elif READ_ONLY=1 machine_busy; then echo "machine: BUSY, launches wait: $BUSY_WHY · $(machine_seen)"
   else echo "machine: OK · $(machine_seen) ($(pressure_limits))"; fi
+  disk_line
   local p f n=0 why t r
   for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] && n=$((n + 1)); done
   echo "inbox:  $n waiting"
@@ -3455,6 +4102,7 @@ cmd_status() {
     dash_ctl_on && printf '; controls on (token needed to use them)'; echo
   else echo "dash:   off (DASH=on shows the wall as a read-only web page)"; fi
   ntfy_status
+  { ntfy_on || dash_on; } && on_val "$SIGNIN_CHECK" && signin_used && echo "signin: $(signin_words)"
   if [ -z "$WAKE_CMD" ]; then echo "wake:   off (WAKE_CMD is empty)"; return 0; fi
   local pend=0 quiet=0 _t _l nm _p bp
   if [ -s "$WAKE/pending" ]; then
@@ -3669,12 +4317,12 @@ cmd_doctor() {
   else d_ok "HOLD_FILE $HOLD_FILE says FREE"; fi
 
   # Machine pressure.
-  if ! pressure_on; then d_ok "machine pressure is not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD or HOLD_MAX_TEMP_C)"
+  if ! pressure_on; then d_ok "machine pressure is not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD, HOLD_MAX_TEMP_C or HOLD_MIN_FREE_GB)"
   else
     machine_read
     local k v r
     local u
-    for k in "HOLD_MIN_FREE_MB:M_FREE_MB: MB:free RAM" "HOLD_MAX_LOAD:M_LOAD:/core:load" "HOLD_MAX_TEMP_C:M_TEMP:°C:temperature"; do
+    for k in "HOLD_MIN_FREE_MB:M_FREE_MB: MB:free RAM" "HOLD_MAX_LOAD:M_LOAD:/core:load" "HOLD_MAX_TEMP_C:M_TEMP:°C:temperature" "HOLD_MIN_FREE_GB:M_DISK_GB: GB:free disk"; do
       IFS=: read -r v r u _ <<<"$k"; [ -n "${!v}" ] || continue
       if [ -n "${!r}" ]; then d_ok "$v=${!v}: this machine reads ${k##*:} ${!r}$u"
       else d_warn "$v=${!v}: this machine has no ${k##*:} reading, so it is ignored"; fi
@@ -3724,6 +4372,7 @@ cmd_doctor() {
   # Review and the merge queue.
   review_doctor
   claims_doctor
+  tq_doctor
   issues_doctor
   pace_doctor
   if [ -n "$ON_CHANGE" ]; then
@@ -3743,6 +4392,7 @@ cmd_doctor() {
   if [ -n "$GC_GLOBS" ]; then
     local fg; fg="$(free_gb)"
     [ -n "$fg" ] && { [ "$fg" -lt "$GC_MIN_FREE_GB" ] && d_warn "$fg GB free on the lanes' disk, under GC_MIN_FREE_GB ($GC_MIN_FREE_GB)" || d_ok "$fg GB free on the lanes' disk"; }
+    [[ $HOLD_MIN_FREE_GB =~ ^[0-9]+$ ]] && [ "$HOLD_MIN_FREE_GB" -ge "$GC_MIN_FREE_GB" ] && d_warn "HOLD_MIN_FREE_GB ($HOLD_MIN_FREE_GB) is not under GC_MIN_FREE_GB ($GC_MIN_FREE_GB): launches stop before cleanup starts"
   fi
   case "$AUTO_UPDATE" in
     off) d_ok "AUTO_UPDATE is off: after an upgrade, restart the relay yourself" ;;
@@ -3755,6 +4405,12 @@ cmd_doctor() {
       [[ $AUTO_UPDATE_EVERY =~ ^[0-9]+$ ]] || d_fail "AUTO_UPDATE_EVERY ($AUTO_UPDATE_EVERY) is not a number of seconds" ;;
     *) d_fail "AUTO_UPDATE is \"$AUTO_UPDATE\": it must be off, restart or pull" ;;
   esac
+  if [ "$AUTO_UPDATE" = pull ]; then
+    if on_val "$AUTO_UPDATE_ROLLBACK"; then d_ok "a pulled version is watched for $(upd_watch)s and taken back when the relay fails on it (AUTO_UPDATE_ROLLBACK)"
+    else d_warn "AUTO_UPDATE_ROLLBACK is off: a pulled version that breaks the relay stays installed"; fi
+  fi
+  local uw; for uw in AUTO_UPDATE_WATCH AUTO_UPDATE_STALL; do [[ ${!uw} =~ ^[1-9][0-9]*$ ]] || d_fail "$uw (${!uw}) is not a number of seconds"; done
+  upd_rolled_back && d_warn "$(upd_bad_text)"
   local ek ev; for ek in task sprint ground; do ev="EFFORT_$ek"; case "${!ev}" in ""|low|medium|high|xhigh) ;; *) d_fail "$ev is \"${!ev}\": it must be empty, low, medium, high or xhigh" ;; esac; done
   case "$API_RESUME" in on|off) ;; *) d_fail "API_RESUME is \"$API_RESUME\": it must be on or off" ;; esac
   local lke; for lke in $LOCKS; do
@@ -3780,6 +4436,7 @@ cmd_doctor() {
     else d_ok "the dash page was written $(age_str $(( now_s - pa ))) ago"; fi
   fi
   ntfy_doctor
+  signin_doctor
 
   echo; echo "doctor: $nok ok, $nwarn warning(s), $nfail failure(s)"
   [ "$nfail" -eq 0 ]
@@ -3848,7 +4505,7 @@ dash_card() { # lane now -> one lane's card in $card (and lane_look's look_* for
 }
 # needs_list: what waits on a person now, one line each: KIND<TAB>LANE<TAB>KEY<TAB>TEXT (LANE is "-" for none). KEY
 # changes when the thing happens again (a newer STOP file, a new wait, a new cap), so ntfy sends each one once. Kinds:
-#   stop waiting capped paused gate hold machine held. The dash's "Needs you" box and ntfy_tick both read it.
+#   stop waiting capped paused gate rollback hold machine held signin reviews offline disk. The dash's "Needs you" box and ntfy_tick both read it.
 needs_list() {
   local l st ts lab m e cnt=0 old="" oldf="" f p why
   for l in $LANES; do
@@ -3865,10 +4522,14 @@ needs_list() {
       printf 'paused\t%s\tpaused:%s:%s\tlane %s is paused %s\n' "$l" "$l" "$e" "$l" "$(paused_why "$l")"; fi
     if gate_holds "$l"; then printf 'gate\t%s\tgate:%s:%s\t%s\n' "$l" "$l" "$(cksum <"$STATUS/$l.gate" | cut -d' ' -f1)" "$GATE_WHY"; fi
   done
+  if upd_rolled_back; then printf 'rollback\t-\trollback:%s:%s\t%s\n' "$UB_V" "$UB_AT" "$(upd_bad_text)"; fi
   if hand_hold; then e=""; read -r e _ <"$HAND_HOLD"; printf 'hold\t-\thold:%s\tlaunches are %s\n' "$e" "$HOLD_WHY"
   elif { [ -n "$HOLD_FILE" ] || pressure_on; } && machine_hold; then printf 'machine\t-\tmachine:held\tlaunches wait: %s\n' "$HOLD_WHY"; fi
   for p in "$RELAY"/inbox/*-launch.txt; do   # the oldest launch the relay has held, once it has waited NTFY_HELD_MIN
-    [ -e "$p" ] || continue; m="$(basename -- "$p")"; pace_waits "${m%%-*}" "$m" && continue   # it waits on purpose, and goes by itself
+    [ -e "$p" ] || continue
+    l="$(basename -- "$p")"; l="${l%%-*}"   # a launch that waits for a machine that is off is told once, as offline
+    ntfy_wants offline && is_remote "$l" && host_is_down "$(lane_host "$l")" && continue
+    m="$(basename -- "$p")"; pace_waits "$l" "$m" && continue   # it waits on purpose, and goes by itself
     cnt=$((cnt + 1)); m="$(mtime "$p")" || continue
     { [ -z "$old" ] || [ "$m" -lt "$old" ]; } && { old="$m"; oldf="$(basename -- "$p")"; }
   done
@@ -3876,10 +4537,53 @@ needs_list() {
     why="$(held_why "$oldf")"
     [ -n "$why" ] && printf 'held\t%s\theld:%s\t%s launch(es) waiting, the oldest for %s: %s\n' "${oldf%%-*}" "$oldf" "$cnt" "$(age_str $(( $(date +%s) - old )))" "${why#* }"
   fi
+  needs_signin; needs_reviews; needs_offline; needs_disk
   return 0
+}
+needs_signin() { # the Claude Code sign-in on this machine ends soon, may have ended, or is gone (from signin_check's file)
+  on_val "$SIGNIN_CHECK" && [ -f "$SIGNIN_FILE" ] || return 0
+  local st at early end outs since now_s d="$SIGNIN_WARN_DAYS" how="run claude auth login on the relay's machine"
+  read -r st at early end outs since <"$SIGNIN_FILE"; now_s="$(date +%s)"
+  [[ "$at$early$end$outs$since" =~ ^[0-9]+$ ]] && [ $((now_s - at)) -lt 86400 ] || return 0   # an old answer says nothing
+  [[ $d =~ ^[0-9]+$ ]] || d=3
+  if [ "$st" = out ]; then
+    [ "$outs" -lt 2 ] || printf 'signin\t-\tsignin:out:%s\tClaude Code is signed out: lanes and reviews fail until you %s\n' "$since" "$how"
+  elif [ "$end" -eq 0 ]; then return 0
+  elif [ "$now_s" -ge "$end" ]; then
+    printf 'signin\t-\tsignin:ended:%s\tthe Claude sign-in may have ended (%s): %s\n' "$(ep_day "$end")" "$(ep_day "$end")" "$how"
+  elif [ "$now_s" -ge "$early" ]; then
+    printf 'signin\t-\tsignin:now:%s\tthe Claude sign-in can end any time now, by %s: %s\n' "$(ep_day "$end")" "$(ep_day "$end")" "$how"
+  elif [ "$now_s" -ge $((early - d * 86400)) ]; then
+    printf 'signin\t-\tsignin:soon:%s\tthe Claude sign-in ends between %s and %s: before then, %s\n' "$(ep_day "$end")" "$(ep_day "$early")" "$(ep_day "$end")" "$how"
+  fi
+}
+needs_reviews() { # reviews that fail one after another: one line for the whole run of failures, keyed by when it began
+  review_on && [ -f "$REVIEWS/log" ] || return 0
+  local n since; read -r n since < <(awk '{ if ($5 == "error") { if (!n++) s = $1 } else n = 0 } END { print n + 0, s + 0 }' "$REVIEWS/log")
+  [ "$n" -lt 3 ] || printf 'reviews\t-\treviews:%s\tthe last %s reviews all failed, so finished work goes on unreviewed (cc-parallel doctor)\n' "$since" "$n"
+}
+needs_offline() { # a lane's machine that cannot be reached, once that has lasted and only while it holds work up: a lane
+  # there was mid-task, or has a launch or relay queued. A machine closed with nothing to do is no news; nor is a paused lane's.
+  local h l s at st min="$NTFY_OFFLINE_MIN" ls n now_s; any_remote || return 0
+  now_s="$(date +%s)"; [[ $min =~ ^[0-9]+$ ]] || min=15
+  while read -r h; do
+    s="" at=""; [ -f "$REMOTE/$(host_key "$h").state" ] && read -r s at _ <"$REMOTE/$(host_key "$h").state"
+    [ "$s" = down ] && [[ $at =~ ^[0-9]+$ ]] && [ $((now_s - at)) -ge $((min * 60)) ] || continue
+    ls="" n=0
+    for l in $LANES; do
+      [ "$(lane_host "$l")" = "$h" ] && ! lane_paused "$l" || continue
+      st=""; [ -f "$STATUS/$l" ] && read -r st _ <"$STATUS/$l"
+      case "$st" in working|waiting|starting) ;; *) compgen -G "$RELAY/inbox/$l-*.txt" >/dev/null || continue ;; esac
+      ls="$ls${ls:+, }$l"; n=$((n + 1))
+    done
+    [ "$n" -gt 0 ] || continue
+    printf 'offline\t%s\toffline:%s:%s\tthe machine of lane%s %s has been unreachable for %s, with work waiting. Closed on purpose? Pause the lane.\n' \
+      "$([ "$n" -eq 1 ] && printf '%s' "$ls" || printf -- -)" "$(host_key "$h")" "$at" "$([ "$n" -eq 1 ] || printf s)" "$ls" "$(age_str $((now_s - at)))"
+  done < <(remote_hosts)
 }
 need_btns() { # KIND LANE -> the dash's buttons for one "Needs you" line (the same controls ntfy's buttons send)
   case "$1" in
+    offline) [ "$2" = - ] || dash_btn pause "$2" "Pause $2" ;;
     stop|waiting) lane_paused "$2" || dash_btn pause "$2" "Pause $2" ;;
     capped) case "$(capped_scope "$2")" in plan:*) ;; *) dash_btn lift "$2" "Lift caps" warn ;; esac ;;
     paused) dash_btn resume "$2" "Resume $2" ;;
@@ -3942,7 +4646,7 @@ footer { margin-top: 22px; margin-bottom: 40px; font-size: 12px; }
 button { font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); cursor: pointer; }
 button.warn { border-color: var(--waiting); color: var(--waiting); } .note { border-left: 4px solid var(--done); padding-left: 8px; margin-top: 10px; }
 .needs li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; border-left: 4px solid var(--k, var(--waiting)); padding-left: 8px; }
-.needs li p { flex: 1 1 220px; overflow-wrap: anywhere; } .needs .k-stop { --k: var(--stop); } .needs .k-hold, .needs .k-machine, .needs .k-held { --k: var(--done); }
+.needs li p { flex: 1 1 220px; overflow-wrap: anywhere; } .needs .k-stop, .needs .k-signin, .needs .k-reviews { --k: var(--stop); } .needs .k-hold, .needs .k-machine, .needs .k-held, .needs .k-offline { --k: var(--done); }
 .needs .ok { border: 0; padding: 0; }
 /* a phone: room for a thumb, the notch and the badge; the header stays in view while you scroll */
 body { padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) calc(48px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
@@ -4288,18 +4992,26 @@ ntfy_need() { # KIND LANE TEXT: a needs_list line as a notification, with the bu
               *) ntfy_send capped "Parallel: lane $l capped" "$t" high money_with_wings "ctl:lift:$l:Lift caps" "view:Open dash" ;; esac ;;
     paused) ntfy_send paused "Parallel: lane $l paused" "$t" low pause_button "ctl:resume:$l:Resume $l" "view:Open dash" ;;
     gate) ntfy_send gate "Parallel: lane $l waits on its review" "$t" default memo "ctl:ungate:$l:Let next task start" "view:Open dash" ;;
+    rollback) ntfy_send rollback "Parallel: went back to the version before" "$t" high rewind "view:Open dash" ;;
     hold) ntfy_send hold "Parallel: launches held by hand" "$t" default pause_button "ctl:release::Release launches" "view:Open dash" ;;
     machine) ntfy_send machine "Parallel: launches held" "$t" low pause_button "view:Open dash" ;;
+    signin) ntfy_send signin "Parallel: Claude sign-in" "$t" high key "view:Open dash" ;;
+    reviews) ntfy_send reviews "Parallel: reviews keep failing" "$t" high warning "view:Open dash" ;;
+    offline) if [ "$l" = - ]; then ntfy_send offline "Parallel: a machine is offline" "$t" default electric_plug "view:Open dash"
+             else ntfy_send offline "Parallel: lane $l is offline" "$t" default electric_plug "ctl:pause:$l:Pause $l" "view:Open dash"; fi ;;
+    disk) ntfy_send disk "Parallel: disk space is low" "$t" high floppy_disk "view:Open dash" ;;
     held) if hand_hold; then ntfy_send held "Parallel: launches waiting" "$t" default hourglass "ctl:release::Release launches" "view:Open dash"
           else ntfy_send held "Parallel: launches waiting" "$t" default hourglass "view:Open dash"; fi ;;
   esac
 }
 ntfy_land() { # ON_CHANGE-EVENT LANE: a review or merge outcome, as it happens (land_event)
-  local k; case "$1" in review-changes|review-error) k=review ;; merge-conflict|merge-failed) k=merge ;; merged) k=merged ;; review-approve) k=approved ;; *) return 0 ;; esac
+  local k; case "$1" in review-changes|review-error) k=review ;; merge-conflict|merge-failed) k=merge ;; merged) k=merged ;; review-approve) k=approved ;; tasks-low) k=tasks ;; *) return 0 ;; esac
   ntfy_on && ntfy_wants "$k" && command -v curl >/dev/null 2>&1 || return 0
   case "$1" in
     review-changes) ntfy_send review "Parallel: lane $2 review asks for changes" "Lane $2's review asked for changes. It goes back to the lane$(gate_holds "$2" && echo ", and its next task waits"): let the next task start if you'll take it as it is." default memo "ctl:ungate:$2:Let next task start" "view:Open dash" ;;
-    review-error) ntfy_send review "Parallel: lane $2 review failed" "The review of lane $2's work could not finish (cc-parallel review)." high warning "ctl:ungate:$2:Let next task start" "view:Open dash" ;;
+    tasks-low) ntfy_send tasks "Parallel: the task queue runs low" "$(first_line "$STATE_DIR/tasks/low"). Add more: cc-parallel tasks add FILE" default hourglass "view:Open dash" ;;
+    review-error) review_on && ntfy_wants reviews && [ "$(review_failing)" -ge 3 ] && return 0   # one "reviews" line tells the rest
+      ntfy_send review "Parallel: lane $2 review failed" "The review of lane $2's work could not finish$(handover_on && echo ", so it was not pushed") (cc-parallel review)." high warning "ctl:ungate:$2:Let next task start" "view:Open dash" ;;
     merge-conflict) ntfy_send merge "Parallel: lane $2 conflicts" "Lane $2's work conflicts with the target; it did not land (cc-parallel merge)." high warning "view:Open dash" ;;
     merge-failed) ntfy_send merge "Parallel: lane $2 tests failed" "Lane $2's work failed MERGE_TEST; it did not land (cc-parallel merge)." high warning "view:Open dash" ;;
     merged) ntfy_send merged "Parallel: lane $2 landed" "Lane $2's work landed." low white_check_mark "view:Open dash" ;;
@@ -4310,7 +5022,7 @@ ntfy_tick() { # the relay, each poll: each new needs_list line in NTFY_EVENTS on
   ntfy_on || return 0
   if ! command -v curl >/dev/null 2>&1; then [ -n "${NTFY_NOCURL:-}" ] || blog "NTFY not sent: curl is not installed"; NTFY_NOCURL=1; return 0; fi
   ntfy_dir || return 0
-  local k l key txt seen="" cur="" sent=0 more=0 now_s f e short=""; now_s="$(date +%s)"
+  local k l key txt seen="" cur="" sent=0 more=0 now_s f e h short=""; now_s="$(date +%s)"
   [ "$NTFY_DETAIL" = short ] && short=1
   e="$(cat "$NTFY_DIR/fail_at" 2>/dev/null)"   # the server failed lately: try again after a minute, not every poll
   [[ $e =~ ^[0-9]+$ ]] && [ $(( now_s - e )) -lt 60 ] && return 0
@@ -4325,6 +5037,11 @@ ntfy_tick() { # the relay, each poll: each new needs_list line in NTFY_EVENTS on
     cur+="$key"$'\n'
     ntfy_wants "$k" || continue
     grep -qxF -- "$key" <<<"$seen" && continue
+    if [ "$k" = offline ]; then   # a machine opened and closed again: at most one a machine every 12 hours
+      f="$NTFY_DIR/offline.$(cut -d: -f2 <<<"$key")"; e="" h=""; [ -f "$f" ] && read -r e h <"$f"
+      [[ $e =~ ^[0-9]+$ ]] && [ "$h" != "$key" ] && [ $((now_s - e)) -lt 43200 ] && continue
+      printf '%s %s\n' "$now_s" "$key" >"$f"
+    fi
     if [ "$sent" -ge 4 ]; then more=$((more + 1)); continue; fi
     NTFY_KEY="$key" ntfy_need "$k" "$l" "$txt"; sent=$((sent + 1))
   done < <(NEEDS_SHORT="$short" needs_list 2>/dev/null)
@@ -4379,6 +5096,70 @@ cmd_ntfy() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
+# signin: when the Claude Code sign-in on this machine ends, asked of Claude Code itself (`claude auth status --text`,
+# 2.1.318 or later). No credential file is read, and the account it names is neither kept nor logged. The relay asks
+# hourly, detached, when a phone or the dash would show the answer. Not its --json: that says "loggedIn": false whenever
+# the short-lived access token has lapsed, though the next run renews it.
+#   signin          what was last found
+#   signin check    ask now
+# $STATE_DIR/signin: "<ok|out> <asked> <earliest end> <latest end> <times out in a row> <out since>", 0 for unknown
+# ---------------------------------------------------------------------------------------------------------------
+SIGNIN_FILE="$STATE_DIR/signin"
+iso_epoch() { # 2026-12-27T18:21:59.000Z -> epoch seconds ("" when it cannot be read)
+  local x="${1%%.*}"; x="${x%Z}Z"
+  date -u -d "$x" +%s 2>/dev/null || date -j -u -f %Y-%m-%dT%H:%M:%SZ "$x" +%s 2>/dev/null
+}
+signin_used() { local l; review_on && return 0; for l in $LANES; do is_remote "$l" || { [ "$(lane_agent "$l")" = claude ] && return 0; }; done; return 1; }
+signin_check() {
+  local out line st="" early=0 end=0 outs=0 since=0 now_s was="" w_end=0 w_outs=0 w_since=0 d; now_s="$(date +%s)"
+  [ -f "$SIGNIN_FILE" ] && read -r was _ _ w_end w_outs w_since <"$SIGNIN_FILE"
+  command -v "$CLAUDE_BIN" >/dev/null 2>&1 || return 1
+  out="$(run_timeout 60 "$CLAUDE_BIN" auth status --text </dev/null 2>/dev/null)"
+  line="$(grep -m 1 '^Sign-in ' <<<"$out")"
+  if [ -n "$line" ]; then
+    st=ok
+    [[ $line =~ \(([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z)\) ]] && end="$(iso_epoch "${BASH_REMATCH[1]}")"
+    [[ $end =~ ^[0-9]+$ ]] || end=0
+    early="$end"
+    if [[ $line =~ between\ ([0-9]{4}-[0-9]{2}-[0-9]{2})\  ]]; then d="$(iso_epoch "${BASH_REMATCH[1]}T00:00:00Z")"; [[ $d =~ ^[0-9]+$ ]] && early="$d"
+    elif [[ $line == *"any day now"* ]]; then early="$now_s"; fi
+  elif grep -q '^Not logged in' <<<"$out"; then
+    [ -n "$was" ] || return 0   # never seen signed in here: an API key or a token of the lanes' own, so no news
+    st=out; outs=$((w_outs + 1)); since="$w_since"; [ "$was" = out ] || since="$now_s"
+  elif grep -q '^Login method:' <<<"$out"; then st=ok   # signed in, no end known (an older Claude Code, or another kind)
+  else return 1; fi   # no answer: what was known stands
+  mkdir -p "$STATE_DIR"
+  printf '%s %s %s %s %s %s\n' "$st" "$now_s" "$early" "$end" "$outs" "$since" >"$SIGNIN_FILE.$$" && mv -f -- "$SIGNIN_FILE.$$" "$SIGNIN_FILE"
+  [ "$st $end" = "$was $w_end" ] || blog "SIGNIN $(signin_words)"
+}
+signin_words() {
+  local st at early end; [ -f "$SIGNIN_FILE" ] || { printf 'not asked yet'; return 0; }
+  read -r st at early end _ <"$SIGNIN_FILE"
+  if [ "$st" = out ]; then printf 'signed out (claude auth login)'
+  elif [ "${end:-0}" -eq 0 ]; then printf 'signed in, no end date known (Claude Code 2.1.318 or later tells it)'
+  elif [ "$end" -le "$(date +%s)" ]; then printf 'may have ended on %s (claude auth login)' "$(ep_day "$end")"
+  else printf 'ends between %s and %s' "$(ep_day "$early")" "$(ep_day "$end")"; fi
+}
+signin_tick() { # the relay, each poll: ask when the last try is an hour old, or ten minutes after "signed out"
+  on_val "$SIGNIN_CHECK" && { ntfy_on || dash_on; } && signin_used || return 0
+  local gap=3600 st=""; [ -f "$SIGNIN_FILE" ] && read -r st _ <"$SIGNIN_FILE"; [ "$st" != out ] || gap=600
+  [ $(( $(date +%s) - ${SIGNIN_AT:-0} )) -ge "$gap" ] || return 0
+  SIGNIN_AT="$(date +%s)"; detach "$SELF" signin check
+}
+signin_doctor() { # doctor's line (read-only: from the relay's last check)
+  on_val "$SIGNIN_CHECK" && { ntfy_on || dash_on; } && signin_used || return 0
+  local t; t="$(needs_signin | cut -f4)"
+  if [ -n "$t" ]; then d_warn "$t"; else d_ok "the Claude sign-in: $(signin_words)"; fi
+}
+cmd_signin() {
+  case "${1:-}" in
+    "") echo "signin: $(signin_words)" ;;
+    check) signin_check || die "signin: $CLAUDE_BIN auth status gave no answer"; echo "signin: $(signin_words)" ;;
+    *) die "signin: usage: cc-parallel signin [check]" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------------------------------------------
 # send / queue: how a supervisor talks to the relay. Each writes one checked file into the inbox.
 #   send  <lane> <file>                       type RELAY_TEXT for that file into the lane's running session
 #   queue <lane> <file> [model] [mode] [--exit | --after-done]
@@ -4411,6 +5192,10 @@ cmd_send() {
   echo "queued for lane $lane: $file"
 }
 cmd_queue() {
+  if [ "${1:-}" = any ] && ! is_lane any; then   # no lane named: the shared queue
+    [ $# -ge 2 ] && [ $# -le 4 ] && [[ " $* " != *" --"* ]] || die "queue: usage: cc-parallel queue any <file in $PROMPT_DIR> [model] [mode] (more: cc-parallel tasks)"
+    cmd_tasks add "$2" ${3:+--model "$3"} ${4:+--mode "$4"}; return
+  fi
   local dm="$DEFAULT_MODEL"; { [ -n "$MODEL_TAGS" ] || auto_on; } && dm=auto   # with tags or MODEL_AUTO, the relay's launch picks
   is_lane "${1:-}" && [ "$(lane_agent "$1")" != claude ] && dm="$(lane_default_model "$1")"   # another agent: its own default
   local lane="${1:-}" file="${2:-}" model="${3:-$dm}" mode="${4:-$DEFAULT_MODE}" ex=""
@@ -4429,10 +5214,11 @@ cmd_queue() {
 # Review and the merge queue (docs/REVIEW.md). When a lane runs `cc-parallel done` with commits ahead of the target,
 # the relay has them reviewed (REVIEW=on) before anyone else reads them: by a headless round (REVIEW_BY=round) or by
 # another free lane (lane). A "changes" verdict goes back to the author lane to fix; an approved branch, or with REVIEW
-# off any finished one, joins the merge queue (MERGE_QUEUE=on). The queue lands branches one at a time, in the order
-# they finished: rebased onto MERGE_TARGET in a worktree of its own, tested with MERGE_TEST, then fast-forwarded. It
-# never touches a lane's worktree or branch. While a lane's work waits for its review or its landing, a launch queued
-# for it --after-done waits too (LAND_GATE), so a fix request reaches the session that wrote the code.
+# off any finished one, joins the merge queue (MERGE_QUEUE=on). The queue lands branches in the order they
+# finished, one at a time or up to MERGE_BATCH together: rebased onto MERGE_TARGET in a worktree of its own, tested with
+# MERGE_TEST, then fast-forwarded. A batch that fails is split, so only the branch that breaks it goes back. It never
+# touches a lane's worktree or branch. While a lane's work waits for its review or its landing, a launch queued for it
+# --after-done waits too (LAND_GATE), so a fix request reaches the session that wrote the code.
 #   $REVIEWS/<lane>-<sha12>/  info, state, diff.patch, log.txt, prompt.txt, verdict.md, round.log
 #   $REVIEWS/log              <epoch> <lane> <sha12> <code> <approve|changes|error> <round> <by>
 #   $MERGE/queue              <epoch> <lane> <sha> <code> <review id or ->, oldest first
@@ -4495,7 +5281,11 @@ gate_holds() { # lane -> 0, with GATE_WHY, while its finished work waits for a r
   esac
   return 0
 }
-lane_still_on() { sprint_open "$1" && [ "$SP_CODE" = "$2" ]; }   # LANE CODE: the lane's current task is still CODE
+lane_still_on() { # LANE CODE: the lane's current task is still CODE: launched as it, or its done since the launch says CODE
+  sprint_open "$1" || return 1
+  [ "$SP_CODE" = "$2" ] && return 0
+  local DN_EPOCH DN_CODE; done_latest "$1"; [ "$DN_CODE" = "$2" ] && [ "$DN_EPOCH" -ge "$SP_START" ]
+}
 send_back() { inbox_put "$1" relay "$2 $(sha8 "$PROMPT_DIR/$2")" >/dev/null && blog "SEND-BACK $1: $2"; }   # LANE FILE: "read FILE", typed by the relay
 
 landed_watch() { # the relay, every poll before the inbox: a lane's new `done` is reviewed, or queued to land
@@ -4520,16 +5310,85 @@ landed_new() { # LANE CODE: the lane's task said done: review its commits, or qu
   d="$(lane_dir "$l")"; head="$(cgit -C "$d" rev-parse -q --verify HEAD 2>/dev/null)" || return 0
   base="$(land_base)"; [ -n "$base" ] || { blog "REVIEW $l: no target branch to measure $code against (set MERGE_TARGET)"; return 0; }
   br="$(cgit -C "$d" symbolic-ref -q --short HEAD 2>/dev/null)"; t="$(merge_target 2>/dev/null)"
-  if [ -n "$br" ] && [ "$br" = "$t" ]; then blog "REVIEW $l: $code was committed on $t itself: nothing to review or land"; return 0; fi
+  if [ -n "$br" ] && [ "$br" = "$t" ] && ! handover_on; then blog "REVIEW $l: $code was committed on $t itself: nothing to review or land"; return 0; fi
   n="$(cgit -C "$d" rev-list --count "$base..$head" 2>/dev/null || echo 0)"
-  if review_on; then   # work the lane pushed itself is on the target already, and is reviewed all the same
+  handover_on && n="$(handover_ahead "$d" "$head")"
+  if review_on && { ! handover_on || [ "$n" = 0 ]; }; then   # work the lane pushed itself is on the target already, and is reviewed all the same
     n="$(review_own "$l" "$head" "$code" | grep -c '')"
-    [ "$n" != 0 ] || { base="$(review_base "$d" "$head")"; n="$(cgit -C "$d" rev-list --count "$base..$head" 2>/dev/null || echo 0)"; }
+    [ "$n" != 0 ] || { base="$(review_base "$d" "$head")"; handover_on || n="$(cgit -C "$d" rev-list --count "$base..$head" 2>/dev/null || echo 0)"; }
+    if handover_on && [ "$n" != 0 ]; then
+      if cgit -C "$d" merge-base --is-ancestor "$head" "$base" 2>/dev/null; then blog "HANDOVER $l: $code is on $base already: the lane pushed it itself, so its review comes after the fact"
+      else n=0; fi   # its commits are on the target in rebased form: landed before
+    fi
   fi
   if [ "$n" = 0 ]; then blog "REVIEW $l: $code is done with no commits ahead of $base: nothing to review or land"; return 0; fi
   [ -z "$(cgit -C "$d" status --porcelain --untracked-files=no 2>/dev/null)" ] || blog "REVIEW $l: $code left uncommitted changes; only its commits count"
   if review_on; then review_add "$l" "$head" "$code"
   elif merge_on; then merge_add "$l" "$head" "$code" -; fi
+}
+
+# --- hand-over ------------------------------------------------------------------------------------------------
+# HANDOVER=on: a lane commits and runs done; it does not push. The review then covers everything that would land, not
+# only this task's commits: a lane may still carry an earlier task's commits that were never approved, and pushing its
+# branch pushes those too. Nothing without an "approve" is queued, except by hand (merge add).
+handover_on() { on_val "$HANDOVER"; }
+handover_ahead() { # DIR SHA -> how many commits would land (those already on the target in rebased form do not count)
+  cgit -C "$1" rev-list --count --right-only --cherry-pick "$(land_base)...$2" 2>/dev/null || echo 0
+}
+handover_commits() { # DIR SHA -> the commits that would land, oldest first; nothing with a merge among them (take the whole diff)
+  local b; b="$(land_base)"
+  [ -z "$(cgit -C "$1" rev-list --merges -n 1 "$b..$2" 2>/dev/null)" ] || return 0
+  cgit -C "$1" rev-list --reverse --topo-order --right-only --cherry-pick "$b...$2" 2>/dev/null
+}
+handover_note() { # DONE-COMMAND -> what a lane's kickoff says about it
+  handover_on || return 0
+  local t; t="$MERGE_REMOTE/$(merge_target 2>/dev/null || echo main)"
+  printf ' Hand your work over instead of pushing it: commit each step as the file says, but skip every push, whatever the file or this message says about pushing (a push to %s fails here on purpose; do not work around it). "Landed" means committed for you. Once everything is committed and your report is written, run %s: that hands the work over, and Parallel has it reviewed, then rebases, tests and pushes it to %s. Do not report it as being on %s. If a review or merge note comes back, fix it, commit, and run the same command again.' "$MERGE_REMOTE" "$1" "$t" "$t"
+}
+HANDOVER_URL="cc-parallel-lands-this--commit-and-run-cc-parallel-done::"   # git names it in the error a push gets
+handover_guard() { # DIR: in this process and the agent it starts, a push to MERGE_REMOTE fails and says why; fetch still works.
+  # A git setting in the environment (git 2.31+), so nothing is written to the repository. It rewrites that remote's URL
+  # only, so tests that push to repositories of their own are not touched. It stops a habit, not a determined agent.
+  handover_on || return 0
+  local n u pu; n="${GIT_CONFIG_COUNT:-0}"; [[ $n =~ ^[0-9]+$ ]] || n=0
+  u="$(git -C "$1" config --get "remote.$MERGE_REMOTE.url" 2>/dev/null)"; [ -n "$u" ] || return 0
+  export "GIT_CONFIG_KEY_$n=url.$HANDOVER_URL.pushInsteadOf" "GIT_CONFIG_VALUE_$n=$u"; n=$((n + 1))
+  while IFS= read -r pu; do   # git ignores pushInsteadOf for a remote with a pushurl; insteadOf covers one of its own
+    [ -n "$pu" ] && [ "$pu" != "$u" ] || continue
+    export "GIT_CONFIG_KEY_$n=url.$HANDOVER_URL.insteadOf" "GIT_CONFIG_VALUE_$n=$pu"; n=$((n + 1))
+  done < <(git -C "$1" config --get-all "remote.$MERGE_REMOTE.pushurl" 2>/dev/null)
+  export GIT_CONFIG_COUNT="$n"
+}
+handover_supersede() { # LANE CODE NEW-ID: the lane handed the task over again: an older review or queue entry of it no longer lands
+  # Of this launch only: two tasks may share a code, and the earlier one's commits need not be in this hand-over. Within
+  # the launch the lane is on, a done under another code is the same task.
+  local r st _e l s c q from any=""; lane_still_on "$1" "$2" && any=1; from="$(task_start "$1" "$2")"; [[ $from =~ ^[0-9]+$ ]] || return 0
+  for r in "$REVIEWS"/"$1"-*/; do
+    r="${r%/}"; [ -f "$r/state" ] && [ "${r##*/}" != "$3" ] && [ "$(kv "$r/info" lane)" = "$1" ] && { [ -n "$any" ] || [ "$(kv "$r/info" code)" = "$2" ]; } || continue
+    q="$(kv "$r/info" queued)"; [ "${q:-0}" -ge "$from" ] || continue
+    read -r st _ <"$r/state"
+    case "$st" in queued|round) : >"$r/superseded"; echo superseded >"$r/state"; blog "REVIEW $1: $2 ${r##*-} replaced by a newer hand-over" ;;
+      running|lane) : >"$r/superseded" ;; esac
+  done
+  [ -s "$MERGE/queue" ] || return 0
+  while read -r _e l s c _; do [ "$l" = "$1" ] && { [ -n "$any" ] || [ "$c" = "$2" ]; } && [ "$_e" -ge "$from" ] && merge_drop "$s" && blog "MERGE $1: $2 ${s:0:8} taken off: a newer hand-over replaces it"; done < <(cat -- "$MERGE/queue")
+  return 0
+}
+handover_status() { # status's hand-over line
+  handover_on && echo "hand-over: on: lanes push nothing; approved work is pushed to $MERGE_REMOTE/$(merge_target 2>/dev/null || echo '?')"
+  return 0
+}
+handover_doctor() { # doctor's lines on it
+  case "${HANDOVER,,}" in on|1|true|yes) ;; off|0|false|no|"") return 0 ;; *) d_warn "HANDOVER $HANDOVER is not on or off: it is off"; return 0 ;; esac
+  local t l v u; t="$(merge_target 2>/dev/null)" || return 0
+  if cgit -C "$REPO" rev-parse -q --verify "refs/remotes/$MERGE_REMOTE/$t" >/dev/null 2>&1; then d_ok "hand-over: lanes push nothing; approved work goes to $MERGE_REMOTE/$t"
+  else d_fail "HANDOVER measures lanes against $MERGE_REMOTE/$t, which $REPO does not have: git -C $REPO fetch $MERGE_REMOTE"; fi
+  v="$(git --version | grep -Eo '[0-9]+\.[0-9]+' | head -n 1)"
+  [ "${v%%.*}" -gt 2 ] || { [ "${v%%.*}" = 2 ] && [ "${v#*.}" -ge 31 ]; } || d_warn "git $v is older than 2.31: a lane is told not to push, but a push is not blocked"
+  u="$(git -C "$REPO" config --get "remote.$MERGE_REMOTE.url" 2>/dev/null)"
+  grep -Fxq -- "$u" < <(git -C "$REPO" config --get-all "remote.$MERGE_REMOTE.pushurl" 2>/dev/null) && d_warn "$MERGE_REMOTE has a pushurl equal to its url, so a lane's push is not blocked: git -C $REPO config --unset-all remote.$MERGE_REMOTE.pushurl"
+  for l in $LANES; do is_remote "$l" && d_warn "lane $l is on $(lane_host "$l"): hand-over covers local lanes only, so it still pushes its own work, unreviewed"; done
+  return 0
 }
 
 # --- review ---------------------------------------------------------------------------------------------------
@@ -4562,6 +5421,7 @@ review_prompt() { # REVIEW-DIR VERDICT-PATH -> the filled-in prompt on stdout
   p="${p//\{dir\}/$(kv "$r/info" dir)}"; p="${p//\{branch\}/$(kv "$r/info" branch)}"; p="${p//\{sha\}/$(kv "$r/info" sha)}"
   p="${p//\{base\}/$(kv "$r/info" base)}"; p="${p//\{log\}/$r/log.txt}"; p="${p//\{diff\}/$r/diff.patch}"; p="${p//\{verdict\}/$2}"
   printf '%s\n' "$p"
+  [ -z "$(kv "$r/info" handover)" ] || printf 'Nothing here has been pushed: your approval pushes every commit in the log to %s. Some may come from an\nearlier task of this lane that never landed; judge those just as strictly.\n' "$(kv "$r/info" target)"
 }
 task_start() { # LANE CODE -> when the lane was launched on CODE (its current task, or the newest such line of sprints.log)
   if lane_still_on "$1" "$2"; then printf '%s' "$SP_START"; return 0; fi
@@ -4588,16 +5448,17 @@ review_base() { # DIR SHA -> the target to measure SHA against when review_own k
   printf '%s' "$b"
 }
 review_add() { # LANE SHA CODE [STATE]: a review directory with the commits and the diff; review_tick hands it out
-  local l="$1" sha="$2" code="$3" id r d base mb="" round task="" kb own=() h prev="" gaps="" rest i
+  local l="$1" sha="$2" code="$3" id r d base mb="" round task="" kb own=() h prev="" gaps="" rest i ho=""
   id="$l-${sha:0:12}"; r="$REVIEWS/$id"; [ -e "$r" ] && return 0
   mkdir -p "$r" || return 0
   d="$(lane_dir "$l")"; base="$(review_base "$d" "$sha")"
   local fmt='commit %H%nAuthor: %an <%ae>%nDate:   %ad%n%n    %s%n'
-  while read -r h; do own+=("$h"); done < <(review_own "$l" "$sha" "$code")
+  if handover_on && [ "$(handover_ahead "$d" "$sha")" != 0 ]; then ho=1; [ -n "${4:-}" ] || handover_supersede "$l" "$code" "$id"; fi
+  while read -r h; do own+=("$h"); done < <(if [ -n "$ho" ]; then handover_commits "$d" "$sha"; else review_own "$l" "$sha" "$code"; fi)
   if [ "${#own[@]}" -gt 0 ] && mb="$(cgit -C "$d" rev-parse -q --verify "${own[0]}^" 2>/dev/null)"; then
     for h in "${own[@]}"; do [ -z "$prev" ] || [ "$(cgit -C "$d" rev-parse "$h^" 2>/dev/null)" = "$prev" ] || gaps=1; prev="$h"; done
-    local new=(); for (( i = ${#own[@]} - 1; i >= 0; i-- )); do new+=("${own[i]}"); done
-    cgit -C "$d" log --no-walk=unsorted --stat --format="$fmt" "${new[@]}" >"$r/log.txt" 2>/dev/null
+    local ord=(); for (( i = ${#own[@]} - 1; i >= 0; i-- )); do ord+=("${own[i]}"); done
+    cgit -C "$d" log --no-walk=unsorted --stat --format="$fmt" "${ord[@]}" >"$r/log.txt" 2>/dev/null
     if [ -n "$gaps" ]; then   # others' landings lie between them: one patch per commit, so none of theirs is in it
       { printf 'The %s commits lane %s made for %s, oldest first, one patch each. Commits of others lie between them and are\nnot shown: review only these.\n\n' "${#own[@]}" "$l" "$code"
         cgit -C "$d" log --no-walk=unsorted -p --no-color --format="$fmt" "${own[@]}"; } >"$r/diff.patch" 2>/dev/null
@@ -4615,10 +5476,13 @@ review_add() { # LANE SHA CODE [STATE]: a review directory with the commits and 
     head -c $(( REVIEW_MAX_DIFF_KB * 1024 )) -- "$r/diff.patch" >"$r/diff.cut" && mv -f -- "$r/diff.cut" "$r/diff.patch"
     printf '\n\n[cut at %s KB of %s KB: read the rest with %s in %s]\n' "$REVIEW_MAX_DIFF_KB" "$kb" "$rest" "$d" >>"$r/diff.patch"
   fi
-  round=$(( $(awk -v l="$l" -v c="$code" '$2 == l && $4 == c' "$REVIEWS/log" 2>/dev/null | grep -c '') + 1 ))
+  # Rounds are this task's own: tasks may share a code ("Sprint"), and a review that failed was no round.
+  round=$(( $(awk -v l="$l" -v c="$code" -v s="$(task_start "$l" "$code")" '$2 == l && $4 == c && $5 != "error" && $1 >= s + 0' "$REVIEWS/log" 2>/dev/null | grep -c '') + 1 ))
   [ -f "$STATUS/$l.file" ] && lane_still_on "$l" "$code" && IFS= read -r task <"$STATUS/$l.file"
   { printf 'lane=%s\nsha=%s\ncode=%s\nbase=%s\ntarget=%s\nround=%s\ntask=%s\ndir=%s\n' "$l" "$sha" "$code" "$mb" "$(merge_target 2>/dev/null || echo "$base")" "$round" "$task" "$d"
+    [ -z "$ho" ] || echo handover=1
     printf 'branch=%s\nqueued=%s\n' "$(cgit -C "$d" symbolic-ref -q --short HEAD 2>/dev/null || echo detached)" "$(date +%s)"; } >"$r/info"
+  [ -z "${4:-}" ] || echo "$REVIEW_RETRIES" >"$r/tries"   # by hand: you see the error, so it is not retried behind your back
   echo "${4:-queued}" >"$r/state"
   [ -n "${4:-}" ] || gate_set "$l" "review $id"
   blog "REVIEW $l: $code ${sha:0:8} queued (round $round, $(grep -c '^commit ' "$r/log.txt") commit(s), by ${4:+hand, }$REVIEW_BY)"
@@ -4663,7 +5527,7 @@ review_tick() { # the relay, every poll: hand queued reviews out, collect lane v
           blog "REVIEW $(kv "$r/info" lane): no lane free to review for ${REVIEW_LANE_WAIT}s; a round reviews it"; echo round >"$r/state"
         fi
         want_round=1 ;;
-      round) want_round=1 ;;
+      round) [ "$(date +%s)" -lt "${a:-0}" ] || want_round=1 ;;   # "round <epoch>": a retry, not before then
       lane)
         id="$(basename -- "$r")"
         if [ -n "$(verdict_of "$PROMPT_DIR/REVIEW-${id}_VERDICT.md")" ]; then
@@ -4678,7 +5542,7 @@ review_tick() { # the relay, every poll: hand queued reviews out, collect lane v
 }
 review_round() { # REVIEW-DIR: a headless Claude Code round writes verdict.md (it may read, and write that one file)
   local r="$1" m rc d
-  m="$(floored "$REVIEW_MODEL")" || { review_finish "$r" round "REVIEW_MODEL $REVIEW_MODEL is below MODEL_FLOOR $MODEL_FLOOR (refuse)"; return 0; }
+  m="$(floored "$REVIEW_MODEL")" || { review_finish "$r" round "REVIEW_MODEL $REVIEW_MODEL is below MODEL_FLOOR $MODEL_FLOOR (refuse)" final; return 0; }
   d="$(kv "$r/info" dir)"; review_prompt "$r" "$r/verdict.md" >"$r/prompt.txt"
   printf 'running %s %s\n' "$(date +%s)" "$m" >"$r/state"
   blog "REVIEW $(kv "$r/info" lane): $(kv "$r/info" code) round started ($m)"
@@ -4690,42 +5554,59 @@ review_round() { # REVIEW-DIR: a headless Claude Code round writes verdict.md (i
   rc=$?
   if [ "$rc" = 0 ]; then review_finish "$r" "round $m"; else review_finish "$r" "round $m" "the round failed (rc=$rc; see $r/round.log)"; fi
 }
-review_finish() { # REVIEW-DIR BY [ERROR]: record the verdict and act on it
+review_retry() { # REVIEW-DIR WHY: the review could not run: 0 when it is set to run once more (REVIEW_RETRIES), as a round
+  local r="$1" n=0 max="$REVIEW_RETRIES" w="$REVIEW_RETRY_WAIT"
+  [[ $max =~ ^[0-9]+$ ]] || max=1; [[ $w =~ ^[0-9]+$ ]] || w=60
+  [ -f "$r/tries" ] && read -r n <"$r/tries"; [[ $n =~ ^[0-9]+$ ]] || n=0
+  [ "$n" -lt "$max" ] || return 1
+  n=$((n + 1)); echo "$n" >"$r/tries"
+  [ -f "$r/round.log" ] && mv -f -- "$r/round.log" "$r/round.log.$n"
+  rm -f -- "$r/verdict.md"
+  printf 'round %s\n' "$(( $(date +%s) + w ))" >"$r/state"
+  blog "REVIEW $(kv "$r/info" lane): $(kv "$r/info" code) could not be reviewed: $2; trying again in ${w}s (retry $n of $max)"
+}
+review_finish() { # REVIEW-DIR BY [ERROR [final]]: record the verdict and act on it
   local r="$1" rby="$2" err="${3:-}" v l code sha round f note
   l="$(kv "$r/info" lane)"; code="$(kv "$r/info" code)"; sha="$(kv "$r/info" sha)"; round="$(kv "$r/info" round)"
   v=""; [ -n "$err" ] || v="$(verdict_of "$r/verdict.md")"
   [ -n "$v" ] || { v=error; err="${err:-no VERDICT line in $r/verdict.md$([ -s "$r/round.log" ] && printf '%s' "; what the reviewer said is in $r/round.log")}"; }
+  [ "$v" = error ] && [ "${4:-}" != final ] && [ ! -f "$r/superseded" ] && review_retry "$r" "$err" && return 0
   printf '%s %s %s\n' "$v" "$(date +%s)" "$rby" >"$r/state"
   printf '%s %s %s %s %s %s %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$v" "$round" "${rby// /:}" >>"$REVIEWS/log"
   blog "REVIEW $l: $code ${sha:0:8} $v (round $round, by $rby)${err:+: $err}"
+  if [ -f "$r/superseded" ]; then blog "REVIEW $l: $code ${sha:0:8} was handed over again meanwhile; the newer review decides"; return 0; fi
   if [ "$v" = error ]; then land_event REVIEW "$r" "$l" review-error; else land_event REVIEW "$r/verdict.md" "$l" "review-$v"; fi
   case "$v" in
     approve) if merge_on; then merge_add "$l" "$sha" "$code" "$(basename -- "$r")"; else gate_clear "$l" "review approved"; fi ;;
     changes)
       if on_val "$REVIEW_SEND_BACK" && [ "$round" -lt "$REVIEW_MAX_ROUNDS" ] && lane_still_on "$l" "$code"; then
-        f="${code}_REVIEW_${round}.md"
+        f="${code}_REVIEW_${round}.md"; [ ! -e "$PROMPT_DIR/$f" ] || f="${code}_${l}_${sha:0:8}_REVIEW_${round}.md"   # another task's, of the same code
         { printf '# %s review, round %s of %s: changes asked for\n\n' "$code" "$round" "$REVIEW_MAX_ROUNDS"
           printf 'Another reviewer (%s) read your commits up to %s and asks for the changes below before they land.\n' "$rby" "${sha:0:12}"
           printf 'Fix each numbered item (or, where you are sure it is wrong, say why in your report), run the tests, commit\n'
-          printf 'and push as your task file says, then run `%s done %s` again. That starts the next review.\n\n---\n\n' "$SELF" "$code"
+          if handover_on; then printf '(do not push), then run `%s done %s` again. That hands it over again, for the next review.\n\n---\n\n' "$SELF" "$code"
+          else printf 'and push as your task file says, then run `%s done %s` again. That starts the next review.\n\n---\n\n' "$SELF" "$code"; fi
           cat -- "$r/verdict.md"; } >"$PROMPT_DIR/$f" && send_back "$l" "$f"
       else
         note="REVIEW_SEND_BACK is off"; [ "$round" -ge "$REVIEW_MAX_ROUNDS" ] && note="round $round of REVIEW_MAX_ROUNDS $REVIEW_MAX_ROUNDS"
         lane_still_on "$l" "$code" || note="lane $l has moved on to another task"
         blog "REVIEW $l: $code needs changes and waits for you ($note): $r/verdict.md"; gate_clear "$l" "$note"
       fi ;;
-    *) gate_clear "$l" "the review could not run" ;;
+    *) if [ -n "$(kv "$r/info" handover)" ]; then
+         blog "HANDOVER $l: $code ${sha:0:8} was not pushed: nobody reviewed it. Its next review covers it too; or: cc-parallel review $l, or merge add $l to push it unreviewed"
+         gate_clear "$l" "the review could not run; its work stays unpushed"
+       else gate_clear "$l" "the review could not run"; fi ;;
   esac
 }
 cmd_review_run() { # the round runner: one round at a time, oldest first, while the machine is free
   mkdir -p "$REVIEWS"; mk_lock "$REVIEWS/run.d" || return 0
   trap 'rm -rf -- "${REVIEWS:?}/run.d"' EXIT
-  local r st pick q best
+  local r st due pick q best
   while :; do
     pick=""; best=""
     for r in "$REVIEWS"/*/; do
-      r="${r%/}"; st=""; read -r st _ <"$r/state" 2>/dev/null
-      case "$st" in queued) [ "$REVIEW_BY" = lane ] && continue ;; round) ;; *) continue ;; esac
+      r="${r%/}"; st=""; due=""; read -r st due _ <"$r/state" 2>/dev/null
+      case "$st" in queued) [ "$REVIEW_BY" = lane ] && continue ;; round) [ "$(date +%s)" -lt "${due:-0}" ] && continue ;; *) continue ;; esac
       q="$(kv "$r/info" queued)"; { [ -z "$best" ] || [ "${q:-0}" -lt "$best" ]; } && { best="${q:-0}"; pick="$r"; }
     done
     [ -n "$pick" ] || break
@@ -4757,72 +5638,153 @@ merge_holder() { # BRANCH -> the worktree that has it checked out, if any
   cgit -C "$REPO" worktree list --porcelain 2>/dev/null | awk -v b="refs/heads/$1" '/^worktree / { w = substr($0, 10) } $0 == "branch " b { print w; exit }'
 }
 MERGE_SAID=""
-merge_say() { [ "$1" = "$MERGE_SAID" ] || { blog "MERGE $1"; MERGE_SAID="$1"; }; }
-merge_one() { # "epoch lane sha code review" -> 0: finished with it (landed or failed); 2: leave it for a later run
-  local _e l sha code rid t tsha w new rc files holder hl st lg tries rebased=""
-  read -r _e l sha code rid <<<"$1"
-  mkdir -p "$MERGE/runs"; lg="$MERGE/runs/$(date -u +%Y%m%dT%H%M%S)-$l-${sha:0:8}.log"
-  t="$(merge_target)" || { merge_result "$1" failed - "no target branch (set MERGE_TARGET)" "$lg"; return 0; }
-  if [ "$MERGE_LAND" = push ]; then
-    run_timeout 120 git -C "$REPO" fetch -q "$MERGE_REMOTE" "$t" >>"$lg" 2>&1 || { merge_say "fetch of $t from $MERGE_REMOTE failed; tried again later"; return 2; }
-    tsha="$(cgit -C "$REPO" rev-parse -q --verify "FETCH_HEAD^{commit}" 2>/dev/null)"
-  else tsha="$(cgit -C "$REPO" rev-parse -q --verify "refs/heads/$t^{commit}" 2>/dev/null)"; fi
-  [ -n "$tsha" ] || { merge_result "$1" failed - "target $t does not resolve" "$lg"; return 0; }
-  cgit -C "$REPO" cat-file -e "$sha^{commit}" 2>/dev/null || { merge_result "$1" failed - "commit ${sha:0:12} is gone" "$lg"; return 0; }
-  if cgit -C "$REPO" merge-base --is-ancestor "$sha" "$tsha"; then merge_result "$1" already "${tsha:0:12}" "already on $t" "$lg"; return 0; fi
-  w="$MERGE/work"
-  if ! git -C "$w" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-    rm -rf -- "${MERGE:?}/work"; git -C "$REPO" worktree prune 2>/dev/null
-    git -C "$REPO" worktree add -q --detach "$w" "$tsha" >>"$lg" 2>&1 || { merge_say "cannot make the merge worktree $w (see $lg)"; return 2; }
-  fi
-  git -C "$w" rebase --abort >/dev/null 2>&1; git -C "$w" reset -q --hard >>"$lg" 2>&1; git -C "$w" clean -fdq >>"$lg" 2>&1
-  git -C "$w" checkout -q --detach "$sha" >>"$lg" 2>&1 || { merge_result "$1" failed - "cannot check out ${sha:0:12}" "$lg"; return 0; }
-  if ! cgit -C "$w" merge-base --is-ancestor "$tsha" "$sha"; then
-    echo "== rebase ${sha:0:12} onto $t ${tsha:0:12}" >>"$lg"
-    rebased=1
+merge_say() { # why the queue waits: logged once until it changes or something is dealt with, also across runs of the runner
+  [ -n "$MERGE_SAID" ] || { [ -f "$MERGE/.said" ] && IFS= read -r MERGE_SAID <"$MERGE/.said"; }
+  [ "$1" = "$MERGE_SAID" ] && return 0
+  blog "MERGE $1"; MERGE_SAID="$1"; printf '%s\n' "$1" >"$MERGE/.said"
+}
+merge_batch_max() { if [[ $MERGE_BATCH =~ ^[1-9][0-9]{0,3}$ ]]; then echo "$MERGE_BATCH"; else echo 1; fi; }   # how many branches are tested together
+merge_checkout() { # COMMIT LOG: the merge worktree, clean, at COMMIT (ignored files, such as build caches, stay)
+  local w="$MERGE/work"
+  git -C "$w" rebase --abort >/dev/null 2>&1; git -C "$w" reset -q --hard >>"$2" 2>&1; git -C "$w" clean -fdq >>"$2" 2>&1
+  git -C "$w" checkout -q --detach "$1" >>"$2" 2>&1
+}
+merge_stack() { # ENTRY BASE ONTO LOG: the entry's commits on top of BASE (named ONTO in messages) in the merge worktree, bumped
+  # with MERGE_BUMP. 0: STACK_NEW, the commit, and STACK_HOW; 1: STACK_OUT (conflict, failed or already) and STACK_WHY.
+  local _e l sha code w="$MERGE/work" base="$2" onto="$3" lg="$4" files
+  read -r _e l sha code _ <<<"$1"; STACK_NEW=""; STACK_HOW=""; STACK_OUT=failed; STACK_WHY=""
+  merge_checkout "$sha" "$lg" || { STACK_WHY="cannot check out ${sha:0:12}"; return 1; }
+  if ! cgit -C "$w" merge-base --is-ancestor "$base" "$sha"; then
+    echo "== rebase ${sha:0:12} onto $onto ${base:0:12}" >>"$lg"
+    STACK_HOW=", rebased"
     [ -n "$(git -C "$w" config user.email)" ] || export GIT_COMMITTER_NAME="cc-parallel" GIT_COMMITTER_EMAIL="cc-parallel@localhost"
-    if ! git -C "$w" rebase -q "$tsha" >>"$lg" 2>&1; then
+    if ! git -C "$w" rebase -q "$base" >>"$lg" 2>&1; then
       files="$(git -C "$w" diff --name-only --diff-filter=U 2>/dev/null)"; git -C "$w" rebase --abort >/dev/null 2>&1
-      merge_result "$1" conflict - "rebase onto $t conflicts in $(conflict_list "$files")" "$lg"; return 0
+      STACK_OUT=conflict; STACK_WHY="rebase onto $onto conflicts in $(conflict_list "$files")"; return 1
     fi
+    [ "$(git -C "$w" rev-parse HEAD)" != "$base" ] || { STACK_OUT=already; STACK_WHY="its changes are already on $onto"; return 1; }
   fi
   BUMP_NEW=""
   if on_val "$MERGE_BUMP"; then
     echo "== MERGE_BUMP" >>"$lg"
-    merge_bump "$w" "$l" "$code" "$tsha" >>"$lg" 2>&1 || { merge_result "$1" failed - "MERGE_BUMP failed: $BUMP_WHY" "$lg"; return 0; }
+    merge_bump "$w" "$l" "$code" "$base" >>"$lg" 2>&1 || { STACK_WHY="MERGE_BUMP failed: $BUMP_WHY"; return 1; }
+    [ -n "$BUMP_NEW" ] && STACK_HOW="$STACK_HOW, as v$BUMP_NEW"
   fi
-  new="$(git -C "$w" rev-parse HEAD)"
-  if [ -n "$MERGE_TEST" ]; then
-    echo "== MERGE_TEST: $MERGE_TEST" >>"$lg"
-    ( cd "$w" && run_timeout "$MERGE_TIMEOUT" sh -c "$MERGE_TEST" ) >>"$lg" 2>&1; rc=$?
-    [ "$rc" = 0 ] || { merge_result "$1" failed - "MERGE_TEST failed (rc=$rc)" "$lg"; return 0; }
-  fi
-  echo "== land ${new:0:12} on $t ($MERGE_LAND)" >>"$lg"
+  STACK_NEW="$(git -C "$w" rev-parse HEAD)"
+}
+merge_test() { # COMMIT LOG: MERGE_TEST in the merge worktree at COMMIT -> its exit code
+  merge_checkout "$1" "$2" || return 1
+  echo "== MERGE_TEST: $MERGE_TEST" >>"$2"
+  ( cd "$MERGE/work" && run_timeout "$MERGE_TIMEOUT" sh -c "$MERGE_TEST" ) >>"$2" 2>&1
+}
+merge_queued() { awk -v s="$1" '$3 == s { f = 1 } END { exit !f }' "$MERGE/queue" 2>/dev/null; }   # SHA -> 0 while it is in the queue
+merge_busy() { # TARGET -> 0, with BUSY_WHY, while it is checked out somewhere it cannot be moved now; sets HOLDER, that worktree
+  local x hl="" st=""; HOLDER="$(merge_holder "$1")"
+  [ "$MERGE_LAND" != push ] && [ -n "$HOLDER" ] || return 1
+  for x in $LANES; do [ "$(lane_dir "$x")" = "$HOLDER" ] && hl="$x"; done
+  [ -n "$hl" ] && [ -f "$STATUS/$hl" ] && read -r st _ <"$STATUS/$hl"
+  [ -n "$(cgit -C "$HOLDER" status --porcelain --untracked-files=no 2>/dev/null)" ] || [ "$st" = working ] || [ "$st" = starting ] || return 1
+  BUSY_WHY="$1 is checked out in $HOLDER${hl:+ (lane $hl, ${st:-?})} with work going on; the queue lands once it is clean and not working"
+}
+merge_land() { # TARGET OLD NEW LOG ENTRY...: move the target from OLD to NEW, which holds the entries
+  # 0: landed; 1: given up on an entry whose push keeps failing; 2: nothing moved, try again later
+  local t="$1" old="$2" to="$3" lg="$4" e l sha code tries gave=2; shift 4
+  for e in "$@"; do   # taken off the queue (merge remove) while the tests ran
+    read -r _ l sha code _ <<<"$e"
+    merge_queued "$sha" || { merge_say "$l: $code ${sha:0:8} left the queue while it was tested; the rest is tried again without it"; return 2; }
+  done
+  echo "== land ${to:0:12} on $t ($MERGE_LAND)" >>"$lg"
   if [ "$MERGE_LAND" = push ]; then
-    tries="$(grep -c " ${sha:0:12} [^ ]* push-fail " "$MERGE/log" 2>/dev/null)"
-    if ! run_timeout 300 git -C "$w" push -q "$MERGE_REMOTE" "$new:refs/heads/$t" >>"$lg" 2>&1; then
-      [ "${tries:-0}" -ge 4 ] && { merge_result "$1" failed - "push to $MERGE_REMOTE $t failed 5 times" "$lg"; return 0; }
-      printf '%s %s %s %s push-fail - see %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$lg" >>"$MERGE/log"
-      merge_say "push of $l ${sha:0:8} to $MERGE_REMOTE $t failed; tried again later"; return 2
+    if ! run_timeout 300 git -C "$MERGE/work" push -q "$MERGE_REMOTE" "$to:refs/heads/$t" >>"$lg" 2>&1; then
+      for e in "$@"; do
+        read -r _ l sha code _ <<<"$e"; tries="$(grep -c " ${sha:0:12} [^ ]* push-fail " "$MERGE/log" 2>/dev/null)"
+        if [ "${tries:-0}" -ge 4 ]; then merge_result "$e" failed - "push to $MERGE_REMOTE $t failed 5 times" "$lg"; gave=1
+        else printf '%s %s %s %s push-fail - see %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$lg" >>"$MERGE/log"; fi
+      done
+      [ "$gave" = 1 ] || merge_say "push of ${to:0:8} to $MERGE_REMOTE $t failed; tried again later"
+      return "$gave"
     fi
-    holder="$(merge_holder "$t")"   # keep the local branch in step when nothing has it checked out
-    [ -z "$holder" ] && cgit -C "$REPO" merge-base --is-ancestor "refs/heads/$t" "$new" 2>/dev/null && git -C "$REPO" update-ref "refs/heads/$t" "$new" 2>/dev/null
-  else
-    holder="$(merge_holder "$t")"
-    if [ -z "$holder" ]; then
-      git -C "$REPO" update-ref "refs/heads/$t" "$new" "$tsha" >>"$lg" 2>&1 || { merge_say "$t moved while ${sha:0:8} was tested; tried again"; return 2; }
-    else   # the target is checked out (often in the main checkout, the first lane's): move it only while clean and that lane not working
-      hl=""; for st in $LANES; do [ "$(lane_dir "$st")" = "$holder" ] && hl="$st"; done; st=""
-      [ -n "$hl" ] && [ -f "$STATUS/$hl" ] && read -r st _ <"$STATUS/$hl"
-      if [ -n "$(cgit -C "$holder" status --porcelain --untracked-files=no 2>/dev/null)" ] || [ "$st" = working ] || [ "$st" = starting ]; then
-        merge_say "$t is checked out in $holder${hl:+ (lane $hl, ${st:-?})} with work going on; ${sha:0:8} lands once it is clean and not working"; return 2
-      fi
-      git -C "$holder" merge -q --ff-only "$new" >>"$lg" 2>&1 || { merge_say "$t in $holder did not fast-forward to ${new:0:8}; tried again"; return 2; }
-    fi
+    # keep the local branch in step when nothing has it checked out
+    [ -z "$(merge_holder "$t")" ] && cgit -C "$REPO" merge-base --is-ancestor "refs/heads/$t" "$to" 2>/dev/null && git -C "$REPO" update-ref "refs/heads/$t" "$to" 2>/dev/null
+    return 0
   fi
-  local how="on $t"; [ -n "$rebased" ] && how="$how, rebased"; [ -n "$BUMP_NEW" ] && how="$how, as v$BUMP_NEW"
-  if [ -n "$MERGE_TEST" ]; then how="$how, tests passed"; else how="$how, untested (no MERGE_TEST)"; fi
-  merge_result "$1" landed "${new:0:12}" "$how" "$lg" "$tsha" "$new"
+  merge_busy "$t" && { merge_say "$BUSY_WHY"; return 2; }
+  if [ -z "$HOLDER" ]; then git -C "$REPO" update-ref "refs/heads/$t" "$to" "$old" >>"$lg" 2>&1 || { merge_say "$t moved while ${to:0:8} was tested; tried again"; return 2; }
+  else git -C "$HOLDER" merge -q --ff-only "$to" >>"$lg" 2>&1 || { merge_say "$t in $HOLDER did not fast-forward to ${to:0:8}; tried again"; return 2; }; fi
+}
+merge_batch() { # up to MERGE_BATCH branches from the head of the queue, stacked in order on the target, tested once, landed
+  # together. -> 0: at least one is dealt with; 2: leave them all for a later run.
+  # Entry i is rebased onto entry i-1, so every prefix of the stack is a commit of its own. When the whole stack fails, a
+  # binary search over the prefixes finds the first branch that breaks it; those before it land at once, it goes back to
+  # its lane, and those after it are stacked again without it. Only the head of a stack, which sits on the target itself,
+  # is ever judged on a conflict: a later one may conflict with work that never lands, so it waits for its turn.
+  local t tsha w="$MERGE/work" max stamp e l sha code lg tip n=0 i k lo=0 bad=0 rc=0 bad_rc=0 acted=2 skip=" " names="" how old
+  local -a ent=() tips=() hows=() logs=() codes=()
+  mkdir -p "$MERGE/runs"; max="$(merge_batch_max)"; stamp="$(date -u +%Y%m%dT%H%M%S)"
+  IFS= read -r e <"$MERGE/queue" || return 2
+  read -r _ l sha _ <<<"$e"; lg="$MERGE/runs/$stamp-$l-${sha:0:8}.log"
+  t="$(merge_target)" || { merge_result "$e" failed - "no target branch (set MERGE_TARGET)" "$lg"; return 0; }
+  merge_busy "$t" && { merge_say "$BUSY_WHY"; return 2; }   # before the tests, not only after them
+  if [ "$MERGE_LAND" = push ]; then
+    run_timeout 120 git -C "$REPO" fetch -q "$MERGE_REMOTE" "$t" >>"$lg" 2>&1 || { merge_say "fetch of $t from $MERGE_REMOTE failed; tried again later"; return 2; }
+    tsha="$(cgit -C "$REPO" rev-parse -q --verify "FETCH_HEAD^{commit}" 2>/dev/null)"
+  else tsha="$(cgit -C "$REPO" rev-parse -q --verify "refs/heads/$t^{commit}" 2>/dev/null)"; fi
+  [ -n "$tsha" ] || { merge_result "$e" failed - "target $t does not resolve" "$lg"; return 0; }
+  if ! git -C "$w" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+    rm -rf -- "${MERGE:?}/work"; git -C "$REPO" worktree prune 2>/dev/null
+    git -C "$REPO" worktree add -q --detach "$w" "$tsha" >>"$lg" 2>&1 || { merge_say "cannot make the merge worktree $w (see $lg)"; return 2; }
+  fi
+
+  tip="$tsha"
+  while read -r e; do   # stack them
+    [ "$n" -lt "$max" ] || break
+    read -r _ l sha code _ <<<"$e"; [ -n "$code" ] || continue
+    case "$skip" in *" $l "*) continue ;; esac   # a lane's later work holds its earlier work
+    lg="$MERGE/runs/$stamp-$l-${sha:0:8}.log"
+    cgit -C "$REPO" cat-file -e "$sha^{commit}" 2>/dev/null || { merge_result "$e" failed - "commit ${sha:0:12} is gone" "$lg"; acted=0; continue; }
+    if cgit -C "$REPO" merge-base --is-ancestor "$sha" "$tsha"; then merge_result "$e" already "${tsha:0:12}" "already on $t" "$lg"; acted=0; continue; fi
+    if merge_stack "$e" "$tip" "$([ "$n" = 0 ] && echo "$t" || echo "$t with ${names#, }")" "$lg"; then
+      tip="$STACK_NEW"; ent[n]="$e"; tips[n]="$tip"; hows[n]="on $t$STACK_HOW"; logs[n]="$lg"; codes[n]="$code"
+      names="$names, $code"; n=$((n + 1))
+    elif [ "$n" = 0 ]; then merge_result "$e" "$STACK_OUT" "$([ "$STACK_OUT" = already ] && echo "${tsha:0:12}" || echo -)" "$STACK_WHY" "$lg"; acted=0
+    else skip="$skip$l "; echo "== not in this batch: $STACK_WHY; it is tried on its own turn" >>"$lg"; blog "MERGE batch: $code (lane $l) waits for its own turn: $STACK_WHY"; fi
+  done < <(cat -- "$MERGE/queue")
+  [ "$n" -gt 0 ] || return "$acted"
+
+  if [ -z "$MERGE_TEST" ]; then lo="$n"
+  else
+    [ "$n" = 1 ] || blog "MERGE batch: ${names#, } tested together"
+    k="$n"
+    while :; do   # the first lo branches pass together; the first bad do not (0: none known)
+      merge_test "${tips[k - 1]}" "${logs[k - 1]}"; rc=$?
+      if [ "$rc" = 0 ]; then lo="$k"; else bad="$k"; bad_rc="$rc"; fi
+      [ "$bad" != 0 ] && [ $((bad - lo)) -gt 1 ] || break
+      [ "$bad" = "$n" ] && [ "$lo" = 0 ] && blog "MERGE batch: ${names#, } failed together (rc=$bad_rc); splitting it to find which one"
+      machine_hold && break   # what passed lands; the rest is tried again when the machine is free
+      k=$(( (lo + bad) / 2 ))
+    done
+  fi
+
+  if [ "$lo" -gt 0 ]; then
+    merge_land "$t" "$tsha" "${tips[lo - 1]}" "${logs[lo - 1]}" "${ent[@]:0:lo}"; rc=$?
+    [ "$rc" = 1 ] && return 0; [ "$rc" = 0 ] || return "$acted"
+    MERGE_MATES=" "; for ((i = 0; i < lo; i++)); do read -r _ l _ code _ <<<"${ent[i]}"; MERGE_MATES="$MERGE_MATES$l:$code "; done
+    names="$(printf ', %s' "${codes[@]:0:lo}")"; old="$tsha"
+    for ((i = 0; i < lo; i++)); do
+      if [ -n "$MERGE_TEST" ]; then how="${hows[i]}, tests passed"; else how="${hows[i]}, untested (no MERGE_TEST)"; fi
+      [ "$lo" = 1 ] || how="$how, in a batch of $lo (${names#, })"
+      [ "$i" = $((lo - 1)) ] || echo "== tested and landed as part of a batch; its log is ${logs[lo - 1]}" >>"${logs[i]}"
+      merge_result "${ent[i]}" landed "${tips[i]:0:12}" "$how" "${logs[i]}" "$old" "${tips[i]}"
+      old="${tips[i]}"
+    done
+    MERGE_MATES=""; acted=0
+  fi
+  if [ "$bad" != 0 ] && [ $((bad - lo)) = 1 ]; then   # it breaks what is on the target now
+    how="MERGE_TEST failed (rc=$bad_rc)"; [ "$lo" = 0 ] || how="$how on top of ${names#, }, which landed"
+    read -r _ _ sha _ <<<"${ent[bad - 1]}"; merge_queued "$sha" || return 0   # replaced or taken off meanwhile: nothing to send back
+    merge_result "${ent[bad - 1]}" failed - "$how" "${logs[bad - 1]}"; acted=0
+  fi
+  return "$acted"
 }
 merge_bump() { # WORKTREE LANE CODE TARGET-SHA: the version and changelog, set as the branch lands (MERGE_BUMP=on); sets
   # BUMP_NEW (the new version, if any) or BUMP_WHY (why it failed). One commit on top of the rebased branch.
@@ -4868,10 +5830,12 @@ bump_note() { # CODE -> the kickoff's sentence on the version and changelog when
   if [ -n "$MERGE_BUMP_CMD" ]; then printf ' Do not change %s: the merge queue sets them when your work lands.' "$what"
   else printf ' Do not change %s: the merge queue sets them when your work lands. Write your changelog entry (markdown bullet lines) to %s/%s.md instead.' "$what" "$MERGE_CHANGES_DIR" "$1"; fi
 }
+MERGE_MATES=""   # " LANE:CODE ..." landed together, while merge_batch records them
+batch_mate() { [ -n "$MERGE_MATES" ] && sprint_open "$1" && [[ $MERGE_MATES = *" $1:$SP_CODE "* ]]; }   # LANE: its work just landed in the same batch, on top of or under this one
 merge_result() { # ENTRY OUTCOME NEW12 DETAIL LOG [OLD NEW]: record it, tell the wake and the lanes, take it off the queue
   local _e l sha code rid out="$2" detail="$4" lg="$5" f files o ov="" n
   read -r _e l sha code rid <<<"$1"
-  merge_drop "$sha"
+  merge_drop "$sha"; rm -f -- "${MERGE:?}/.said"; MERGE_SAID=""
   printf '%s %s %s %s %s %s %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$out" "$3" "$detail" >>"$MERGE/log"
   echo "== $out: $detail" >>"$lg"
   blog "MERGE $l: $code ${sha:0:8} $out: $detail"
@@ -4881,7 +5845,7 @@ merge_result() { # ENTRY OUTCOME NEW12 DETAIL LOG [OLD NEW]: record it, tell the
       if [ -n "${6:-}" ]; then   # the radar: who else is changing what just landed
         files="$(cgit -C "$REPO" diff --name-only "$6" "$7" 2>/dev/null)"
         for o in $LANES; do
-          [ "$o" = "$l" ] && continue; [ -f "$STATUS/$o.files" ] || continue
+          [ "$o" = "$l" ] && continue; [ -f "$STATUS/$o.files" ] || continue; batch_mate "$o" && continue
           n="$(grep -Fx -f <(printf '%s\n' "$files") "$STATUS/$o.files" 2>/dev/null)"; [ -n "$n" ] && ov="$ov; lane $o: $(conflict_list "$n")"
         done
         [ -z "$ov" ] || { blog "MERGE note: other lanes are changing files that just landed, and should rebase onto $(merge_target): ${ov#; }"; printf 'overlaps: %s\n' "${ov#; }" >>"$lg"; }
@@ -4896,21 +5860,26 @@ merge_result() { # ENTRY OUTCOME NEW12 DETAIL LOG [OLD NEW]: record it, tell the
         { printf '# %s could not land: %s\n\n' "$code" "$out"
           printf 'Your commit %s did not land on %s: %s.\n' "${sha:0:12}" "$(merge_target)" "$detail"
           printf 'The merge queue'"'"'s log is %s; its last lines are below.\n\n' "$lg"
-          printf 'Bring your branch up to date (git rebase %s), resolve what conflicts, run the tests, commit and push as your\n' "$(merge_target)"
-          printf 'task file says, then run `%s done %s` again; the queue takes it from there.\n\n```\n' "$SELF" "$code"
+          if handover_on; then
+            printf 'Bring your branch up to date (%s), resolve what conflicts, run the tests and commit; do\n' "$(rebase_how "$(land_base)")"
+            printf 'not push. '
+          else
+            printf 'Bring your branch up to date (git rebase %s), resolve what conflicts, run the tests, commit and push as your\n' "$(merge_target)"
+            printf 'task file says. '
+          fi
+          printf 'Then run `%s done %s` again; the queue takes it from there.\n\n```\n' "$SELF" "$code"
           tail -n 40 -- "$lg"; printf '```\n'; } >"$PROMPT_DIR/$f" && send_back "$l" "$f"
       else gate_clear "$l" "it did not land ($out) and waits for you"; fi ;;
   esac
 }
-cmd_merge_run() { # the runner: the queue's entries in order, one at a time, while the machine is free
+cmd_merge_run() { # the runner: the queue's entries in order, up to MERGE_BATCH at a time, while the machine is free
   need_repo; mkdir -p "$MERGE"
+  [ -z "${CC_PARALLEL_LANE:-}" ] || unset GIT_CONFIG_COUNT   # typed in a lane: its no-push guard is not for the queue
   mk_lock "$MERGE/run.d" || { echo "merge: a run is going already (pid $(cat "$MERGE/run.d/pid" 2>/dev/null))"; return 0; }
   trap 'rm -rf -- "${MERGE:?}/run.d"' EXIT
-  local e rc
-  while :; do
-    e=""; [ -s "$MERGE/queue" ] && IFS= read -r e <"$MERGE/queue"; [ -n "$e" ] || break
+  while [ -s "$MERGE/queue" ]; do
     machine_hold && { merge_say "waits: $HOLD_WHY"; break; }
-    merge_one "$e"; rc=$?; [ "$rc" = 0 ] || break
+    merge_batch || break
   done
 }
 
@@ -4933,6 +5902,7 @@ merge_status() { # status's merge queue line (read-only)
   [ -f "$MERGE/queue" ] && while read -r e l s c _; do [ -n "$s" ] || continue; n=$((n + 1)); w="$w, $l $c"; done <"$MERGE/queue"
   last="$([ -f "$MERGE/log" ] && grep -v ' push-fail ' "$MERGE/log" | tail -n 1)"
   printf 'merge queue: on, to %s (%s, %s): %s waiting%s' "$(merge_target 2>/dev/null || echo '?')" "$MERGE_LAND" "$([ -n "$MERGE_TEST" ] && echo tested || echo untested)" "$n" "${w:+ (${w#, })}"
+  [ "$(merge_batch_max)" = 1 ] || printf ', up to %s at a time' "$(merge_batch_max)"
   lock_held "$MERGE/run.d" && printf ', landing now'
   [ -n "$last" ] && { read -r e l s c o _ <<<"$last"; printf '; last: %s %s %s, %s ago' "$l" "$c" "$o" "$(ago_of "$e")"; }
   echo
@@ -4955,6 +5925,12 @@ cmd_review() {
              gate_clear "$2" "by hand"; echo "lane $2: released; a launch queued --after-done can start" ;;
     *) is_lane "$1" || die "review: usage: cc-parallel review [LANE | release LANE]"
        lane_ahead "$1"; sprint_open "$1" && code="$SP_CODE"; id="$1-${AH_HEAD:0:12}"
+       if [ "$(cut -d' ' -f1 "$REVIEWS/$id/state" 2>/dev/null)" = error ]; then   # it could not run: run it again
+         machine_hold && die "review: held: $HOLD_WHY"
+         rm -f -- "$REVIEWS/$id/verdict.md"; echo "$REVIEW_RETRIES" >"$REVIEWS/$id/tries"
+         echo "review $id: again, a round ($REVIEW_MODEL) in $(lane_dir "$1")"
+         review_round "$REVIEWS/$id"; echo "review $id: $(cut -d' ' -f1 "$REVIEWS/$id/state") · $REVIEWS/$id/verdict.md"; return 0
+       fi
        [ -e "$REVIEWS/$id" ] && die "review: $id has a review already ($(cut -d' ' -f1 "$REVIEWS/$id/state")): $REVIEWS/$id"
        machine_hold && die "review: held: $HOLD_WHY"
        review_add "$1" "$AH_HEAD" "${code:-$1}" manual
@@ -4971,6 +5947,7 @@ cmd_merge() {
         [ -f "$MERGE/log" ] && { echo "recent:"; grep -v ' push-fail ' "$MERGE/log" | tail -n 10 | while read -r e l s c o n d; do printf '  %s ago  lane %s %s %s: %s%s, %s\n' "$(ago_of "$e")" "$l" "$c" "${s:0:8}" "$o" "$([ "$n" = - ] || echo " as ${n:0:8}")" "$d"; done; }
         return 0 ;;
     add) is_lane "${2:-}" || die "merge: usage: cc-parallel merge add LANE"
+         handover_on && [ -n "${CC_PARALLEL_LANE:-}" ] && die "merge add: not from a lane: with HANDOVER=on a lane's work lands once its review approves it (run cc-parallel done)"
          lane_ahead "$2"; sprint_open "$2" && code="$SP_CODE"
          merge_add "$2" "$AH_HEAD" "${code:-$2}" - && echo "queued lane $2 ${AH_HEAD:0:8} to land on $(merge_target)" ;;
     remove) is_lane "${2:-}" || die "merge: usage: cc-parallel merge remove LANE"
@@ -5009,6 +5986,7 @@ review_failing() { # -> how many of the newest reviews in a row ended in error
 review_doctor() { # doctor's lines on review and the merge queue
   if ! review_on && ! merge_on; then d_ok "review and the merge queue are off (REVIEW, MERGE_QUEUE)"; return 0; fi
   local l t h n
+  handover_doctor
   if review_on; then
     case "$REVIEW_BY" in round|lane) ;; *) d_fail "REVIEW_BY $REVIEW_BY is not round or lane" ;; esac
     if below_floor "$REVIEW_MODEL"; then
@@ -5033,7 +6011,458 @@ review_doctor() { # doctor's lines on review and the merge queue
     *) d_fail "MERGE_LAND $MERGE_LAND is not local or push" ;;
   esac
   [ -n "$MERGE_TEST" ] || d_warn "MERGE_TEST is empty: branches land after a clean rebase, untested"
+  if ! [[ $MERGE_BATCH =~ ^[1-9][0-9]{0,3}$ ]]; then d_fail "MERGE_BATCH $MERGE_BATCH is not a number from 1: branches land one at a time"
+  elif [ "$MERGE_BATCH" != 1 ]; then d_ok "up to $MERGE_BATCH waiting branches are tested and landed together (MERGE_BATCH)"; fi
   review_on || d_warn "REVIEW is off: every finished branch joins the merge queue unreviewed"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# The shared task queue (docs/TASKS.md). Off until TASK_LANES names the lanes that take shared tasks ("all": every
+# lane). `cc-parallel tasks add FILE` puts a task in line without naming a lane. Each poll, after the reviews and before
+# the inbox, the relay gives each free lane the first task that may start: priority first ("**Priority:**"), then age;
+# every task it needs ("**After:** T41") has landed; and its "**Files:**" meet no other lane's open task or unlanded
+# change. Giving a task out is an ordinary launch in the inbox, so holds, caps, the floor and the gate all still apply,
+# and a lane with a launch or relay of its own waiting is never given one.
+#   $TQ/queue/<id>.task      waiting: key=value lines (file sha code model mode after lanes prio at let)
+#   $TQ/sent/<id>.task       given to a lane, its launch still in the inbox (adds lane, inbox, sent)
+#   $TQ/run/<id>.task        launched; $TQ/rejected: refused by the relay; $TQ/cancelled: taken out by hand
+#   $TQ/done/<lane>-<code>   "<epoch> <sha>": the lane's commit when that task ran done (sha -: nothing to land)
+#   $TQ/landed/<code>        the epoch it was seen on the base
+#   $TQ/ready, $TQ/waits     the relay's last look: "FILE MODE" per task that lacks only a lane; "<id> <why>" for the rest
+# ---------------------------------------------------------------------------------------------------------------
+TQ="$STATE_DIR/tasks"
+TQ_KEYS="file sha code model mode after lanes prio at let lane inbox sent"
+declare -A TQ_SAID=() TQ_NOT=() TQ_LACK=()
+TQ_AT=0; TQ_POS=0
+tq_on() { [ -n "${TASK_LANES// /}" ]; }
+tq_lanes() { # -> the lanes that take shared tasks, read afresh each time
+  if [ "${TASK_LANES,,}" = all ]; then printf '%s' "$LANES"; return 0; fi
+  local l out=""; for l in ${TASK_LANES//,/ }; do is_lane "$l" && out+="${out:+ }$l"; done; printf '%s' "$out"
+}
+task_line() { # KEY FILE -> the words of its "**Key:** a, b" (or "Key: a b") line in the first 12 lines, space separated
+  head -n 12 -- "$2" 2>/dev/null | awk -v k="$1" 'BEGIN { re = "^[ \t]*(\\*\\*)?" k "(\\*\\*)?:(\\*\\*)?[ \t]*" }
+    { l = $0; sub(/\r$/, "", l)
+      if (match(tolower(l), re)) { r = substr(l, RLENGTH + 1); gsub(/[,;`]/, " ", r); n = split(r, w, /[ \t]+/); o = ""
+        for (i = 1; i <= n; i++) if (w[i] ~ /^[A-Za-z0-9][A-Za-z0-9_.-]*$/ && tolower(w[i]) != "none") o = o (o == "" ? "" : " ") w[i]
+        print o; exit } }'
+}
+tq_load() { # RECORD: sets T_<key> for each key
+  local k v; for k in $TQ_KEYS; do printf -v "T_$k" '%s' ""; done
+  while IFS='=' read -r k v; do case " $TQ_KEYS " in *" $k "*) printf -v "T_$k" '%s' "$v" ;; esac; done <"$1" 2>/dev/null
+  [ -n "$T_file" ]
+}
+tq_write() { # RECORD KEY...: write those keys of T_ whole, under a dot-name first
+  local r="$1" t k v; t="${1%/*}/.${1##*/}.$$"; shift
+  for k in "$@"; do v="T_$k"; printf '%s=%s\n' "$k" "${!v}"; done >"$t" && mv -f -- "$t" "$r"
+}
+tq_find() { # CODE|FILE DIR... -> the first record in those directories that is for it
+  local want="$1" d r; shift
+  for d in "$@"; do
+    r="$(grep -lxF -e "code=$want" -e "file=$want" "$TQ/$d"/*.task 2>/dev/null | head -n 1)"
+    [ -z "$r" ] || { printf '%s' "$r"; return 0; }
+  done; return 1
+}
+tq_sorted() { # -> the waiting records, high priority first, then oldest
+  local r p; for r in "$TQ"/queue/*.task; do [ -f "$r" ] || continue
+    case "$(kv "$r" prio)" in high) p=0 ;; low) p=2 ;; *) p=1 ;; esac; printf '%s %s\n' "$p" "$r"; done | LC_ALL=C sort | cut -d' ' -f2-
+}
+tq_waiting() { # -> "FILE MODE" per task that could start now but has no lane, first in line first (the relay's last look)
+  tq_on && [ -f "$TQ/ready" ] && cat -- "$TQ/ready"
+  return 0
+}
+
+# --- when is a task a later one needs finished? ----------------------------------------------------------------
+tq_bases() { # -> the commits that count as the base: what lanes branch from, the merge queue's target, the remote's
+  local t b; t="$(merge_target 2>/dev/null)"
+  for b in "$(conflict_base)" "$(land_base)" "${t:+refs/remotes/$MERGE_REMOTE/$t}"; do
+    [ -n "$b" ] && cgit -C "$REPO" rev-parse -q --verify "$b^{commit}" 2>/dev/null
+  done | sort -u
+}
+tq_on_base() { # SHA -> 0 when its work is on a base: the commit itself, each of its patches, or the same content of every
+  # file it changed (a squash). A "no" is remembered until a base moves.
+  local s="$1" b mb bases f; local -a fs
+  bases="$(tq_bases)"; [ -n "$bases" ] || return 0   # no base at all: done is all there is
+  [ "${TQ_NOT[$s]:-}" = "$bases" ] && return 1
+  for b in $bases; do
+    cgit -C "$REPO" merge-base --is-ancestor "$s" "$b" 2>/dev/null && return 0
+    mb="$(cgit -C "$REPO" merge-base "$b" "$s" 2>/dev/null)" || continue
+    fs=(); while IFS= read -r f; do fs+=("$f"); done < <(cgit -C "$REPO" diff --name-only --no-renames "$mb" "$s" -- 2>/dev/null)
+    [ "${#fs[@]}" -gt 0 ] || return 0
+    cgit --literal-pathspecs -C "$REPO" diff --quiet "$b" "$s" -- "${fs[@]}" 2>/dev/null && return 0
+    f="$(cgit -C "$REPO" cherry "$b" "$s" 2>/dev/null)" && ! grep -q '^+' <<<"$f" && return 0
+  done
+  TQ_NOT[$s]="$bases"; return 1
+}
+tq_note_done() { # the relay, each poll: the commit each lane stood at when its task ran done
+  local l f e s new=""; mkdir -p "$TQ/done" || return 0
+  for l in $LANES; do
+    sprint_open "$l" || continue; done_latest "$l"; [ "$DN_EPOCH" -ge "$SP_START" ] || continue
+    [[ $SP_CODE =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || continue
+    f="$TQ/done/$l-$SP_CODE"; e=0; [ -f "$f" ] && read -r e _ <"$f"
+    [ "$DN_EPOCH" -gt "$e" ] 2>/dev/null || continue
+    s="-"; [ "$SP_MODE" = ground ] || is_remote "$l" || s="$(cgit -C "$(lane_dir "$l")" rev-parse -q --verify HEAD 2>/dev/null)"
+    printf '%s %s\n' "$DN_EPOCH" "${s:--}" >"$f"; new=1
+  done
+  # Its claim ends with its done, so what it changed must be on the radar before the next task is given out.
+  [ -z "$new" ] || conflict_scan
+}
+tq_code_state() { # CODE -> TC_STATE: landed, wait (TC_WHY; TC_SHA when it is done and only not on the base yet), live (it is
+  # queued or running), or none (nothing of that name is known)
+  local c="$1" f l="" e=0 o="" x r q best=0 st="" s=""
+  TC_STATE="wait"; TC_WHY=""; TC_SHA=""
+  if tq_find "$c" queue >/dev/null; then TC_STATE=live; TC_WHY="$c waits in the queue too"; return 0; fi
+  for f in "$RELAY"/inbox/*-launch.txt; do
+    [ -f "$f" ] || continue; read -r x _ <"$f"
+    [ "$(task_code "$PROMPT_DIR/$x")" = "$c" ] && { TC_STATE=live; f="${f##*/}"; TC_WHY="$c is queued for lane ${f%%-*}"; return 0; }
+  done
+  for f in "$STATUS"/*.sprint; do   # every lane on record, one since retired too
+    [ -f "$f" ] || continue; x="${f##*/}"; x="${x%.sprint}"
+    sprint_open "$x" && [ "$SP_CODE" = "$c" ] && [ "$SP_START" -gt "$best" ] || continue
+    best="$SP_START"; l="$x"; sprint_outcome "$x"; o="$SP_OUT"; e="$SP_END"
+  done
+  if [ -n "$l" ] && [ "$o" = left ]; then
+    if lane_runs_agent "$l" || [ $(( $(date +%s) - best )) -lt 120 ]; then TC_STATE=live; TC_WHY="$c is running in lane $l"; return 0; fi
+  elif [ -z "$l" ] && [ -f "$STATUS/sprints.log" ]; then
+    read -r e l o < <(awk -v c="$c" '$3 == c { r = $1 " " $2 " " $6 } END { print r }' "$STATUS/sprints.log")
+  fi
+  [ -n "$l" ] || { TC_STATE=none; TC_WHY="nothing named $c has been queued or run"; return 0; }
+  case "$o" in
+    done) ;;
+    stop) TC_WHY="$c stopped in lane $l and has not finished"; return 0 ;;
+    *) TC_WHY="$c ended in lane $l without running done"; return 0 ;;
+  esac
+  x=0; [ -f "$TQ/landed/$c" ] && read -r x _ <"$TQ/landed/$c"
+  [ "$x" -ge "$e" ] 2>/dev/null && { TC_STATE=landed; return 0; }
+  if ! is_remote "$l"; then
+    if review_on || merge_on; then   # the relay looks at a new done once a poll; until then nothing below says anything
+      x=0; [ -f "$REVIEWS/.seen-$l" ] && read -r x _ <"$REVIEWS/.seen-$l"
+      [ "$x" -lt "$e" ] && [ -f "$REVIEWS/.since" ] && read -r q _ <"$REVIEWS/.since" && [ "$q" -lt "$e" ] && { TC_WHY="$c has just finished in lane $l"; return 0; }
+    fi
+    best=0
+    for r in "$REVIEWS/$l"-*/; do
+      [ -f "$r/state" ] && [ "$(kv "$r/info" code)" = "$c" ] || continue
+      q="$(kv "$r/info" queued)"; read -r x _ <"$r/state"
+      [ "$x" = superseded ] || [ -e "$r/superseded" ] && continue   # the lane handed the task over again: the newer review says
+      [ "${q:-0}" -ge "$e" ] && [ "$q" -ge "$best" ] && { best="$q"; st="$x"; }
+    done
+    case "$st" in ""|approve|error) ;; changes) TC_WHY="$c's review asked for changes"; return 0 ;; *) TC_WHY="$c is in review"; return 0 ;; esac
+    if [ -f "$MERGE/queue" ] && awk -v l="$l" -v c="$c" '$2 == l && $4 == c { f = 1 } END { exit !f }' "$MERGE/queue"; then
+      TC_WHY="$c waits in the merge queue"; return 0; fi
+    st=""; [ -f "$MERGE/log" ] && st="$(awk -v l="$l" -v c="$c" -v e="$e" '$1 >= e && $2 == l && $4 == c { o = $5 } END { print o }' "$MERGE/log")"
+    case "$st" in landed|already) tq_landed "$c"; return 0 ;; "") ;; *) TC_WHY="$c could not land ($st)"; return 0 ;; esac
+    if [ -f "$TQ/done/$l-$c" ]; then read -r x s _ <"$TQ/done/$l-$c"; [ "$x" -ge "$e" ] || s=""; fi
+    if [[ $s =~ ^[0-9a-f]{40,64}$ ]] && ! tq_on_base "$s"; then
+      x="$(conflict_base)"; TC_SHA="$s"; TC_WHY="$c is done in lane $l, but its commits are not on ${x:-the base} yet"; return 0
+    fi
+  fi
+  tq_landed "$c"   # on the base, nothing to land, run before the queue was on, or on another machine (its commits can't be seen)
+}
+tq_landed() { TC_STATE=landed; [ -z "${TQ_RELAY:-}" ] || { mkdir -p "$TQ/landed" && date +%s >"$TQ/landed/$1"; }; }
+tq_deps() { # (after tq_load) -> 0 when what the task needs has landed, or is in some lane's own branch (TQ_NEED: those
+  # commits, which the lane that takes it must have); 1 and TQ_WHY when it must wait
+  local c; TQ_NEED=""; TQ_WHY=""
+  [ -z "$T_let" ] || return 0
+  for c in $T_after; do
+    tq_code_state "$c"; [ "$TC_STATE" = landed ] && continue
+    TQ_WHY="$TC_WHY"; [ -n "$TC_SHA" ] || return 1
+    TQ_NEED+=" $TC_SHA"
+  done
+  return 0
+}
+tq_files_met() { # LANE|- (after tq_load) -> 0, with TQ_WHY (and TQ_BY, the lane met), when its Files meet another lane's open task, a change not on the
+  # base yet, or a shared task whose launch is still on its way
+  TQ_BY=""; [ -z "$T_let" ] || return 1
+  case "$T_mode" in ground|resume) return 1 ;; esac
+  if CLAIMS=on claims_block "$1" "$T_file" "$T_mode"; then TQ_WHY="${CLAIM_WHY%; waits for*}"; TQ_BY="$CLAIM_BY"; return 0; fi
+  local mine r g; mine="$(task_files "$PROMPT_DIR/$T_file")"; [ -n "$mine" ] || return 1
+  for r in "$TQ"/sent/*.task; do
+    [ -f "$r" ] && [ "$(kv "$r" lane)" != "$1" ] || continue
+    case "$(kv "$r" mode)" in ground|resume) continue ;; esac
+    g="$(task_files "$PROMPT_DIR/$(kv "$r" file)")"
+    [ -n "$g" ] && globs_overlap "$mine" "$g" && { TQ_WHY="its Files ($mine) overlap $(kv "$r" code) ($g), which lane $(kv "$r" lane) is about to start"; return 0; }
+  done
+  return 1
+}
+
+# --- which lane? -----------------------------------------------------------------------------------------------
+tq_lane_ok() { # LANE -> 0 when it can take a shared task now; else 1 and TQ_LWHY
+  local l="$1" st=""
+  lane_paused "$l" && { TQ_LWHY="paused $(paused_why "$l")"; return 1; }
+  budget_capped "$l" && { TQ_LWHY="over its spend cap"; return 1; }
+  gate_holds "$l" && { TQ_LWHY="$GATE_WHY"; return 1; }
+  [ -f "$STATUS/$l.reviewing" ] && { TQ_LWHY="reviewing another lane's work"; return 1; }
+  is_remote "$l" && host_is_down "$(lane_host "$l")" && { TQ_LWHY="its host $(lane_host "$l") cannot be reached"; return 1; }
+  declare -F lane_parking >/dev/null && lane_parking "$l" && { TQ_LWHY="being retired"; return 1; }
+  if declare -F lane_hold >/dev/null; then lane_hold "$l" && { TQ_LWHY="$HOLD_WHY"; return 1; }   # held for that lane's own machine
+  elif machine_hold; then TQ_LWHY="$HOLD_WHY"; return 1; fi
+  lane_has "$l" || { TQ_LWHY="it has no window (cc-parallel up)"; return 1; }
+  TQ_LWHY="$(lane_free "$l")" || return 1
+  if lane_runs_agent "$l"; then   # its task ran done; a turn still going (or new work typed since) is not cut off
+    [ -f "$STATUS/$l" ] && read -r st _ <"$STATUS/$l"
+    [ "$st" = working ] && { TQ_LWHY="its task ran done, but its session is working"; return 1; }
+  else
+    remote_at_shell "$l" || { TQ_LWHY="at '$(lane_cmd "$l")', not a shell"; return 1; }
+    if [ ! -f "$STATUS/$l.done" ] && sprint_open "$l"; then   # work someone left half way is not built over
+      sprint_outcome "$l"; [ "$SP_OUT" = "done" ] || { TQ_LWHY="its last task $SP_CODE never ran done (if it is finished with: cc-parallel done $SP_CODE --lane $l)"; return 1; }
+    fi
+  fi
+  return 0
+}
+tq_model() { # LANE (after tq_load) -> the model its launch names
+  local a; a="$(lane_agent "$1")"
+  if [ -n "$T_model" ]; then printf '%s' "$T_model"
+  elif [ "$a" != claude ]; then lane_default_model "$1"
+  elif [ -n "$MODEL_TAGS" ] || auto_on; then printf 'auto'; else printf '%s' "$DEFAULT_MODEL"; fi
+}
+tq_lane_can() { # LANE (after tq_load) -> 0 when that lane may ever run it: its Lanes line, its model, its machine
+  case " ${T_lanes:-$1} " in *" $1 "*) ;; *) TQ_LWHY="its Lanes are $T_lanes"; return 1 ;; esac
+  local m; m="$(tq_model "$1")"
+  case " $(lane_models "$1") auto " in *" $m "*) ;; *) TQ_LWHY="lane $1 has no model $m"; return 1 ;; esac
+  agent_pick "$(lane_agent "$1")" "$PROMPT_DIR/$T_file" "$m" || { TQ_LWHY="$PICK_WHY"; return 1; }
+  if declare -F lane_fits >/dev/null && ! lane_fits "$1" "$T_file" "$T_mode"; then TQ_LWHY="lane $1's machine does not suit it"; return 1; fi
+  return 0
+}
+tq_has() { # LANE SHA... -> 0 when the lane's branch has every one of them
+  local l="$1" s; shift; [ $# -eq 0 ] && return 0; is_remote "$l" && return 1
+  for s in "$@"; do cgit -C "$(lane_dir "$l")" merge-base --is-ancestor "$s" HEAD 2>/dev/null || return 1; done
+}
+tq_give() { # LANE RECORD (after tq_load): the task becomes that lane's launch
+  local l="$1" r="$2" id ex="" m; id="${r##*/}"; m="$(tq_model "$l")"
+  mv -- "$r" "$TQ/sent/$id" 2>/dev/null || return 1   # cancelled this moment
+  lane_runs_agent "$l" && ex=" next"
+  T_inbox="$(inbox_put "$l" launch "$T_file $m $T_mode $T_sha$ex")" || { mv -f -- "$TQ/sent/$id" "$r"; blog "TASK $T_code: could not write to $RELAY/inbox"; return 1; }
+  # shellcheck disable=SC2034  # tq_write reads the T_ variables by name
+  { T_lane="$l"; T_sent="$(date +%s)"; }
+  # shellcheck disable=SC2086
+  tq_write "$TQ/sent/$id" $TQ_KEYS
+  blog "TASK $T_code: lane $l takes it ($T_file, $m, $T_mode) after $(age_str $(( T_sent - T_at ))) in the queue"
+}
+tq_follow() { # what became of the launches: started, refused, or not started in time (then the task goes back in line)
+  local r id why
+  for r in "$TQ"/sent/*.task; do
+    [ -f "$r" ] && tq_load "$r" || continue; id="${r##*/}"
+    if [ -n "$T_inbox" ] && compgen -G "$RELAY/sent/$T_inbox*" >/dev/null; then mv -f -- "$r" "$TQ/run/$id"; continue; fi
+    if [ -n "$T_inbox" ] && compgen -G "$RELAY/rejected/$T_inbox*" >/dev/null; then
+      why="$(grep -F " REJECT $T_inbox: " "$RELAY/log/relay.log" 2>/dev/null | tail -n 1 | sed 's/^[^ ]* REJECT [^ ]*: //')"
+      mv -f -- "$r" "$TQ/rejected/$id"; blog "TASK $T_code: refused in lane $T_lane: ${why:-see relay.log}"
+      land_event TASK_REJECTED "$TQ/rejected/$id" "$T_lane" task-rejected; continue
+    fi
+    if [ -n "$T_inbox" ] && [ -e "$RELAY/inbox/$T_inbox" ]; then
+      [ -e "$RELAY/inbox/.armed-$T_inbox" ] || [ -e "$RELAY/inbox/.exit-sent-$T_inbox" ] && continue   # it has begun
+      if ! lane_paused "$T_lane" && ! budget_capped "$T_lane" && [ $(( $(date +%s) - T_sent )) -lt 300 ]; then continue; fi
+      rm -f -- "$RELAY/inbox/$T_inbox"
+    fi
+    blog "TASK $T_code: back in the queue; lane ${T_lane:-?} did not start it"
+    tq_write "$r" file sha code model mode after lanes prio at let && mv -f -- "$r" "$TQ/queue/$id"
+  done
+  return 0
+}
+tq_paced() { # [LANE] (after tq_load) -> 0, with TQ_WHY, when pacing to the usage limits holds it back (for that lane)
+  [ -z "$T_let" ] && declare -F pace_held >/dev/null || return 1
+  PACE_WHY=""; pace_held "$PROMPT_DIR/$T_file" ${1:+"$1"} || return 1
+  TQ_WHY="${PACE_WHY:-held back to pace usage}"
+}
+tq_look() { # RECORD FREE-LANES -> gives the task to one of them (TQ_GAVE), or says why not (TQ_WHY; TQ_LACKS=1: only a lane)
+  local r="$1" l s lw="" can=""; TQ_GAVE=""; TQ_LACKS=""; TQ_WHY=""
+  tq_load "$r" || return 0
+  s="$(sha8 "$PROMPT_DIR/$T_file")"
+  [ -n "$s" ] || { TQ_WHY="$T_file is gone from $PROMPT_DIR"; return 0; }
+  [ "$s" = "$T_sha" ] || { TQ_WHY="$T_file changed after it was added; to take the new text: cc-parallel tasks add $T_file"; return 0; }
+  tq_deps || return 0
+  local need="$TQ_NEED" nwhy="$TQ_WHY" by="" fwhy="" free="$2"
+  if tq_files_met -; then   # only the lane whose own unlanded change it meets could still take it
+    by="$TQ_BY"; fwhy="$TQ_WHY"
+    case " $free " in *" ${by:--} "*) free=" $by" ;; *) return 0 ;; esac
+  fi
+  [ -n "$free" ] || ! tq_paced || return 0
+  TQ_WHY="$nwhy"
+  for l in $free; do
+    tq_lane_can "$l" || { lw="$TQ_LWHY"; continue; }
+    # shellcheck disable=SC2086
+    tq_has "$l" $need || { TQ_WHY="$nwhy"; can=1; continue; }
+    { [ -n "$by" ] && tq_files_met "$l"; } || tq_paced "$l" && { can=1; continue; }
+    tq_give "$l" "$r" && { TQ_GAVE="$l"; return 0; }
+    return 0
+  done
+  [ -z "$need" ] || { TQ_WHY="$nwhy"; return 0; }
+  [ -z "$fwhy" ] || { TQ_WHY="$fwhy"; return 0; }
+  tq_paced && return 0
+  [ -n "$T_lanes" ] || TQ_LACKS=1
+  if [ -z "$can" ] && [ -n "$lw" ]; then TQ_WHY="no free lane suits it ($lw)"; else TQ_WHY="ready; no lane${T_lanes:+ of $T_lanes} is free"; fi
+}
+tq_tick() { # the relay, every poll, after the reviews and before the inbox
+  tq_on || return 0
+  mkdir -p "$TQ"/{queue,sent,run,rejected,cancelled} || return 0
+  local TQ_RELAY=1 t l free="" r id left="" ready="" waits=""
+  tq_note_done; tq_follow; t="$(date +%s)"
+  if hand_hold || file_hold; then : >"$TQ/ready"; return 0; fi   # nothing is given out under a hold: the task stays free for any lane
+  for l in $(tq_lanes); do tq_lane_ok "$l" && free+=" $l"; done
+  # No lane free: only the lists to refresh, once a minute or when a task joined or left.
+  [ -n "$free" ] || [ "$TQ_POS" -gt 0 ] || [ $(( t - TQ_AT )) -ge 60 ] || [ "$(mtime "$TQ/queue" || echo 0)" -ge "$TQ_AT" ] || return 0
+  local -a line=(); local i n k; while IFS= read -r r; do line+=("$r"); done < <(tq_sorted)
+  # A long line is looked at a few seconds' worth per poll, going on where the last poll stopped, so it never holds the relay up.
+  n="${#line[@]}"; [ "$TQ_POS" -lt "$n" ] || TQ_POS=0
+  for ((i = 0, k = TQ_POS; i < n; i++, k = (k + 1) % n)); do
+    [ $(( $(date +%s) - t )) -lt 3 ] || break
+    r="${line[k]}"; id="${r##*/}"; id="${id%.task}"; tq_look "$r" "$free"; unset "TQ_LACK[$id]"
+    if [ -n "$TQ_GAVE" ]; then left=""; for l in $free; do [ "$l" = "$TQ_GAVE" ] || left+=" $l"; done; free="$left"; unset "TQ_SAID[$id]"; continue; fi
+    [ -z "$TQ_LACKS" ] || TQ_LACK[$id]="$T_file $T_mode"
+    [ "${TQ_SAID[$id]:-}" = "$TQ_WHY" ] || { TQ_SAID[$id]="$TQ_WHY"; blog "TASK $T_code waits: $TQ_WHY"; }
+  done
+  if [ "$i" -lt "$n" ]; then TQ_POS="$k"; else TQ_POS=0; TQ_AT="$(date +%s)"; fi
+  n=0
+  for r in "${line[@]}"; do
+    [ -f "$r" ] || continue; n=$((n + 1)); id="${r##*/}"; id="${id%.task}"
+    [ -z "${TQ_LACK[$id]:-}" ] || ready+="${TQ_LACK[$id]}"$'\n'
+    [ -z "${TQ_SAID[$id]:-}" ] || waits+="$id ${TQ_SAID[$id]}"$'\n'
+  done
+  printf '%s' "$ready" >"$TQ/.ready.$$" && mv -f -- "$TQ/.ready.$$" "$TQ/ready"
+  printf '%s' "$waits" >"$TQ/.waits.$$" && mv -f -- "$TQ/.waits.$$" "$TQ/waits"
+  [ "$i" -lt "${#line[@]}" ] || tq_low "$n" "$free"
+  return 0
+}
+tq_low() { # WAITING FREE-LANES: tell the wake, ON_CHANGE and the phone, once until it is better: few tasks are left
+  # (TASK_LOW or fewer), or a lane is free and none of those waiting can start
+  local why=""
+  if [ -n "$2" ]; then why="no task for free lane(s)$2 ($1 waiting)"
+  elif [[ $TASK_LOW =~ ^[0-9]+$ ]] && [ "$1" -le "$TASK_LOW" ]; then why="$1 task(s) left waiting"; fi
+  if [ -z "$why" ] || ! [[ $TASK_LOW =~ ^[0-9]+$ ]]; then rm -f -- "$TQ/low"; return 0; fi
+  [ -f "$TQ/low" ] && return 0
+  printf '%s\n' "$why" >"$TQ/low"; blog "TASKS LOW: $why"; land_event TASKS_LOW "$TQ/low" - tasks-low
+}
+tq_note() { # LANE FILE MODE -> what a shared task's kickoff adds: start from the base, and what it builds on
+  tq_on || return 0
+  local r b how; r="$(for r in "$TQ"/sent/*.task "$TQ"/run/*.task; do [ -f "$r" ] && tq_load "$r" && [ "$T_file" = "$2" ] && [ "$T_lane" = "$1" ] && printf '%s\n' "$r"; done | LC_ALL=C sort -t/ -k1 | tail -n 1)"
+  [ -n "$r" ] && tq_load "$r" || return 0
+  b="$(conflict_base)"; is_remote "$1" && b="$MERGE_REMOTE/$(merge_target 2>/dev/null || echo main)"
+  [ -n "$b" ] || return 0
+  if [ "$3" = ground ]; then how=" This task came from the shared queue: read the code as it is on $b, not only as this worktree's branch has it."
+  else how=" This task came from the shared queue, so this worktree is on whatever its last task left: before you start, bring its branch up to date ($(rebase_how "$b"))."; fi
+  [ -z "$T_after" ] || how+=" It builds on ${T_after// /, }: check that work is there, and stop if it is not."
+  printf '%s' "$how"
+}
+
+# --- commands --------------------------------------------------------------------------------------------------
+tq_put() { # FILE MODEL MODE AFTER LANES -> put the task in line (a waiting one is read again and keeps its place); TQ_ERR on 1
+  local f="$1" p="$PROMPT_DIR/$1" l ok="" r="" c d n t todo seen=" "
+  tq_on || { TQ_ERR="the shared queue is off: set TASK_LANES to the lanes that take shared tasks (docs/TASKS.md)"; return 1; }
+  [[ $f =~ ^[A-Za-z0-9_.-]+$ ]] && [ -f "$p" ] || { TQ_ERR="no file '$f' in $PROMPT_DIR"; return 1; }
+  T_file="$f"; T_sha="$(sha8 "$p")"; T_code="$(task_code "$p")"; T_model="$2"; T_mode="$3"; T_let=""; T_at="$(date +%s)"
+  T_after="${4//,/ }"; [ -n "$T_after" ] || T_after="$(task_line after "$p")"
+  T_lanes="${5//,/ }"; [ -n "$T_lanes" ] || T_lanes="$(task_line lanes "$p")"
+  # shellcheck disable=SC2034  # tq_write reads the T_ variables by name
+  T_prio="$(task_priority "$p")"
+  if [ -z "$T_mode" ]; then T_mode="$DEFAULT_MODE"; head -n 12 -- "$p" | grep -qi '^\*\*Kind:\*\* a read-only' && T_mode=ground; fi
+  [[ $T_mode =~ ^(task|sprint|ground)$ ]] || { TQ_ERR="mode '$T_mode' is not task, sprint or ground"; return 1; }
+  for c in $T_after; do [[ $c =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { TQ_ERR="'$c' is not a task code"; return 1; }; done
+  for l in $T_lanes; do is_lane "$l" || { TQ_ERR="no lane $l (lanes: $LANES)"; return 1; }; done
+  TQ_LWHY="none of its Lanes ($T_lanes) is in TASK_LANES"
+  for l in $(tq_lanes); do
+    case " ${T_lanes:-$l} " in *" $l "*) ;; *) continue ;; esac
+    tq_lane_can "$l" && { ok=1; break; }
+  done
+  [ -n "$ok" ] || { TQ_ERR="no lane could run it: $TQ_LWHY"; return 1; }
+  if claims_on && [ "${CLAIMS_UNDECLARED,,}" = reject ] && [ "$T_mode" != ground ] && [ -z "$(task_files "$p")" ]; then
+    TQ_ERR="$f has no **Files:** line naming what it will change (CLAIMS_UNDECLARED=reject)"; return 1; fi
+  todo="$T_after"   # what it needs must not, in turn, need it
+  while [ -n "${todo// /}" ]; do
+    read -r c todo <<<"$todo"; [ "$c" = "$T_code" ] && { TQ_ERR="$T_code would wait for itself (through its After line${seen:+: ${seen# }})"; return 1; }
+    case "$seen" in *" $c "*) continue ;; esac; seen+="$c "
+    d="$(tq_find "$c" queue)" && todo+=" $(kv "$d" after)"
+  done
+  mkdir -p "$TQ"/{queue,sent,run,rejected,cancelled} || { TQ_ERR="could not write to $TQ"; return 1; }
+  if r="$(tq_find "$T_code" queue)"; then
+    [ "$(kv "$r" file)" = "$f" ] || { TQ_ERR="$T_code already waits in the queue as $(kv "$r" file)"; return 1; }
+    T_at="$(kv "$r" at)"; TQ_AGAIN=1
+    tq_write "$r" file sha code model mode after lanes prio at let || { TQ_ERR="could not write $r"; return 1; }
+    return 0
+  fi
+  tq_code_state "$T_code"; [ "$TC_STATE" != live ] || { TQ_ERR="not added: $TC_WHY"; return 1; }
+  TQ_AGAIN=""; t="$TQ/queue/.new-$$-$RANDOM"
+  tq_write "$t" file sha code model mode after lanes prio at let || { TQ_ERR="could not write to $TQ/queue"; return 1; }
+  for ((n = 0; n < 1000; n++)); do   # the name is its place in line: ln refuses one that exists, so two adds never share it
+    d="$(printf '%s-%03d' "$T_at" "$n").task"
+    compgen -G "$TQ/*/$d" >/dev/null && continue
+    ln -- "$t" "$TQ/queue/$d" 2>/dev/null && { rm -f -- "$t"; return 0; }
+  done
+  rm -f -- "$t"; TQ_ERR="could not write to $TQ/queue"; return 1
+}
+tq_state_of() { plan_sprint_state "$T_lane" "$T_code" "$(( ${T_sent:-0} - 5 ))"; }   # (after tq_load) a started task's state now
+tq_list() {
+  local r id why n=0 st now_s; now_s="$(date +%s)"
+  tq_on || echo "the shared queue is off: TASK_LANES is empty (docs/TASKS.md)"
+  while IFS= read -r r; do
+    tq_load "$r" || continue; n=$((n + 1)); id="${r##*/}"; id="${id%.task}"
+    [ "$n" -gt 1 ] || printf 'waiting, first in line first:\n'
+    why="$(awk -v i="$id" '$1 == i { sub(/^[^ ]+ /, ""); print; exit }' "$TQ/waits" 2>/dev/null)"
+    printf '  %-10s %-24s %-7s %-6s in line %s%s\n' "$T_code" "$T_file" "$T_prio" "$T_mode" "$(age_str $(( now_s - T_at )))" "${T_after:+, after ${T_after// /, }}"
+    printf '    %s\n' "${why:-not looked at yet}"
+  done < <(tq_sorted)
+  [ "$n" -gt 0 ] || echo "no task waits"
+  if [ "$n" -gt 0 ]; then
+    relay_running || echo "(the relay is not running, so none is given out: cc-parallel up)"
+    machine_hold && echo "(launches are held: $HOLD_WHY)"
+  fi
+  n=0
+  for r in "$TQ"/sent/*.task "$TQ"/run/*.task; do
+    [ -f "$r" ] && tq_load "$r" || continue
+    case "$r" in */sent/*) st="starting" ;; *) st="$(tq_state_of)"; [ "$st" = queued ] && st=starting
+      [ "$st" = "done" ] && [ $(( now_s - T_sent )) -gt 86400 ] && continue ;; esac
+    n=$((n + 1)); [ "$n" -gt 1 ] || echo "given to a lane:"
+    printf '  %-10s %-24s lane %-4s %-9s taken %s ago\n' "$T_code" "$T_file" "$T_lane" "$st" "$(age_str $(( now_s - T_sent )))"
+  done
+  for r in "$TQ"/rejected/*.task; do [ -f "$r" ] && tq_load "$r" && [ $(( now_s - ${T_sent:-0} )) -lt 86400 ] && echo "refused by the relay: $T_code ($T_file, lane $T_lane); fix it and add it again"; done
+  return 0
+}
+cmd_tasks() { # tasks [add FILE... [--model M] [--mode MODE] [--after CODES] [--lanes LANES] | cancel CODE | let CODE | lanes | waiting]
+  local a="${1:-list}"; shift || true
+  local u="usage: cc-parallel tasks [add FILE... [--model M] [--mode MODE] [--after CODES] [--lanes LANES] | cancel CODE | let CODE | lanes | waiting]"
+  case "$a" in
+    list) tq_list ;;
+    add)
+      local add=() m="" mo="" af="" la="" f c bad=0
+      while [ $# -gt 0 ]; do case "$1" in
+        --model|--mode|--after|--lanes) [ $# -ge 2 ] || die "tasks: $1 needs a value"
+          case "$1" in --model) m="$2" ;; --mode) mo="$2" ;; --after) af="$2" ;; --lanes) la="$2" ;; esac; shift 2 ;;
+        -*) die "tasks: $u" ;; *) case "$1" in "${PROMPT_DIR%/}"/*) add+=("${1##*/}") ;; *) add+=("$1") ;; esac; shift ;; esac; done
+      [ "${#add[@]}" -gt 0 ] || die "tasks: $u"
+      for f in "${add[@]}"; do
+        tq_put "$f" "$m" "$mo" "$af" "$la" || { echo "cc-parallel: tasks: $f: $TQ_ERR" >&2; bad=2; continue; }
+        if [ -n "$TQ_AGAIN" ]; then echo "read again, place kept: $T_code ($f)"; else echo "in line: $T_code ($f, $T_mode, $T_prio priority${T_after:+, after ${T_after// /, }})"; fi
+        for c in $T_after; do tq_code_state "$c"; [ "$TC_STATE" != none ] || echo "  note: $TC_WHY yet; $T_code waits until $c has landed"; done
+        [ "$T_mode" = ground ] || [ -n "$(task_files "$PROMPT_DIR/$f")" ] || echo "  note: no **Files:** line, so nothing keeps it off files another lane is changing"
+      done
+      return "$bad" ;;
+    cancel|let)
+      local r; [ -n "${1:-}" ] || die "tasks: usage: cc-parallel tasks $a CODE"
+      r="$(tq_find "$1" queue)" || die "tasks: $1 does not wait in the queue"
+      if [ "$a" = cancel ]; then mkdir -p "$TQ/cancelled"; mv -- "$r" "$TQ/cancelled/" 2>/dev/null || die "tasks: $1 was just given to a lane"; blog "TASK $1: cancelled"; echo "cancelled: $1"
+      else tq_load "$r"; printf 'let=1\n' >>"$r"; blog "TASK $T_code: let through by hand"; echo "$T_code takes the next free lane, whatever it waits for"; fi ;;
+    lanes)
+      local l; tq_on || die "tasks: the shared queue is off: TASK_LANES is empty (docs/TASKS.md)"
+      for l in $(tq_lanes); do if tq_lane_ok "$l"; then echo "lane $l: free"; else echo "lane $l: $TQ_LWHY"; fi; done ;;
+    waiting) tq_waiting ;;
+    *) die "tasks: $u" ;;
+  esac
+}
+tq_status() { # status's line on the shared queue (read-only)
+  tq_on || return 0
+  local n=0 rd=0 r run="" k=0
+  for r in "$TQ"/queue/*.task; do [ -f "$r" ] && n=$((n + 1)); done
+  [ -f "$TQ/ready" ] && rd="$(grep -c '' "$TQ/ready")"
+  for r in "$TQ"/sent/*.task "$TQ"/run/*.task; do
+    [ -f "$r" ] && tq_load "$r" || continue
+    case "$r" in */run/*) case "$(tq_state_of)" in done|left) continue ;; esac ;; esac
+    k=$((k + 1)); run+=", $T_lane $T_code"
+  done
+  echo "tasks: shared queue for lanes $(tq_lanes): $n waiting ($rd ready, lacking only a lane), $k with a lane${run:+ (${run#, })} (cc-parallel tasks)"
+}
+tq_doctor() {
+  tq_on || return 0
+  local l
+  if [ "${TASK_LANES,,}" != all ]; then for l in ${TASK_LANES//,/ }; do is_lane "$l" || d_fail "TASK_LANES names $l, which is not a lane"; done; fi
+  [ -z "$(tq_lanes)" ] || d_ok "the shared queue gives tasks to lanes $(tq_lanes) (TASK_LANES)"
+  conflict_on || d_warn "the shared queue sees only what tasks declare (**Files:**), not what lanes have changed: CONFLICT_RADAR is off"
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -5169,6 +6598,16 @@ issue_pick_lane() { # LABEL-LANES (comma separated, may be empty) -> a lane free
     printf '%s' "$l"; return 0
   done; return 1
 }
+issue_share() { # LABEL-LANES -> those of the lanes this issue may use that take shared tasks ("" when none does)
+  tq_on || return 0
+  local l cand="$ISSUES_LANES" out="" tl; tl=" $(tq_lanes) "
+  [ -n "$1" ] && cand="${1//,/ }"
+  [ -n "$cand" ] || for l in $LANES; do is_remote "$l" || cand="$cand $l"; done
+  for l in $cand; do case "$tl" in *" $l "*) ;; *) continue ;; esac
+    if [ -n "$1" ] && [ -n "$ISSUES_LANES" ]; then case " $ISSUES_LANES " in *" $l "*) ;; *) continue ;; esac; fi
+    out+="${out:+ }$l"; done
+  printf '%s' "$out"
+}
 issue_task_write() { # N REPO AUTHOR TITLE TAGS FILES -> PROMPT_DIR/GH<n>.md
   local n="$1" repo="$2" p="$PROMPT_DIR/GH$1.md" t="$PROMPT_DIR/.GH$1.md.$$"
   {
@@ -5199,6 +6638,17 @@ issue_intake() { # N AUTHOR LANES TITLE TAGS FILES REPO ALLOWED -> queue it, whe
     ilog "$n" "opened by @$author, who is not in ISSUES_AUTHORS${allow:+ ($allow)}: left alone"; return 0
   fi
   [ "$(issues_inflight)" -lt "$ISSUES_MAX_OPEN" ] || { WAITING="$WAITING #$n"; return 0; }
+  local share; share="$(issue_share "$want")"
+  if [ -n "$share" ]; then   # lanes that take shared tasks: in line with the rest, for the first of them to come free
+    issue_task_write "$n" "$repo" "$author" "$title" "$tags" "$files" || { ilog "$n" "could not write $PROMPT_DIR/GH$n.md"; return 1; }
+    # shellcheck disable=SC2034  # saved by iss_save
+    { I_file="GH$n.md"; I_lane=""; I_code="GH$n"; I_author="$author"; I_title="$title"; I_at="$(date +%s)"; I_said=""; I_inbox=shared; }
+    if tq_put "GH$n.md" "$ISSUES_MODEL" "${ISSUES_MODE:-task}" "" "$share"; then
+      I_state=queued; iss_save "$n"; ilog "$n" "in the shared queue as GH$n.md (lanes $share) by @$author: $title"
+      iss_comment "$n" queued "Queued as task \`GH$n\` for the next free lane." "$repo"
+    else I_state=rejected; I_inbox=""; iss_comment "$n" rejected "Not queued: $TQ_ERR." "$repo"; ilog "$n" "not queued: $TQ_ERR"; fi
+    iss_save "$n"; return 0
+  fi
   lane="$(issue_pick_lane "$want")" || { WAITING="$WAITING #$n"; return 0; }
   issue_task_write "$n" "$repo" "$author" "$title" "$tags" "$files" || { ilog "$n" "could not write $PROMPT_DIR/GH$n.md"; return 1; }
   f="GH$n.md"; a="$(lane_agent "$lane")"; mode="${ISSUES_MODE:-task}"
@@ -5257,7 +6707,12 @@ issue_done() { # N REPO: the lane ran done on the issue's task
   issue_pr "$1" "$2"; [ "$I_state" = landed ] || issue_landed_q "$1" "$2"
 }
 issue_follow() { # N REPO: move a tracked issue on, from what the relay, the lane and GitHub show now
-  local n="$1" repo="$2" why got lc lo
+  local n="$1" repo="$2" why got lc lo r
+  if [ "$I_state" = queued ] && [ "$I_inbox" = shared ]; then   # in the shared queue: which lane took it, once one did
+    tq_find "$I_file" queue sent >/dev/null && return 0
+    if r="$(tq_find "$I_file" run rejected)"; then I_lane="$(kv "$r" lane)"; I_inbox="$(kv "$r" inbox)"
+    else I_state=left; ilog "$n" "$I_code was taken out of the shared queue"; return 0; fi
+  fi
   case "$I_state" in
     queued)
       if compgen -G "$RELAY/sent/$I_inbox*" >/dev/null; then
@@ -5670,10 +7125,10 @@ cmd_relay() {
     if is_remote "$lane"; then   # the launch runs here and types its script into the lane's session on the host
       local out; out="$("$SELF" launch "$lane" "$file" "$model" "$mode" 2>&1)" || { hold "$f" "the launch failed: $(tail -n 1 <<<"$out")"; return; }
       sent "$f" "launched $lane $file $model $mode on $(lane_host "$lane")"; LAUNCHED[$lane]="$(date +%s)"; LAST_LAUNCH="${LAUNCHED[$lane]}"
-      claims_on && claims_take "$lane" "$file" "$mode"
+      claims_kept && claims_take "$lane" "$file" "$mode"
     else
       type_line "$lane" "$(printf '%q' "$SELF") launch $lane $file $model $mode" && { sent "$f" "launched $lane $file $model $mode"; LAUNCHED[$lane]="$(date +%s)"; LAST_LAUNCH="${LAUNCHED[$lane]}"
-        claims_on && claims_take "$lane" "$file" "$mode"; }   # now, not when the lane's launch runs: the next file this poll sees it
+        claims_kept && claims_take "$lane" "$file" "$mode"; }   # now, not when the lane's launch runs: the next file this poll sees it
     fi
     [ -e "$RELAY/inbox/.exit-sent-$f" ] && mv -f -- "$RELAY/inbox/.exit-sent-$f" "$RELAY/sent/.exit-sent-$f"
     [ -e "$RELAY/inbox/.armed-$f" ] && mv -f -- "$RELAY/inbox/.armed-$f" "$RELAY/sent/.armed-$f"
@@ -5682,6 +7137,9 @@ cmd_relay() {
 
   if relay_running; then die "relay: already running (pid $(cat "$RELAY/log/relay.pid"))"; fi
   echo $$ >"$RELAY/log/relay.pid"
+  # The relay's own errors go to a file, not only to a pane that scrolls: the watch on an update reads them there.
+  [ "$(fsize "$RELAY/log/relay.err" || echo 0)" -lt 1000000 ] || : >"$RELAY/log/relay.err"
+  exec 2>>"$RELAY/log/relay.err"
   trap '' INT
   DASH_PID=""; DASH_AT=0; DASH_TRY=0
   dash_tick() { # the relay's part: rewrite the page now and then (detached), and keep the server up
@@ -5714,26 +7172,38 @@ cmd_relay() {
     local why=""
     if [ -n "$(git -C "$d" status --porcelain --untracked-files=no 2>/dev/null)" ]; then why="$d has local changes"
     elif ! git -C "$d" merge-base --is-ancestor HEAD "$sha" 2>/dev/null; then why="$d has commits of its own (not a fast-forward)"
+    elif upd_is_bad "$upv"; then why="v$upv was taken back here ($UB_WHY); waiting for a newer version (cc-parallel update retry allows it again)"
+    elif upd_on_trial; then why="v$UP_V1 was pulled $(age_str $((t - UP_AT))) ago and is still being watched (AUTO_UPDATE_WATCH)"
     elif machine_hold; then why="$HOLD_WHY"
     elif [ "$AUTO_UPDATE_CI" = on ] && ci="$(ci_state "$d" "$sha")" && [ "$ci" != success ]; then why="its CI is $ci"
-    elif ! script_runs "$tmp" "$upv"; then why="it does not run here (bash -n, or its version line)"; fi
+    elif ! script_runs "$tmp" "$upv"; then why="it does not run here (bash -n, its version line, or its hooks)"; fi
     rm -f "$tmp"
     [ -z "$why" ] || { upd_say "v$upv is upstream (${sha:0:8}); not pulled: $why"; return 0; }
-    if git -C "$d" merge -q --ff-only "$sha" >/dev/null 2>&1; then log "UPDATE pulled v$upv (${sha:0:8}) into $d"; UPD_SAID=""
+    local from v0; from="$(git -C "$d" rev-parse HEAD)"; v0="$(file_version "$SELF")"
+    if git -C "$d" merge -q --ff-only "$sha" >/dev/null 2>&1; then upd_record "$from" "$sha" "$v0" "$upv" "$t"; log "UPDATE pulled v$upv (${sha:0:8}) into $d"; UPD_SAID=""
     else upd_say "v$upv is upstream (${sha:0:8}); git merge --ff-only failed in $d"; fi
   }
   update_restart() { # the installed cc-parallel is newer than this relay: hand over to it, between two polls
     local v; v="$(file_version "$SELF")"
+    if [ -n "$v" ] && ver_newer "$VERSION" "$v" && upd_is_bad "$VERSION"; then   # the checkout went back: follow it
+      script_runs "$SELF" "$v" || { upd_say "v$VERSION was taken back, but v$v does not run here; the relay stays on v$VERSION"; return 0; }
+      log "UPDATE v$VERSION was taken back ($UB_WHY): relay v$VERSION -> v$v, restarting (pid $$)"; update_exec
+    fi
     [ -n "$v" ] && ver_newer "$v" "$VERSION" || return 0
     if machine_hold; then upd_say "v$v is installed; the relay restarts into it when the machine is free ($HOLD_WHY)"; return 0; fi
-    script_runs "$SELF" "$v" || { upd_say "v$v is installed but does not run (bash -n, or its version line); the relay stays on v$VERSION"; return 0; }
+    script_runs "$SELF" "$v" || { upd_say "v$v is installed but does not run (bash -n, its version line, or its hooks); the relay stays on v$VERSION"; return 0; }
     log "UPDATE relay v$VERSION -> v$v: restarting (pid $$)"
+    upd_guard "$v" ${RELAY_ARGS[@]+"${RELAY_ARGS[@]}"}
+    update_exec
+  }
+  update_exec() {
     dash_stop; trap - EXIT TERM; log "EXIT relay (pid $$) for the update"
     rm -f "$RELAY/log/relay.pid"
-    exec "$SELF" relay "${RELAY_ARGS[@]}"
+    exec "$SELF" relay ${RELAY_ARGS[@]+"${RELAY_ARGS[@]}"}
   }
   trap 'dash_stop; log "EXIT relay (pid $$)"' EXIT
   trap 'log "TERM relay (pid $$)"; exit 143' TERM
+  trap 'log "HUP relay (pid $$)"; exit 129' HUP   # its window was closed
   echo "$VERSION" >"$RELAY/log/relay.version"
   log "START relay $VERSION (pid $$) lanes: $LANES${HOLD_FILE:+ hold file: $HOLD_FILE}${WAKE_CMD:+ wake: on}"
   local PRESSURE_SEEN="" LAST_LAUNCH=""
@@ -5743,6 +7213,7 @@ cmd_relay() {
     [ -z "$HOLD_MIN_FREE_MB" ] || [ -n "$M_FREE_MB" ] || miss+=" RAM"
     [ -z "$HOLD_MAX_LOAD" ] || [ -n "$M_LOAD" ] || miss+=" load"
     [ -z "$HOLD_MAX_TEMP_C" ] || [ -n "$M_TEMP" ] || miss+=" temperature"
+    [ -z "$HOLD_MIN_FREE_GB" ] || [ -n "$M_DISK_GB" ] || miss+=" disk"
     log "MACHINE checks: $(pressure_limits) · $(machine_seen)${miss:+ · no reading here for:$miss (ignored)}"
   fi
   [ -z "$WAKE_CMD" ] || { wake_baseline; wake_scan ""; }   # events a stopped relay or a lost batch left in pending
@@ -5769,13 +7240,20 @@ cmd_relay() {
       if machine_hold; then ms="HOLD${HOLD_WHY:+: $HOLD_WHY}"; else ms=FREE; fi
       [ "$ms" = "${MS:-}" ] || { log "MACHINE $ms${PRESSURE_SEEN:+ · $(machine_seen)}"; MS="$ms"; }
     fi
-    if [ -n "$GC_GLOBS" ] && { [ "${GC_DUE:-0}" = 1 ] || { [ $((n % 30)) -eq 0 ] && [ "$(free_gb)" -lt "$GC_MIN_FREE_GB" ]; }; }; then
+    [[ $GC_EVERY =~ ^[1-9][0-9]*$ ]] || GC_EVERY=30
+    # Trim first: it runs in the background, and gc's low-disk look comes again GC_EVERY polls later, so whole caches go only
+    # if the leftovers were not enough.
+    trim_retry
+    if trim_due; then trim_start
+    elif [ -n "$GC_GLOBS" ] && { [ "${GC_DUE:-0}" = 1 ] || { [ $((n % GC_EVERY)) -eq 0 ] && [ "$(free_gb)" -lt "$GC_MIN_FREE_GB" ]; }; }; then
       log "GC start (free $(free_gb) GB)"; cmd_gc 2>&1 | while IFS= read -r line; do log "$line"; done; log "GC end (free $(free_gb) GB)"; GC_DUE=0
     fi
+    [ $((n % GC_EVERY)) -eq 0 ] && disk_watch   # after gc: what is still low now, cleanup could not fix
     case "$AUTO_UPDATE" in pull) update_pull; update_restart ;; restart) update_restart ;; esac   # before the inbox: a launch goes out on the new version
     ctl_take && DASH_AT=0   # the dash's buttons, before the inbox, so a pause holds this poll's launches; the page then shows it
     pace_watch
     landed_watch; review_tick   # before the inbox: a new done's review gate is set before its --after-done launch is armed
+    tq_tick   # after the gates are set, before the inbox: a shared task goes out in the poll its lane comes free
     for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] || continue; handle "$(basename -- "$p")"; done
     [[ $MERGE_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % MERGE_EVERY)) -eq 2 ] && merge_tick
     [ $((n % 6)) -eq 3 ] && plan_watch
@@ -5783,6 +7261,7 @@ cmd_relay() {
     [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % CONFLICT_EVERY)) -eq 1 ] && conflict_scan
     [ $((t - BT)) -ge "$BUDGET_CHECK" ] && { budget_watch; BT="$t"; }
     if issues_on && [[ $ISSUES_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((t - IT)) -ge "$ISSUES_EVERY" ]; then IT="$t"; detach "$SELF" issues sync; fi   # gh calls run detached: a slow GitHub never stalls a poll
+    signin_tick
     ntfy_on && ntfy_tick
     if dash_on; then mkdir -p "$DASH_DIR"; dash_tick; fi
     now >"$RELAY/log/heartbeat"
@@ -6125,6 +7604,210 @@ cmd_gc() {
   done
   echo "gc: $n cache(s), $((freed / 1048576)) GB$([ "$dry" = 1 ] && echo " (dry run)")"
 }
+# Low disk (docs/RELAY.md, "Low disk"). gc skips working lanes and caches in use, so with every lane busy it may free too
+# little. When the disk is still under the limit after gc, the relay notes it in $DISK_LOW ("<epoch it went low>", then
+# the lanes that hold the most), once per episode: needs_list shows that on the dash and sends it to the phone. It is
+# over once a tenth more than the limit is free. Sizes are read by a detached disk-scan: du over big trees is slow.
+DISK_LOW="$STATE_DIR/disk-low"
+disk_limit() { # -> the GB under which the disk is low: where cleanup starts, or the launch hold without cleanup; 1 when neither
+  local v="$HOLD_MIN_FREE_GB"; [ -z "$GC_GLOBS" ] || v="$GC_MIN_FREE_GB"
+  [[ $v =~ ^[1-9][0-9]*$ ]] && printf '%s' "$v"
+}
+disk_text() { # the warning, in a person's words, from $DISK_LOW and the free space now
+  local _ who; { read -r _; read -r who; } <"$DISK_LOW" 2>/dev/null
+  printf 'disk space is low: %s GB free, under %s' "$(free_gb)" "$(disk_limit)"
+  [ -z "$GC_GLOBS" ] || printf ', and cleanup cannot free enough (it skips working lanes and caches in use)'
+  [ -z "$who" ] || printf '. Most space: %s' "$who"
+  [ -z "$HOLD_MIN_FREE_GB" ] || printf '. New launches wait under %s GB' "$HOLD_MIN_FREE_GB"
+}
+needs_disk() { # needs_list's disk line; its key is the time the disk went low, so each episode is sent once
+  local e=""; [ -f "$DISK_LOW" ] || return 0; read -r e _ <"$DISK_LOW"
+  printf 'disk\t-\tdisk:%s\t%s\n' "$e" "$(disk_text)"
+}
+disk_line() { # status's disk line
+  local lim; lim="$(disk_limit)" || return 0
+  if [ -f "$DISK_LOW" ]; then echo "disk:   LOW, $(disk_text)"; else echo "disk:   $(free_gb) GB free (low under $lim)"; fi
+}
+disk_watch() { # the relay, now and then: is the disk low? The mark is refreshed hourly while it is
+  local lim free m; lim="$(disk_limit)" || { rm -f -- "$DISK_LOW"; return 0; }
+  free="$(free_gb)"; [[ $free =~ ^[0-9]+$ ]] || return 0
+  if [ $((free * 10)) -ge $((lim * 11)) ]; then
+    [ -f "$DISK_LOW" ] && { rm -f -- "$DISK_LOW"; log "DISK OK: $free GB free"; }
+    return 0
+  fi
+  if [ -f "$DISK_LOW" ]; then m="$(mtime "$DISK_LOW")"; [ $(( $(date +%s) - ${m:-0} )) -ge 3600 ] || return 0
+  elif [ "$free" -ge "$lim" ]; then return 0
+  elif on_val "$GC_TRIM" && m="$(mtime "$RELAY/log/trim.at")" && [ -n "$m" ] && [ $(( $(date +%s) - m )) -lt 540 ]; then
+    return 0   # the hourly trim has just begun: see at a later look what it, and gc after it, could free
+  fi
+  detach "$SELF" disk-scan
+}
+cmd_disk_scan() { # started by disk_watch: size each lane's directory and write $DISK_LOW
+  local l d sz e="" who="" lim free st new=1 lk="$STATE_DIR/disk-scan.lock"
+  lim="$(disk_limit)" && mk_lock "$lk" || return 0
+  who="$(for l in $LANES; do
+      is_remote "$l" && continue; d="$(lane_dir "$l")"; [ -d "$d" ] || continue
+      sz="$(run_timeout 120 nice -n 19 du -sk -- "$d" 2>/dev/null | cut -f1)"; [[ $sz =~ ^[0-9]+$ ]] || continue
+      st="$(lane_state "$l")"; printf '%s\t%s %s GB (%s)\n' "$sz" "$l" "$((sz / 1048576))" "${st:-no task}"
+    done | sort -rn | awk -F '\t' 'NR <= 3 && $1 >= 1048576 { printf "%s%s", (n++ ? ", " : ""), $2 }')"
+  free="$(free_gb)"
+  if [[ $free =~ ^[0-9]+$ ]] && [ $((free * 10)) -lt $((lim * 11)) ]; then   # still low, now that the sizes are in
+    [ -f "$DISK_LOW" ] && { new=0; read -r e <"$DISK_LOW"; }
+    [[ $e =~ ^[0-9]+$ ]] || e="$(date +%s)"
+    printf '%s\n%s\n' "$e" "$who" >"$DISK_LOW.$$" && mv -f -- "$DISK_LOW.$$" "$DISK_LOW"
+    [ "$new" = 0 ] || blog "DISK LOW: $(disk_text)"
+  fi
+  rm -rf -- "${lk:?}"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# trim: take the leftovers out of cargo's incremental folders and keep everything a build still uses. rustc keeps the
+# session before the last one beside it, and a build that fails or is killed leaves a "-working" one; only the newest
+# finished session is ever read again. On 22 Dec 2026 four lanes held 390 GB of incremental folders, 171 GB of it
+# older sessions, and gc's only answer was to delete whole target/debug folders, which then grew back in hours.
+#
+# Unlike gc, this is safe while a lane works: cargo holds an flock on <profile>/.cargo-lock (newer cargo: on more
+# .cargo-*-lock files too) for as long as it compiles, so trim takes the same locks without waiting, skips the folder
+# when a build has them, renames the leftovers away, lets go, and only then deletes. A build that starts meanwhile
+# waits for the renames, not for the delete. Without an flock command (macOS), it falls back to gc's rules.
+# ---------------------------------------------------------------------------------------------------------------
+trim_dirs() { # LANE-DIR -> every cargo incremental folder under it (its profile folder has a .cargo-lock)
+  local i
+  find "$1" \( -name .git -o -name node_modules -o -name .fingerprint -o -path '*/debug/deps' -o -path '*/debug/build' \
+    -o -path '*/release/deps' -o -path '*/release/build' \) -prune -o -type d -name incremental -prune -print 2>/dev/null |
+    while IFS= read -r i; do [ -f "${i%/*}/.cargo-lock" ] && printf '%s\n' "$i"; done
+}
+trim_skipped() { # PATH-UNDER-THE-LANE -> 0 when GC_TRIM_SKIP covers it
+  local g; local -a globs; read -ra globs <<<"$GC_TRIM_SKIP"   # read, not a for over the words: those would match files here
+  # shellcheck disable=SC2053  # a glob on purpose
+  for g in ${globs[@]+"${globs[@]}"}; do g="${g%/}"; [[ "$1" == $g || "$1" == $g/* ]] && return 0; done
+  return 1
+}
+trim_scan() { # INCREMENTAL-DIR [size]: sets TRIM_OLD (leftover sessions) and TRIM_STALE (whole crate folders); with size, TRIM_KB
+  local LC_ALL=C c s n newest ts nts nowS kb old; nowS="$(date +%s)"
+  TRIM_OLD=(); TRIM_STALE=(); TRIM_KB=0
+  for c in "$1"/*-*/; do
+    c="${c%/}"; [ -d "$c" ] && [ ! -L "$c" ] || continue
+    newest=""; nts=""; old=()
+    for s in "$c"/s-*-*-*; do   # s-<time, base 36>-<random>-<hash> is a finished session: a longer time is later, then by text
+      [ -d "$s" ] && [ ! -L "$s" ] || continue
+      case "$s" in *-working) continue ;; esac
+      ts="${s##*/s-}"; ts="${ts%%-*}"
+      if [ -z "$newest" ] || [ "${#ts}" -gt "${#nts}" ] || { [ "${#ts}" -eq "${#nts}" ] && [[ "$ts" > "$nts" ]]; }; then newest="$s"; nts="$ts"; fi
+    done
+    if [ -n "$newest" ] && [[ $GC_TRIM_HOURS =~ ^[1-9][0-9]*$ ]] && n="$(mtime "$newest")" && [ -n "$n" ] && [ $((nowS - n)) -gt $((GC_TRIM_HOURS * 3600)) ]; then
+      TRIM_STALE+=("$c")
+      if [ -n "${2:-}" ]; then kb="$(du -sk -- "$c" 2>/dev/null | cut -f1)"; TRIM_KB=$((TRIM_KB + ${kb:-0})); fi
+      continue
+    fi
+    for s in "$c"/s-*; do [ -d "$s" ] && [ ! -L "$s" ] && [ "$s" != "$newest" ] && old+=("$s"); done
+    [ "${#old[@]}" -gt 0 ] || continue
+    TRIM_OLD+=("${old[@]}")
+    # du counts a hard-linked file once, under the first argument that has it: the kept session goes first, so what an
+    # old one shares with it does not count as freed.
+    if [ -n "${2:-}" ]; then
+      kb="$(du -sk -- ${newest:+"$newest"} "${old[@]}" 2>/dev/null | awk -v skip="${newest:+1}" 'NR > skip + 0 { t += $1 } END { print t + 0 }')"
+      TRIM_KB=$((TRIM_KB + kb))
+    fi
+  done
+  return 0
+}
+TRIM_FDS=()
+trim_unlock() { local f; for f in ${TRIM_FDS[@]+"${TRIM_FDS[@]}"}; do exec {f}>&-; done; TRIM_FDS=(); }
+trim_lock() { # LANE PROFILE-DIR -> 0 holding cargo's locks on it (or, without flock, once nothing uses it); TRIM_WHY when not
+  local f fd why; TRIM_FDS=(); TRIM_WHY=""
+  if command -v flock >/dev/null 2>&1; then
+    for f in "$2"/.cargo-lock "$2"/.cargo-*-lock; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      { exec {fd}<>"$f"; } 2>/dev/null || { TRIM_WHY="cannot open ${f##*/}"; trim_unlock; return 1; }
+      TRIM_FDS+=("$fd")
+      flock -n "$fd" || { TRIM_WHY="a build is running"; trim_unlock; return 1; }
+    done
+    return 0
+  fi
+  if why="$(gc_lane_busy "$1")"; then TRIM_WHY="lane $1 is $why, and there is no flock command to ask cargo"; return 1; fi
+  if [ -n "$(find "$2/incremental" -mmin "-$GC_MIN_AGE_MIN" -print -quit 2>/dev/null)" ]; then TRIM_WHY="used in the last $GC_MIN_AGE_MIN min"; return 1; fi
+  if why="$(gc_held "$2")"; then TRIM_WHY="in use: $why"; return 1; fi
+  return 0
+}
+trim_mb() { printf '%d.%d GB' "$(($1 / 1048576))" "$(($1 % 1048576 * 10 / 1048576))"; }
+cmd_trim() {
+  local dry=0 l d i prof bin s kb what freed=0 n=0 busy="" lanes="$LANES" lock="$STATE_DIR/trim.lock"
+  if [ "${1:-}" = --dry-run ]; then dry=1; shift; fi
+  if [ $# -gt 0 ]; then
+    lanes="$*"
+    for l in "$@"; do case " $LANES " in *" $l "*) ;; *) die "usage: cc-parallel trim [--dry-run] [LANE...] (no lane $l)" ;; esac; done
+  fi
+  mkdir -p "$STATE_DIR"
+  if [ "$dry" = 0 ]; then   # one trim at a time; a lock whose holder is gone, or six hours old, is taken over
+    if ! mkdir "$lock" 2>/dev/null; then
+      s="$(cat "$lock/pid" 2>/dev/null)"
+      if [ -z "$s" ]; then s="$(mtime "$lock")"; [ -n "$s" ] && [ $(($(date +%s) - s)) -lt 60 ] && { echo "trim: another trim is starting"; return 0; }
+      elif kill -0 "$s" 2>/dev/null && [ -z "$(find "$lock/pid" -mmin +360 2>/dev/null)" ]; then echo "trim: already running (pid $s)"; return 0; fi
+    fi
+    printf '%s\n' "$$" >"$lock/pid"
+    # shellcheck disable=SC2064  # the path as it is now
+    trap "rm -rf -- '${lock//\'/\'\\\'\'}'" EXIT
+  fi
+  for l in $lanes; do
+    is_remote "$l" && continue
+    d="$(lane_dir "$l")"; [ -d "$d" ] || continue
+    d="$(abs_dir "$d")" || continue
+    while IFS= read -r i; do
+      prof="${i%/*}"
+      trim_skipped "${i#"$d"/}" && continue
+      if [ "$dry" = 0 ]; then
+        for bin in "$prof"/.cc-parallel-trim.*; do   # left by a trim that was stopped while deleting
+          [ -d "$bin" ] && [ ! -L "$bin" ] && rm -rf -- "$bin" && echo "trim: finished removing $bin (left by an earlier trim)"
+        done
+      fi
+      if ! trim_lock "$l" "$prof"; then
+        echo "trim: skip $i ($TRIM_WHY)"
+        case " $busy " in *" $l "*) ;; *) busy="${busy:+$busy }$l" ;; esac
+        continue
+      fi
+      if [ "$dry" = 1 ]; then trim_unlock; trim_scan "$i" size; else trim_scan "$i"; fi
+      if [ $((${#TRIM_OLD[@]} + ${#TRIM_STALE[@]})) -eq 0 ]; then trim_unlock; continue; fi
+      what="${#TRIM_OLD[@]} old session(s), ${#TRIM_STALE[@]} crate folder(s) not written for ${GC_TRIM_HOURS:-any} h"
+      if [ "$dry" = 1 ]; then echo "trim: would free up to $(trim_mb "$TRIM_KB") in $i ($what)"; freed=$((freed + TRIM_KB)); n=$((n + 1)); continue; fi
+      bin="$(mktemp -d "$prof/.cc-parallel-trim.XXXXXX")" || { trim_unlock; echo "trim: skip $i (cannot write there)"; continue; }
+      # Session names are unique (time and random part) and so are crate folders' (hash), so one folder takes them all.
+      printf '%s\0' ${TRIM_OLD[@]+"${TRIM_OLD[@]}"} ${TRIM_STALE[@]+"${TRIM_STALE[@]}"} | xargs -0 sh -c 'mv -- "$@" "$0"' "$bin" 2>/dev/null
+      for s in ${TRIM_OLD[@]+"${TRIM_OLD[@]}"}; do [ -e "$s" ] || { s="${s%-*}"; rm -f -- "$s.lock"; }; done   # rustc's own lock file for it
+      trim_unlock
+      kb="$(du -sk -- "$i" "$bin" 2>/dev/null | awk 'NR == 2 { print $1 }')"; kb="${kb:-0}"
+      rm -rf -- "$bin" || { echo "trim: could not remove all of $bin"; continue; }
+      echo "trim: freed up to $(trim_mb "$kb") in $i ($what)"; freed=$((freed + kb)); n=$((n + 1))
+    done < <(trim_dirs "$d")
+  done
+  # The relay tries these lanes again soon (trim_retry): the lane that builds the most has the most to give back.
+  if [ "$dry" = 0 ] && [ -d "$RELAY/log" ]; then
+    if [ -n "$busy" ]; then printf '%s\n' "$busy" >"$RELAY/log/trim.retry"; else rm -f -- "$RELAY/log/trim.retry"; fi
+  fi
+  echo "trim: $n folder(s), up to $(trim_mb "$freed")$([ "$dry" = 1 ] && echo " (dry run)")"
+}
+TRIM_RETRY="${CC_PARALLEL_TRIM_RETRY:-300}"   # seconds before a lane that was building is tried again
+trim_due() { # the relay: 0 when GC_TRIM is on and the last trim began GC_TRIM_EVERY s ago or more
+  on_val "$GC_TRIM" || return 1
+  local last every="$GC_TRIM_EVERY"; [[ $every =~ ^[1-9][0-9]*$ ]] || every=3600
+  last="$(mtime "$RELAY/log/trim.at" 2>/dev/null)"
+  [ $(($(date +%s) - ${last:-0})) -ge "$every" ]
+}
+trim_retry() { # the relay: every 5 minutes, trim the lanes the last trim skipped because they were building
+  on_val "$GC_TRIM" && [ -s "$RELAY/log/trim.retry" ] || return 0
+  local at l lanes=""; at="$(mtime "$RELAY/log/trim.retry")"
+  [ -n "$at" ] && [ $(($(date +%s) - at)) -ge "$TRIM_RETRY" ] || return 0
+  for l in $(cat "$RELAY/log/trim.retry"); do case " $LANES " in *" $l "*) lanes="$lanes $l" ;; esac; done
+  rm -f -- "$RELAY/log/trim.retry"
+  # shellcheck disable=SC2086  # lane names, one word each
+  [ -z "$lanes" ] || trim_start $lanes
+}
+trim_start() { # [LANE...] the relay: trim in the background (deleting tens of GB must not hold up a poll); its lines go to the relay log
+  [ $# -gt 0 ] || : >"$RELAY/log/trim.at"
+  log "TRIM start${*:+, again for $*} (free $(free_gb) GB)"
+  # shellcheck disable=SC2016  # expanded by that shell
+  detach bash -c 'log="$1"; shift; "$0" trim "$@" 2>&1 | while IFS= read -r line; do printf "%s %s\n" "$(date -u +%FT%TZ)" "$line"; done >>"$log"' "$SELF" "$RELAY/log/relay.log" "$@"
+}
 free_gb() { df -Pk -- "$(lane_dir "$(first_lane)")" 2>/dev/null | awk 'NR==2 { print int($4 / 1048576) }'; }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -6390,6 +8073,9 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          runs done); LANE: review its commits now; release: let its next launch start
   cc-parallel merge [add LANE | remove LANE | run]   the merge queue (MERGE_QUEUE=on): finished work lands on MERGE_TARGET
                                          in order, rebased and tested (MERGE_TEST) in a worktree of its own (docs/REVIEW.md)
+  cc-parallel tasks [add FILE... [--after CODES] [--lanes L] | cancel CODE | let CODE | lanes]   the shared queue
+                                         (TASK_LANES): a free lane takes the next task whose After tasks have landed and
+                                         whose Files no other lane is changing; alone: what waits and why (docs/TASKS.md)
   cc-parallel issues [list | sync | forget N]   GitHub issues as tasks (ISSUES=on): an issue labelled ISSUES_LABEL by an
                                          allowed author is queued to a free lane; its progress is commented back (docs/ISSUES.md)
   cc-parallel plan [new GOAL|show|check|go CODE]   one goal split across lanes: plan it, list, show, check
@@ -6401,11 +8087,14 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          lift: hold nothing until the limit resets (PACE=on; docs/PACING.md)
   cc-parallel report [CODE] [--days N] [--lane L] [--md]   what got done and what it cost: totals, by lane, model
                                          and day, each task; or one plan's sprints against its budget (read-only)
+  cc-parallel bottleneck [--days N] [--lane L] [--md | --json]   where lane time went: working, testing, building,
+                                         or waiting, and for what: a task, an answer, memory, review (read-only)
   cc-parallel hold [WHY] | release        hold every launch by hand, or lift that hold (HOLD_FILE is left alone)
   cc-parallel pause LANE [WHY] | resume LANE   the relay sends that lane nothing new; its running session goes on
   cc-parallel dash render|serve|url|token   the wall as a web page (DASH=on: the relay keeps it up); loopback by
                                          default, a LAN bind needs the token that "dash url" includes;
                                          DASH_CONTROLS=on adds pause/hold/lift buttons, token needed (docs/CONTROLS.md)
+  cc-parallel signin [check]             when the Claude Code sign-in on this machine ends (check: ask it now)
   cc-parallel ntfy [test | revoke]       your phone: NTFY_URL sends what needs you (stop, waiting, caps, holds,
                                          reviews), with one-use buttons through the dash (docs/PHONE.md)
   cc-parallel send LANE FILE             relay: type "read FILE and follow it" into a lane's running session
@@ -6418,10 +8107,13 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          docs/LESSONS.md)
   cc-parallel relay                      the watcher (cc-parallel up runs it in the relay window)
   cc-parallel gc [--dry-run]             remove old build caches named by GC_GLOBS (the relay also runs it when disk is low)
+  cc-parallel trim [--dry-run] [LANE...] remove only the leftovers in cargo's incremental folders (docs/DISK.md)
   cc-parallel install-app                a desktop launcher that opens the wall
   cc-parallel autostart install [--now] [--linger] | remove | status
                                          bring this session back after a boot (a systemd user service; a LaunchAgent
                                          on macOS): it waits for HOLD_FILE to say FREE, then runs up. Off by default
+  cc-parallel update [rollback [WHY] | retry]   what the last pull was and whether it is still watched; go back to the
+                                         version before it; allow a version that was taken back (docs/UPDATE.md)
   cc-parallel wake-test                  one TEST event and one run of WAKE_CMD now (the wake on lane events)
   cc-parallel remote-attach LANE         a remote lane's window: its tmux session on LANE_HOST_<lane> (up runs it;
                                          docs/REMOTE.md)
@@ -6451,23 +8143,29 @@ case "$sub" in
   conflict-scan) conflict_scan ;;   # internal: what the relay runs every CONFLICT_EVERY polls
   review) cmd_review "$@" ;;
   merge) cmd_merge "$@" ;;
+  tasks) cmd_tasks "$@" ;;
   issues) cmd_issues "$@" ;;
   land-tick) landed_watch; review_tick; merge_tick ;;   # internal: what the relay runs for review and the merge queue (tests)
   budget) cmd_budget "$@" ;;
   pace) cmd_pace "$@" ;;
   statusline) cmd_statusline ;;   # internal: a lane's status line with PACE=on
   report) cmd_report "$@" ;;
+  bottleneck) cmd_bottleneck "$@" ;;
   pause|resume|hold|release) cmd_ctl "$sub" "$@" ;;
   doctor) cmd_doctor "$@" ;;
   dash) cmd_dash "$@" ;;
   ntfy) cmd_ntfy "$@" ;;
+  signin) cmd_signin "$@" ;;
   done) cmd_done "$@" ;;
   lesson) cmd_lesson "$@" ;;
   lessons) cmd_lessons "$@" ;;
   gc) cmd_gc "$@" ;;
+  disk-scan) cmd_disk_scan ;;   # the relay's own (disk_watch)
+  trim) cmd_trim "$@" ;;
   send) cmd_send "$@" ;;
   queue) cmd_queue "$@" ;;
   relay) cmd_relay "$@" ;;
+  update) cmd_update "$@" ;;
   install-app) cmd_install_app "$@" ;;
   autostart) cmd_autostart "$@" ;;
   wake-test) cmd_wake_test "$@" ;;

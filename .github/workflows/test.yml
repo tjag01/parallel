@@ -23,20 +23,36 @@ jobs:
         run: bash tests/agents-smoke.sh
       - name: the relay updates itself (AUTO_UPDATE)
         run: bash tests/update-smoke.sh
+      - name: a bad update is taken back (AUTO_UPDATE_ROLLBACK)
+        run: bash tests/rollback-smoke.sh
       - name: API resume and watched locks
         run: bash tests/resume-locks-smoke.sh
       - name: review and the merge queue
         run: bash tests/review-merge-smoke.sh
+      - name: batch landing smoke test (several branches tested and landed together)
+        run: bash tests/batch-smoke.sh
+      - name: hand-over (lanes push nothing) and the review retry
+        run: bash tests/handover-smoke.sh
       - name: claims, acting on overlaps, version at merge time
         run: bash tests/claims-smoke.sh
+      - name: the shared task queue
+        run: bash tests/tasks-smoke.sh
       - name: GitHub issues as tasks (stub gh)
         run: bash tests/issues-smoke.sh
       - name: from a phone (dash layout, ntfy and its buttons)
         run: bash tests/phone-smoke.sh
+      - name: warnings before lanes break (sign-in, failing reviews, an offline machine)
+        run: bash tests/warnings-smoke.sh
       - name: the auto model pick
         run: bash tests/auto-model-smoke.sh
       - name: disk cleanup never removes a cache in use
         run: bash tests/gc-smoke.sh
+      - name: where lane time goes (bottleneck)
+        run: bash tests/bottleneck-smoke.sh
+      - name: trim removes only the leftovers of cargo builds
+        run: bash tests/trim-smoke.sh
+      - name: a low disk that cleanup cannot fix
+        run: bash tests/disk-smoke.sh
       - name: pacing to the Claude limits
         run: bash tests/pace-smoke.sh
       - name: smoke test with BSD-style tools (a GNU-only flag fails here before it reaches a Mac)
@@ -62,20 +78,36 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/agents-smoke.sh
       - name: the relay updates itself (AUTO_UPDATE)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/update-smoke.sh
+      - name: a bad update is taken back (AUTO_UPDATE_ROLLBACK)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/rollback-smoke.sh
       - name: API resume and watched locks
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/resume-locks-smoke.sh
       - name: review and the merge queue
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/review-merge-smoke.sh
+      - name: batch landing smoke test (several branches tested and landed together)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/batch-smoke.sh
+      - name: hand-over (lanes push nothing) and the review retry
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/handover-smoke.sh
       - name: claims, acting on overlaps, version at merge time
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/claims-smoke.sh
+      - name: the shared task queue
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/tasks-smoke.sh
       - name: GitHub issues as tasks (stub gh)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/issues-smoke.sh
       - name: from a phone (dash layout, ntfy and its buttons)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/phone-smoke.sh
+      - name: warnings before lanes break (sign-in, failing reviews, an offline machine)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/warnings-smoke.sh
       - name: the auto model pick
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/auto-model-smoke.sh
       - name: disk cleanup never removes a cache in use
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/gc-smoke.sh
+      - name: where lane time goes (bottleneck)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/bottleneck-smoke.sh
+      - name: trim removes only the leftovers of cargo builds
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/trim-smoke.sh
+      - name: a low disk that cleanup cannot fix
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/disk-smoke.sh
       - name: pacing to the Claude limits
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/pace-smoke.sh
 

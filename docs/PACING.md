@@ -39,6 +39,8 @@ than stopping. After a window's reset time it holds nothing.
   `autoContinueAtUsageLimit` setting, on by default).
 - A lane's launches still go in the order they were queued. A low one with a more important one behind it on the same
   lane counts as that important, so it does not keep it waiting.
+- A shared task ([TASKS.md](TASKS.md)) that is paced stays in the queue, so it holds no lane. `cc-parallel tasks let CODE`
+  sends it anyway.
 - Pacing never changes a task's model. `MODEL_FLOOR` holds as always.
 - `cc-parallel launch` typed by hand is not paced. Neither are review, plan and wake rounds, or lanes that run another
   agent than Claude Code.
