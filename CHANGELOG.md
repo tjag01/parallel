@@ -2,6 +2,21 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.53 (23 Dec 2026)
+
+Your phone hears before lanes break. An expired sign-in, 43 failed reviews and a lane's Mac that was off for nine hours
+were each found only by reading logs. Three new kinds in the dash's **Needs you** box and in `NTFY_EVENTS`' default:
+
+- **`signin`: the Claude Code sign-in is about to end.** The relay asks `claude auth status --text` hourly (Claude Code
+  2.1.318 or later); no credential file is read, no account is kept or logged. Warns `SIGNIN_WARN_DAYS` (3) days before
+  the earliest end, when it can end any day, and when it is gone. New: `cc-parallel signin [check]`, and a line in
+  `status` and `doctor`.
+- **`reviews`: reviews keep failing.** One notification from the third failure in a row, instead of one per review.
+- **`offline`: a lane's machine is off while work waits for it.** After `NTFY_OFFLINE_MIN` (15) minutes, once per outage
+  and at most once in 12 hours. A machine closed with nothing to do, or whose lane is paused, stays quiet.
+- A config that sets its own `NTFY_EVENTS` gets the new kinds once it names them. They show on the dash either way.
+- Tests: `tests/warnings-smoke.sh`.
+
 ## 0.2.52 (23 Dec 2026)
 
 One shared task queue. Add tasks without naming a lane (`cc-parallel tasks add FILE...`), and any free lane named in
