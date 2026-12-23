@@ -109,6 +109,8 @@ check "B's kickoff says to leave VERSION and the changelog alone" grep -qs 'Do n
 "$CCP" queue C T6.md opus task >/dev/null
 check "C's launch is held: its Files meet B's open claim" wait_for 'grep -q "HOLD C-.*overlap lane B.s open task T5" "$LOG"'
 check "claims lists B's" bash -c "'$CCP' claims | grep -q 'lane B · T5 · src/\*,docs/API.md'"
+printf '# T6N · a new file\n**Files:** src/not-there-yet.txt\n' >"$P/T6N.md"
+check "a file that does not exist yet overlaps too, asked from inside the repository" bash -c "cd '$R' && '$CCP' claims check C T6N.md | grep 'overlap lane B.s open task T5' >/dev/null"
 check "status shows the standing claim" bash -c "'$CCP' status | grep -q '^claims: on, standing: lane B T5'"
 done_ B T5
 check "once B runs done, C launches" wait_for "[ -f '$HOME/claude-args-C' ]"

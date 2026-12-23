@@ -2792,8 +2792,9 @@ plan_lines() { # plan.md -> its lane lines, one per row: lane file model mode to
 }
 glob_prefix() { local g="$1"; g="${g%%[\*\?\[]*}"; printf '%s' "${g#./}"; }   # the literal start of a glob
 globs_overlap() { # "a,b" "c,d" -> 0 when any two may name the same file (by literal prefix: errs towards overlap)
-  local x y px py; local IFS=,
-  for x in $1; do for y in $2; do
+  local x y px py; local -a a b   # split by read, which leaves the globs alone: a bare $1 would become the files that exist where this runs
+  IFS=, read -r -a a <<<"$1"; IFS=, read -r -a b <<<"$2"
+  for x in ${a[@]+"${a[@]}"}; do for y in ${b[@]+"${b[@]}"}; do
     px="${x%%[\*\?\[]*}"; px="${px#./}"; py="${y%%[\*\?\[]*}"; py="${py#./}"   # as glob_prefix, without a fork: the queue asks often
     case "$px" in "$py"*) return 0 ;; esac; case "$py" in "$px"*) return 0 ;; esac
   done; done; return 1
