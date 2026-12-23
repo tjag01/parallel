@@ -18,6 +18,24 @@ let it.
   that run on another machine. `HOLD_FILE` and `cc-parallel hold` still hold every launch.
 - Tests: `tests/scale-smoke.sh`.
 
+## 0.2.58 (23 Dec 2026)
+
+Pacing to your Claude limits (`PACE="on"`, off by default): near the 5-hour or weekly limit the relay holds the less
+important launches, so the important ones keep going, and starts the held ones by itself once there is room again. See
+[docs/PACING.md](docs/PACING.md).
+
+- **A task's priority** is a `**Priority:** high|normal|low` line in its first 12 lines, or comes from its tags
+  (`PRIORITY_TAGS="docs=low security=high"`). Neither: normal.
+- Low-priority launches wait from 75% used and normal ones from 90%, only while the use so far would run out before the
+  reset. Everything waits at 100% (`PACE_LOW`, `PACE_NORMAL`, `PACE_HIGH`).
+- **The numbers are Claude Code's own**, from the data it gives a status line. No credential is read. Your own status
+  line still shows. A lane reports from its next launch on.
+- A low launch with a more important one queued behind it on its lane goes, so it never blocks it.
+- `cc-parallel pace` shows the limits and each waiting launch; `pace lift` holds nothing until the reset. `status`,
+  `doctor` and the dash show the limits too. A paced launch is not counted as "Needs you" and sends no notification.
+- The shared task queue keeps a paced task in line for any lane; `cc-parallel tasks let CODE` sends it anyway.
+- Running sessions are never stopped. The model is never changed, so `MODEL_FLOOR` holds as before.
+
 ## 0.2.57 (23 Dec 2026)
 
 `cc-parallel bottleneck` shows what slows the lanes ([docs/BOTTLENECK.md](docs/BOTTLENECK.md)).

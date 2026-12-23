@@ -341,6 +341,16 @@ PRICE_sonnet="2 2.50 0.10 10"
 PRICE_fable="8 10 0.20 40"
 # shellcheck disable=SC2034
 PRICE_haiku="0.10 0.125 0.01 0.50"
+# Pacing to the Claude plan's usage limits (docs/PACING.md). Off by default; PACE_<lane> sets one lane's.
+# shellcheck disable=SC2034  # read indirectly, by lane_var
+PACE="off"                         # on: near the 5-hour or weekly limit the relay holds less important launches, and lets
+                                   # them go once the limit resets or there is room again
+PACE_LOW=75                        # low-priority launches wait from this % used, while on course to run out before the reset
+PACE_NORMAL=90                     # ... normal ones from this %, and low ones then wait whatever the pace
+PACE_HIGH=100                      # every launch waits from this % (empty: never, e.g. with paid extra usage)
+PRIORITY_TAGS=""                   # tag=high|normal|low pairs, e.g. "docs=low security=high", for a task file without a
+                                   # "**Priority:** high|normal|low" line; neither: normal
+PACE_DIR=""                        # where the readings are kept; empty: a directory all this user's sessions share
 DASH="off"                         # on: the relay keeps a read-only web page of the wall and serves it (python3; cc-parallel dash)
 DASH_BIND="127.0.0.1"              # where the page listens: loopback by default. 0.0.0.0 (or a LAN address) opens it to your
                                    # network and then needs the token in DASH_TOKEN_FILE (made for you; cc-parallel dash url)
@@ -512,6 +522,7 @@ sha8() { sha256 "$1" 2>/dev/null | cut -c1-8; }
 now() { date -u +%FT%TZ; }
 
 RELAY="$STATE_DIR/relay"
+[ -n "$PACE_DIR" ] || PACE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/cc-parallel-usage"
 STATUS="$STATE_DIR/status"
 WAKE="$STATE_DIR/wake"
 PLANS="$STATE_DIR/plans"
@@ -2422,6 +2433,7 @@ cmd_launch() {
   echo "lane $lane · $dir · $code · $model ($why) · $mode$note"
   cd "$dir" || die "launch: cannot cd to $dir"
   export CC_PARALLEL_LANE="$lane" CC_PARALLEL_STATUS="$STATUS" CC_PARALLEL_BIN="$SELF" CC_PARALLEL_AGENT="$agent"
+  [ "$agent" != claude ] || pace_export "$lane" "$dir"
   CC_PARALLEL_EFFORT="$(launch_effort "$mode")"; export CC_PARALLEL_EFFORT
   handover_guard "$dir"
   "agent_${agent}_launch" "$model" "$prompt"
@@ -2450,6 +2462,8 @@ launch_settings() { # [BIN]: the --settings every lane session gets: the status 
   local q settings; q="$(printf '%q' "${1:-$SELF}")"
   q="${q//\\/\\\\}"; q="${q//\"/\\\"}"        # as a JSON string: a path with a space is quoted with a backslash
   settings=$(printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s hook started"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"PreToolUse":[{"hooks":[{"type":"command","command":"%s hook working"}]}],"Notification":[{"hooks":[{"type":"command","command":"%s hook waiting"}]}],"Stop":[{"hooks":[{"type":"command","command":"%s hook idle"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"%s hook ended"}]}]}}' "$q" "$q" "$q" "$q" "$q" "$q")
+  # PACE: a lane on this machine reports the account's usage through its status line (pace_export set these)
+  [ -n "${1:-}" ] || [ -z "${CC_PARALLEL_PACE:-}" ] || settings="${settings%\}},\"statusLine\":{\"type\":\"command\",\"command\":\"$q statusline\"${CC_PARALLEL_LINE_EXTRA:-}}}"
   [ -z "$LAUNCH_SETTINGS_EXTRA" ] || settings="{$LAUNCH_SETTINGS_EXTRA,${settings:1}"   # the config's members first
   printf '%s' "$settings"
 }
@@ -2500,6 +2514,7 @@ cmd_restore() {
   echo "lane $lane · $dir · resuming session $id · $model"
   cd "$dir" || die "restore: cannot cd to $dir"
   export CC_PARALLEL_LANE="$lane" CC_PARALLEL_STATUS="$STATUS" CC_PARALLEL_BIN="$SELF" CC_PARALLEL_AGENT="$agent"
+  [ "$agent" != claude ] || pace_export "$lane" "$dir"
   handover_guard "$dir"
   "agent_${agent}_resume" "$id" "$model"
   die "restore: agent_${agent}_resume returned instead of resuming $(agent_label "$agent")"
@@ -3173,6 +3188,191 @@ cmd_budget() {
     watch) mkdir -p "$RELAY/log" "$WAKE" "$STATUS"; budget_watch ;;   # what the relay runs every BUDGET_CHECK seconds
     *) die "budget: usage: cc-parallel budget [show | lift LANE | lift --plan CODE]" ;;
   esac
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Pacing to the Claude plan's usage limits (docs/PACING.md). Off unless PACE=on. Claude Code gives its status line the
+# account's 5-hour and weekly use (rate_limits: a percentage and a reset time), so with PACE=on every lane is launched
+# with `cc-parallel statusline` as its status line: it notes the two numbers in $PACE_DIR and then runs your own status
+# line, if you have one. No credential is read and nothing is asked over the network. The account is shared by every
+# session on the machine, so $PACE_DIR is too.
+#   $PACE_DIR/five_hour, seven_day   "<percent used> <reset epoch> <epoch it was seen>"
+#   $PACE_DIR/sessions/<id>          the last numbers that session gave. An idle session repeats old ones, so a session's
+#                                    numbers count only when they changed since it last gave any
+#   $STATE_DIR/pace.lift             "<epoch>": pacing is lifted by hand until then
+# A window's gate: 0 every launch goes; 1 low-priority ones wait; 2 only high goes; 3 none goes. Low waits from PACE_LOW
+# % and normal from PACE_NORMAL %, each only while the window's average pace so far would use it up before it resets;
+# low also waits from PACE_NORMAL % whatever the pace, and everything from PACE_HIGH %. A window past its reset holds
+# nothing, so held launches go by themselves. Only launches wait: a running session is never stopped or typed into.
+# ---------------------------------------------------------------------------------------------------------------
+PACE_LIFT="$STATE_DIR/pace.lift"
+pace_lane_on() { on_val "$(lane_var PACE "$1")" && [ "$(lane_agent "$1")" = claude ]; }
+pace_on() { local l; for l in $LANES; do pace_lane_on "$l" && return 0; done; return 1; }
+pace_pct() { [[ $1 =~ ^[0-9]+(\.[0-9]+)?$ ]]; }
+task_priority() { # task file -> high | normal | low: its "**Priority:** low" line (first 12 lines), else its first tag that
+  # PRIORITY_TAGS maps, else high for a review (it finishes work already paid for), else normal
+  local p t x
+  p="$(task_line priority "$1")"; p="${p%% *}"
+  case "${p,,}" in high|normal|low) printf '%s' "${p,,}"; return 0 ;; esac
+  for t in $(task_tags "$1"); do for x in $PRIORITY_TAGS; do
+    [ "${x%%=*}" = "$t" ] && case "${x#*=}" in high|normal|low) printf '%s' "${x#*=}"; return 0 ;; esac
+  done; done
+  case "$(task_code "$1")" in REVIEW-*) printf high ;; *) printf normal ;; esac
+}
+priority_rank() { case "$1" in high) echo 3 ;; low) echo 1 ;; *) echo 2 ;; esac; }
+pace_name() { case "$1" in five_hour) printf '5-hour' ;; *) printf 'weekly' ;; esac; }
+pace_time() { date -d "@$1" "+%a %H:%M" 2>/dev/null || date -r "$1" "+%a %H:%M"; }   # local time (GNU, then BSD)
+pace_window() { # five_hour|seven_day -> sets PW_USED PW_RESET PW_SEEN; 1 when there is no reading or the window has reset
+  PW_USED=""; PW_RESET=""; PW_SEEN=""
+  [ -f "$PACE_DIR/$1" ] && read -r PW_USED PW_RESET PW_SEEN _ <"$PACE_DIR/$1"
+  pace_pct "$PW_USED" && [[ $PW_RESET =~ ^[0-9]+$ ]] && [[ $PW_SEEN =~ ^[0-9]+$ ]] && [ "$PW_RESET" -gt "$(date +%s)" ]
+}
+pace_gate() { # -> sets PG_GATE (0-3), PG_WIN and PG_RESET: the window that holds the most (of two alike, the later reset)
+  local w g len; PG_GATE=0; PG_WIN=""; PG_RESET=0
+  for w in five_hour seven_day; do
+    pace_window "$w" || continue
+    case "$w" in five_hour) len=18000 ;; *) len=604800 ;; esac
+    g="$(awk -v u="$PW_USED" -v left=$(( PW_RESET - $(date +%s) )) -v len="$len" -v lo="$PACE_LOW" -v no="$PACE_NORMAL" -v hi="$PACE_HIGH" 'BEGIN {
+      el = len - left; if (el < 1) el = 1; out = (u * len / el >= 100)      # on course to run out before the reset
+      if (hi != "" && u + 0 >= hi + 0) print 3
+      else if (no != "" && u + 0 >= no + 0) print (out ? 2 : 1)
+      else if (lo != "" && u + 0 >= lo + 0 && out) print 1
+      else print 0 }')"
+    if [ "$g" -gt "$PG_GATE" ] || { [ "$g" -gt 0 ] && [ "$g" -eq "$PG_GATE" ] && [ "$PW_RESET" -gt "$PG_RESET" ]; }; then
+      PG_GATE="$g"; PG_WIN="$w"; PG_RESET="$PW_RESET"
+    fi
+  done
+}
+pace_lifted() { local t=""; [ -f "$PACE_LIFT" ] && read -r t _ <"$PACE_LIFT"; [[ $t =~ ^[0-9]+$ ]] && [ "$t" -gt "$(date +%s)" ]; }
+pace_waits() { # LANE INBOX-FILE -> 0, with PACE_WHY, while pacing holds that launch. A lane's launches go in order, so one
+  # counts as the most important of itself and those queued behind it on its lane: a low task never keeps a high one waiting
+  local e f p r=0 top=""; PACE_WHY=""
+  pace_lane_on "$1" && ! pace_lifted || return 1
+  pace_gate; [ "$PG_GATE" -gt 0 ] || return 1
+  for e in "$TQ"/sent/*.task; do   # a shared task let through by hand (tasks let) is not paced
+    [ -e "$e" ] && [ "$(kv "$e" inbox)" = "$2" ] && [ -n "$(kv "$e" let)" ] && return 1
+  done
+  for e in "$RELAY/inbox/$1"-*-launch.txt; do
+    [ -e "$e" ] || break; [[ "${e##*/}" < "$2" ]] && continue
+    read -r f _ <<<"$(inbox_line "$e")"; p="$(task_priority "$PROMPT_DIR/$f")"
+    [ "$(priority_rank "$p")" -gt "$r" ] && { r="$(priority_rank "$p")"; top="$p"; }
+  done
+  [ "$r" -gt 0 ] && pace_stops "$top"
+}
+pace_stops() { # PRIORITY -> 0, with PACE_WHY, when the gate (after pace_gate) holds it
+  [ "$(priority_rank "$1")" -le "$PG_GATE" ] || return 1
+  PACE_WHY="paced: $1 priority, and the $(pace_name "$PG_WIN") Claude limit is $([ "$PG_GATE" -eq 3 ] && echo "used up" || echo "running low"); it resets $(pace_time "$PG_RESET") (cc-parallel pace)"
+}
+pace_held() { # TASK-FILE [LANE] -> 0, with PACE_WHY, when pacing would hold that task now (for work not yet given to a lane)
+  PACE_WHY=""
+  if [ -n "${2:-}" ]; then pace_lane_on "$2" || return 1; else pace_on || return 1; fi
+  pace_lifted && return 1
+  pace_gate; pace_stops "$(task_priority "$1")"
+}
+pace_gate_str() { case "$1" in 0) printf 'every launch goes' ;; 1) printf 'low-priority launches wait' ;; 2) printf 'only high-priority launches go' ;; *) printf 'every launch waits' ;; esac; }
+pace_line() { # what the numbers are and what waits, on one line (after pace_gate)
+  local w s="" seen=0
+  for w in five_hour seven_day; do
+    if pace_window "$w"; then s="$s, $(pace_name "$w") $(printf '%.0f' "$PW_USED")% used (resets $(pace_time "$PW_RESET"))"; [ "$PW_SEEN" -gt "$seen" ] && seen="$PW_SEEN"
+    elif [ -n "$PW_RESET" ]; then s="$s, $(pace_name "$w") has reset, no new reading yet"; fi
+  done
+  [ -n "$s" ] || { printf 'no reading yet; nothing waits'; return 0; }
+  if pace_lifted; then printf '%s; lifted by hand, nothing waits' "${s#, }"; else printf '%s; %s' "${s#, }" "$(pace_gate_str "$PG_GATE")"; fi
+  [ "$seen" -eq 0 ] || printf ' (read %s ago)' "$(age_str $(( $(date +%s) - seen )))"
+}
+PACE_SAID=""
+pace_watch() { # the relay, each poll: log a change of the gate once
+  pace_on || return 0
+  local s; pace_gate; s="$PG_GATE"; pace_lifted && s=lifted
+  [ "$s" = "$PACE_SAID" ] && return 0
+  { [ -n "$PACE_SAID" ] || [ "$s" != 0 ]; } && blog "PACE $(pace_line)"
+  PACE_SAID="$s"
+  find "$PACE_DIR/sessions" -type f -mtime +8 -exec rm -f -- {} + 2>/dev/null
+  return 0
+}
+pace_status() { pace_on || return 0; pace_gate; echo "limits: $(pace_line)"; }
+pace_own_line() { # your own status line, which --settings would replace -> its other members as JSON (first line) and its
+  # command (the rest). Looked for where Claude Code does, nearest first. 1 when it cannot be read
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 -I -c '
+import json, os, sys
+for f in sys.argv[1:]:
+    try:
+        with open(f) as h: s = json.load(h).get("statusLine")
+    except (OSError, ValueError, AttributeError): continue
+    if isinstance(s, dict) and s.get("type") == "command" and isinstance(s.get("command"), str):
+        rest = {k: v for k, v in s.items() if k not in ("type", "command")}
+        print("".join("," + json.dumps(k) + ":" + json.dumps(v) for k, v in rest.items())); print(s["command"]); break
+' "$1/.claude/settings.local.json" "$1/.claude/settings.json" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+}
+pace_export() { # LANE DIR: before a Claude Code lane starts: what launch_settings and the lane's status line need
+  unset CC_PARALLEL_PACE CC_PARALLEL_LINE CC_PARALLEL_LINE_EXTRA
+  pace_lane_on "$1" || return 0
+  case "$LAUNCH_SETTINGS_EXTRA" in *'"statusLine"'*) return 0 ;; esac   # the config sets one: it stands
+  local o; o="$(pace_own_line "$2")" || { echo "PACE: python3 is needed to keep your own status line, so this lane reports no usage" >&2; return 0; }
+  export CC_PARALLEL_PACE="$PACE_DIR" CC_PARALLEL_LINE_EXTRA="${o%%$'\n'*}" CC_PARALLEL_LINE=""
+  [ "$o" = "${o#*$'\n'}" ] || CC_PARALLEL_LINE="${o#*$'\n'}"
+}
+pace_note() { # JSON: keep the account's numbers from a status line's input, when this session's have changed
+  local in="$1" d="$CC_PARALLEL_PACE" id="" w b u r old="" new="" o now_s cr
+  local re_id='"session_id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]{1,100})"' re_w
+  local re_u='"used_percentage"[[:space:]]*:[[:space:]]*([0-9]+(\.[0-9]+)?)' re_r='"resets_at"[[:space:]]*:[[:space:]]*([0-9]+)'
+  [[ $in =~ $re_id ]] && id="${BASH_REMATCH[1]}" || return 0
+  now_s="$(date +%s)"; mkdir -p "$d/sessions" 2>/dev/null || return 0
+  [ -f "$d/sessions/$id" ] && old="$(<"$d/sessions/$id")"
+  for w in five_hour seven_day; do
+    re_w='"'"$w"'"[[:space:]]*:[[:space:]]*[{]([^}]*)[}]'
+    o="$(grep "^$w " <<<"$old")"
+    if [[ $in =~ $re_w ]]; then
+      b="${BASH_REMATCH[1]}"; u=""; r=""
+      [[ $b =~ $re_u ]] && u="${BASH_REMATCH[1]}"; [[ $b =~ $re_r ]] && r="${BASH_REMATCH[1]}"
+      if [ -n "$u" ] && [ -n "$r" ] && [ "$o" != "$w $u $r" ]; then
+        o="$w $u $r"; cr=""; [ -f "$d/$w" ] && read -r _ cr _ <"$d/$w"
+        # a session that last spoke in an older window says nothing about this one
+        if [ "$r" -gt "$now_s" ] && { ! [[ $cr =~ ^[0-9]+$ ]] || [ "$r" -ge $(( cr - 60 )) ]; }; then
+          printf '%s %s %s\n' "$u" "$r" "$now_s" >"$d/.$w.$$" && mv -f -- "$d/.$w.$$" "$d/$w"
+        fi
+      fi
+    fi
+    [ -z "$o" ] || new="$new$o"$'\n'
+  done
+  [ "$new" = "$old"$'\n' ] || [ -z "$new" ] || { printf '%s' "$new" >"$d/sessions/.$id.$$" && mv -f -- "$d/sessions/.$id.$$" "$d/sessions/$id"; }
+  return 0
+}
+cmd_statusline() { # a lane's status line (Claude Code runs it with its JSON on stdin): note the usage, then show yours
+  local in; in="$(cat 2>/dev/null)"
+  [ -n "${CC_PARALLEL_PACE:-}" ] && pace_note "$in" 2>/dev/null
+  [ -n "${CC_PARALLEL_LINE:-}" ] || return 0
+  printf '%s' "$in" | sh -c "$CC_PARALLEL_LINE"
+}
+cmd_pace() {
+  local p f l pr; pace_gate
+  case "${1:-show}" in
+    show)
+      if ! pace_on; then echo "pacing is off (PACE=on in the config; docs/PACING.md)"; else echo "limits: $(pace_line)"; fi
+      echo "waits from: low ${PACE_LOW:-never}%, normal ${PACE_NORMAL:-never}% (while on course to run out before the reset), everything ${PACE_HIGH:-never}%"
+      for p in "$RELAY"/inbox/*-launch.txt; do
+        [ -e "$p" ] || continue; f="$(basename -- "$p")"; l="${f%%-*}"; read -r pr _ <<<"$(inbox_line "$p")"
+        printf '  %-5s %-34s %-7s %s\n' "$l" "$pr" "$(task_priority "$PROMPT_DIR/$pr")" "$(pace_waits "$l" "$f" && printf '%s' "$PACE_WHY" || echo "not paced")"
+      done ;;
+    lift)
+      pace_on || die "pace: pacing is off"
+      [ "$PG_GATE" -gt 0 ] || die "pace: nothing is held now"
+      mkdir -p "$STATE_DIR"; printf '%s\n' "$PG_RESET" >"$PACE_LIFT"; blog "PACE lifted by hand until $(pace_time "$PG_RESET")"
+      echo "pacing lifted until the $(pace_name "$PG_WIN") limit resets, $(pace_time "$PG_RESET") (cc-parallel pace unlift ends it sooner)" ;;
+    unlift) rm -f -- "$PACE_LIFT"; echo "pacing applies again" ;;
+    *) die "pace: usage: cc-parallel pace [show | lift | unlift]" ;;
+  esac
+}
+pace_doctor() {
+  local v x l
+  for v in PACE_LOW PACE_NORMAL PACE_HIGH; do [ -z "${!v}" ] || pace_pct "${!v}" || d_fail "$v is \"${!v}\": it must be a percentage, or empty for never"; done
+  for x in $PRIORITY_TAGS; do case "$x" in ?*=high|?*=normal|?*=low) ;; *) d_warn "PRIORITY_TAGS has \"$x\": want tag=high, tag=normal or tag=low" ;; esac; done
+  pace_on || return 0
+  command -v python3 >/dev/null 2>&1 || d_warn "PACE is on but python3 is not installed: no lane reports usage, so nothing is paced"
+  case "$LAUNCH_SETTINGS_EXTRA" in *'"statusLine"'*) d_warn "LAUNCH_SETTINGS_EXTRA sets a statusLine, so no lane reports usage and nothing is paced" ;; esac
+  if [ -f "$PACE_DIR/five_hour" ] || [ -f "$PACE_DIR/seven_day" ]; then pace_gate; d_ok "pacing: $(pace_line)"
+  else d_warn "PACE is on but no lane has reported usage yet: a lane reports from its next launch on, on a Claude subscription only"; fi
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -4391,6 +4591,7 @@ cmd_status() {
   echo
   status_metrics "$now_s"
   status_budget
+  pace_status
   if lessons_on; then lessons_counts; echo "lessons: $LS_ACTIVE active, $LS_PROPOSED proposed$([ "$LS_PROPOSED" -gt 0 ] && echo ", waiting for review") (cc-parallel lessons)"; fi
   local pg; for pg in "$PLANS"/*/go; do [ -e "$pg" ] || continue; pg="$(basename -- "$(dirname -- "$pg")")"; echo "plan $pg: $(plan_summary "$pg")"; done
   conflict_status
@@ -4729,6 +4930,7 @@ cmd_doctor() {
   claims_doctor
   tq_doctor
   issues_doctor
+  pace_doctor
   if [ -n "$ON_CHANGE" ]; then
     local oc; oc="$(cmd_name "$ON_CHANGE")"
     if command -v "$oc" >/dev/null 2>&1 || [ -x "$oc" ] || [ "$(type -t "$oc" 2>/dev/null)" = builtin ] || [ "$(type -t "$oc" 2>/dev/null)" = keyword ]; then d_ok "ON_CHANGE runs $(basename -- "$oc")"
@@ -4883,6 +5085,7 @@ needs_list() {
     [ -e "$p" ] || continue
     l="$(basename -- "$p")"; l="${l%%-*}"   # a launch that waits for a machine that is off is told once, as offline
     ntfy_wants offline && is_remote "$l" && host_is_down "$(lane_host "$l")" && continue
+    m="$(basename -- "$p")"; pace_waits "$l" "$m" && continue   # it waits on purpose, and goes by itself
     cnt=$((cnt + 1)); m="$(mtime "$p")" || continue
     { [ -z "$old" ] || [ "$m" -lt "$old" ]; } && { old="$m"; oldf="$(basename -- "$p")"; }
   done
@@ -5044,6 +5247,7 @@ EOF
     else echo '<li>hold: <span class="good">FREE</span></li>'; fi
     dash_ctl_on && printf '<li>%s <span class="dim">every launch waits until you release; running sessions go on</span></li>\n' "$(dash_btn hold "" "Hold all launches" warn)"
   fi
+  pace_on && { pace_gate; printf '<li>Claude limits: %s</li>\n' "$(h "$(pace_line)")"; }
   echo '</ul>'
   local p f cnt=0 why t r
   for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] && cnt=$((cnt + 1)); done
@@ -6398,10 +6602,6 @@ task_line() { # KEY FILE -> the words of its "**Key:** a, b" (or "Key: a b") lin
         for (i = 1; i <= n; i++) if (w[i] ~ /^[A-Za-z0-9][A-Za-z0-9_.-]*$/ && tolower(w[i]) != "none") o = o (o == "" ? "" : " ") w[i]
         print o; exit } }'
 }
-task_priority() { # task file -> high, normal or low, from its "**Priority:**" line
-  local p; p="$(task_line priority "$1")"; p="${p%% *}"
-  case "${p,,}" in high|low) printf '%s' "${p,,}" ;; *) printf 'normal' ;; esac
-}
 tq_load() { # RECORD: sets T_<key> for each key
   local k v; for k in $TQ_KEYS; do printf -v "T_$k" '%s' ""; done
   while IFS='=' read -r k v; do case " $TQ_KEYS " in *" $k "*) printf -v "T_$k" '%s' "$v" ;; esac; done <"$1" 2>/dev/null
@@ -7433,6 +7633,8 @@ cmd_relay() {
     done
     lane_hold "$lane" && { hold "$f" "$HOLD_WHY"; return; }   # before arming and /exit: under a hold, a lane is not ended either
     is_remote "$lane" && remote_hold "$lane" && { hold "$f" "$HOLD_WHY"; return; }   # REMOTE_HOLD_FILE, on the lane's host
+    # PACE: near a Claude limit the less important launches wait. Not one whose lane has already been told to exit for it.
+    if [ ! -e "$RELAY/inbox/.armed-$f" ] && [ ! -e "$RELAY/inbox/.exit-sent-$f" ] && pace_waits "$lane" "$f"; then hold "$f" "$PACE_WHY"; return; fi
     if claims_on; then   # CLAIMS: a task's Files line, against other lanes' open claims and unlanded changes
       if [[ $mode =~ ^(task|sprint)$ ]] && [ "${CLAIMS_UNDECLARED,,}" = reject ] && [ -z "$(task_files "$PROMPT_DIR/$file")" ]; then
         case "$(task_code "$PROMPT_DIR/$file")" in REVIEW-*) ;; *)
@@ -7607,6 +7809,7 @@ cmd_relay() {
     [ $((n % GC_EVERY)) -eq 0 ] && disk_watch   # after gc: what is still low now, cleanup could not fix
     case "$AUTO_UPDATE" in pull) update_pull; update_restart ;; restart) update_restart ;; esac   # before the inbox: a launch goes out on the new version
     ctl_take && DASH_AT=0   # the dash's buttons, before the inbox, so a pause holds this poll's launches; the page then shows it
+    pace_watch
     landed_watch; review_tick   # before the inbox: a new done's review gate is set before its --after-done launch is armed
     tq_tick   # after the gates are set, before the inbox: a shared task goes out in the poll its lane comes free
     [ $((n % 3)) -eq 1 ] && scale_tick   # after the shared queue has handed out what it can
@@ -8444,6 +8647,8 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
                                          $PLANS/CODE (docs/PLANS.md)
   cc-parallel budget [lift LANE | lift --plan CODE]   each lane's and plan's spend against its caps (read-only);
                                          lift a capped lane's caps until its next launch, or a plan's (docs/BUDGETS.md)
+  cc-parallel pace [lift | unlift]       the Claude limits' use, each waiting launch's priority and whether it is paced;
+                                         lift: hold nothing until the limit resets (PACE=on; docs/PACING.md)
   cc-parallel report [CODE] [--days N] [--lane L] [--md]   what got done and what it cost: totals, by lane, model
                                          and day, each task; or one plan's sprints against its budget (read-only)
   cc-parallel bottleneck [--days N] [--lane L] [--md | --json]   where lane time went: working, testing, building,
@@ -8511,6 +8716,8 @@ case "$sub" in
   issues) cmd_issues "$@" ;;
   land-tick) landed_watch; review_tick; merge_tick ;;   # internal: what the relay runs for review and the merge queue (tests)
   budget) cmd_budget "$@" ;;
+  pace) cmd_pace "$@" ;;
+  statusline) cmd_statusline ;;   # internal: a lane's status line with PACE=on
   report) cmd_report "$@" ;;
   bottleneck) cmd_bottleneck "$@" ;;
   pause|resume|hold|release) cmd_ctl "$sub" "$@" ;;
