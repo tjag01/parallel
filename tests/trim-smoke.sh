@@ -48,7 +48,7 @@ mkdir -p "$L/b/src/incremental/foo-1a2b/s-1-2-3" "$L/b/src/incremental/foo-1a2b/
 X="$L/b/target/q1-scratch/clone/target/debug"; mkdir -p "$X"; : >"$X/.cargo-lock"
 session "$X/incremental/foo-1a2b" hpbq28gbl8 aaaa hash1; session "$X/incremental/foo-1a2b" hpbq39tc2t bbbb hash2
 # C: a build holds cargo's lock.
-if [ "$HAVE_FLOCK" = 1 ]; then flock "$L/c/target/debug/.cargo-lock" sleep 300 >/dev/null 2>&1 & PIDS="$PIDS $!"
+if [ "$HAVE_FLOCK" = 1 ]; then (exec 9<>"$L/c/target/debug/.cargo-lock"; flock 9; exec sleep 300) >/dev/null 2>&1 & CP=$!; PIDS="$PIDS $CP"
 else printf 'working %s hook\n' "$(date +%s)" >"$ST/C"; fi
 # D: its lane is working, but no build runs.
 printf 'working %s hook\n' "$(date +%s)" >"$ST/D"
@@ -99,6 +99,18 @@ check "relay: GC_TRIM=on trims" wait_for "[ ! -e '$B/foo-1a2b/s-1pbq28gbl8-dddd-
 check "relay: with its result in the relay log" wait_for "grep -q 'trim: 1 folder(s)\|trim: . folder(s)' '$RLOG'"
 check "relay: and a low disk has not cost the whole cache yet" bash -c "[ -d '$B' ] && ! grep -q 'GC start' '$RLOG'"
 kill -9 "$RP" 2>/dev/null; wait "$RP" 2>/dev/null
+if [ "$HAVE_FLOCK" = 1 ]; then   # C was building: it is tried again soon, long before the next GC_TRIM_EVERY
+  C="$L/c/target/debug/incremental/foo-1a2b/s-hpbq28gbl8-aaaa-hash1"
+  check "relay: the lane that was building is noted" grep -qx C "$XDG_STATE_HOME/cc-parallel/relay/log/trim.retry"
+  CC_PARALLEL_TRIM_RETRY=1 "$CCP" relay >"$WORK/relay.out" 2>&1 & RP=$!; PIDS="$PIDS $RP"
+  check "relay: and tried again" wait_for "grep -q 'TRIM start, again for C' '$RLOG'"
+  check "relay: still skipped while it builds" test -d "$C"
+  kill "$CP" 2>/dev/null; wait "$CP" 2>/dev/null
+  check "relay: trimmed once its build is over" wait_for "[ ! -e '$C' ]"
+  check "relay: and no longer noted" wait_for "[ ! -e '$XDG_STATE_HOME/cc-parallel/relay/log/trim.retry' ]"
+  kill -9 "$RP" 2>/dev/null; wait "$RP" 2>/dev/null
+fi
+check "trim takes lane names, and refuses one that is not a lane" bash -c "'$CCP' trim --dry-run B >/dev/null && ! '$CCP' trim Z 2>/dev/null"
 
 # A real crate: after a trim the build is still up to date, and the next change still compiles incrementally.
 if [ "$HAVE_FLOCK" = 1 ] && command -v cargo >/dev/null 2>&1 && cargo --version >/dev/null 2>&1; then

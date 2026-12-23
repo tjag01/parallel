@@ -2,6 +2,15 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.51 (23 Dec 2026)
+
+Trim tries a lane that was building again within minutes.
+
+- The first trim on a busy machine skipped its largest lane, which held 240 GB of incremental data, because it was
+  building; the next chance was an hour later. The relay now tries such lanes again every five minutes, those lanes only.
+- `cc-parallel trim [--dry-run] [LANE...]`: trim only the lanes you name.
+- Tests: six more checks in `tests/trim-smoke.sh`.
+
 ## 0.2.50 (22 Dec 2026)
 
 Reviews of tasks that share a code, or whose `done` names another one. A task file named `Q1121_SPRINT_...` is recorded
