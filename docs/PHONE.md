@@ -29,6 +29,7 @@ The dash's **Needs you** box and the notifications read the same list:
 | `signin` | The Claude Code sign-in on the relay's machine ends soon, can end any time, may have ended, or is gone ([below](#warnings-before-lanes-break)) | none: sign in there |
 | `reviews` | Three or more reviews in a row failed, so nothing is being reviewed | none |
 | `offline` | A lane's machine ([REMOTE.md](REMOTE.md)) has been unreachable `NTFY_OFFLINE_MIN` minutes while work of its lanes waits | Pause the lane, when it is one |
+| `memory` | Swap is at least 90% full and under an eighth of the RAM is available on the relay's machine (Linux and WSL) | none |
 | `merged`, `approved` | Work landed; a review approved (not sent by default) | none |
 
 Each is sent **once**. A notification is sent again only when the thing happens again (a newer STOP file, a new wait,
@@ -54,6 +55,10 @@ for the whole run of failures instead of one each; a review that works ends the 
 **`offline`.** A machine closed with nothing to do is no news. You hear only when a lane there was mid-task, or has a
 launch or relay queued, once per outage and at most once in 12 hours for a machine that comes and goes. Closed it on
 purpose? Pause the lane and it stays quiet. While a machine is off, launches for it are told as `offline`, not also as `held`.
+
+**`memory`.** The system may soon stop programs to free memory. It comes and goes with each build, so it is sent at most
+once in 12 hours. `HOLD_MIN_FREE_MB` keeps new launches off a machine that is short of memory; it does not see builds
+inside lanes that already run.
 
 ## Setting it up
 
@@ -136,7 +141,7 @@ Never a prompt, a task file's text, a pane's screen, a path under `~/.config`, t
 |---|---|---|
 | `NTFY_URL` | empty | The topic's url. Empty: no notifications. |
 | `NTFY_TOKEN_FILE` | empty | A file holding an ntfy access token. |
-| `NTFY_EVENTS` | `stop waiting capped held hold review merge rollback signin reviews offline disk` | What is sent. `disk`: space is low and cleanup cannot fix it. Add `merged`, `approved`, `machine`, `paused`, `gate` or `tasks` (the shared task queue runs low). |
+| `NTFY_EVENTS` | `stop waiting capped held hold review merge rollback signin reviews offline disk memory` | What is sent. `disk`: space is low and cleanup cannot fix it. Add `merged`, `approved`, `machine`, `paused`, `gate` or `tasks` (the shared task queue runs low). |
 | `NTFY_HELD_MIN` | `10` | A launch held this many minutes is sent (`held`). |
 | `NTFY_OFFLINE_MIN` | `15` | A lane's machine unreachable this many minutes, with work waiting, is sent (`offline`). |
 | `SIGNIN_CHECK` | `on` | Ask Claude Code hourly when its sign-in ends (only with `NTFY_URL` or `DASH=on`). |

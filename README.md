@@ -397,7 +397,7 @@ change:
 | `PACE`, `PACE_LOW`, `PACE_NORMAL`, `PACE_HIGH` | `off`, `75`, `90`, `100` | `on`: near the 5-hour or weekly Claude limit the relay holds low, then normal, then all launches (percent used), and starts them again when there is room. `PACE_<lane>` sets one lane's. See [docs/PACING.md](docs/PACING.md). |
 | `PRIORITY_TAGS` | empty | `tag=high\|normal\|low` pairs that give a task its priority when it has no `**Priority:**` line. |
 | `DASH`, `DASH_BIND`, `DASH_PORT` | `off`, `127.0.0.1`, `8765` | `on`: the relay keeps a read-only web page of the wall and serves it (needs `python3`). Loopback by default; `DASH_BIND=0.0.0.0` opens it to your network behind a token (`cc-parallel dash url`). See [docs/DASH.md](docs/DASH.md). |
-| `NTFY_URL`, `NTFY_TOKEN_FILE`, `NTFY_EVENTS` | empty, empty, `stop waiting capped held hold review merge rollback signin reviews offline disk` | Notifications to your phone through ntfy, with one-use buttons when `DASH_CONTROLS=on` (needs `curl`). See [docs/PHONE.md](docs/PHONE.md). |
+| `NTFY_URL`, `NTFY_TOKEN_FILE`, `NTFY_EVENTS` | empty, empty, `stop waiting capped held hold review merge rollback signin reviews offline disk memory` | Notifications to your phone through ntfy, with one-use buttons when `DASH_CONTROLS=on` (needs `curl`). See [docs/PHONE.md](docs/PHONE.md). |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. A launch queued for a resumed session nobody has given work to replaces it with a fresh session. |
 | `AUTOSTART_POLL` | `30` | Seconds between two looks at `HOLD_FILE` while `autostart run` waits at boot ([docs/AUTOSTART.md](docs/AUTOSTART.md)). |
 | `HELD_WARN_MIN` | 15 | The relay logs one `WARN HELD` line for an inbox file it has held this many minutes. `0`: no warning. |
@@ -434,6 +434,8 @@ change:
 
 The kickoff templates are in `~/.config/cc-parallel/kickoff/*.txt`, with `{path}`, `{file}`, `{lane}` and `{code}`
 filled in. The code is the first word of the task file's `# ` title line, so `# T12 · Fix login` gives `T12`.
+After `Sprint`, `Task`, `Grounding` or `Ground` it is the next word, when that has a digit: `# Sprint Q12 login` gives
+`Q12`, `# Task 3` gives `Task-3`.
 
 ## Permissions: read this
 
