@@ -26,14 +26,14 @@ and Claude Code already keep, so it can answer for the days before you updated.
 | `land` | `git commit`, `push`, `fetch`, `pull`, `merge` and `rebase`, with the checks their hooks run, and `gh pr` or `gh run` |
 | `job` | A timer, or a sleep loop or background job that names nothing below or above |
 | `lock` | A sleep loop on a lock named in `LOCKS`, or `flock` |
-| `machine` | A launch held by `HOLD_FILE`, by hand or by a memory, load or heat limit; or a sleep loop on `HOLD_FILE` |
+| `machine` | A launch held by `HOLD_FILE`, by hand or by a memory, load, heat or disk limit; or a sleep loop on `HOLD_FILE` |
 | `review` | A launch held by `LAND_GATE` until the lane's last task is reviewed or landed |
 | `files` | A launch held because its files overlap another lane's |
 | `held` | The lane is paused or capped, or its host cannot be reached |
 | `start` | A launch on its way: the old session ending, the new one coming up |
 | `answer` | Stopped before `done` until somebody (you or your supervisor) wrote to it, or a permission prompt |
 | `note` | The same, after a relayed note whose file name says pause, hold or "then stop", until one says resume |
-| `limit` | After Claude Code reported a usage limit |
+| `limit` | After Claude Code reported a usage limit, or a launch held to pace usage |
 | `task` | After `done`, with no launch queued |
 | `off` | Idle while the relay was off, or the machine asleep. Left out of every share |
 

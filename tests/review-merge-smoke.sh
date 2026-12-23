@@ -13,6 +13,7 @@ TMUX_TMPDIR="$(mktemp -d "${T%/}/ccprm.XXXX")"
 export HOME="$WORK/home" TMUX_TMPDIR XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"
 mkdir -p "$HOME/Downloads" "$WORK/bin" "$WORK/stub"
 unset TMUX
+export GIT_ALLOW_PROTOCOL=file; cd "$WORK" || exit 1   # it pushes: only ever to local paths, never from your clone
 pass=0; fail=0
 ok() { echo "ok   $*"; pass=$((pass + 1)); }
 no() { echo "FAIL $*"; fail=$((fail + 1)); }
@@ -46,7 +47,7 @@ printf '#!/bin/sh\n! grep -rqs BROKEN --include=*.txt .\n' >"$R/check.sh"; print
 G -C "$R" add -A && G -C "$R" commit -q -m init
 "$CCP" init --repo "$R" --lanes 3 >/dev/null
 C="$XDG_CONFIG_HOME/cc-parallel/config"
-printf 'POLL=1\nCLAUDE_BIN=%q\nREVIEW=on\nMERGE_QUEUE=on\nMERGE_TEST="sh check.sh"\nMODEL_FLOOR=opus\n' "$WORK/bin/claude" >>"$C"
+printf 'POLL=1\nCLAUDE_BIN=%q\nREVIEW=on\nMERGE_QUEUE=on\nMERGE_TEST="sh check.sh"\nMODEL_FLOOR=opus\nREVIEW_RETRIES=0\n' "$WORK/bin/claude" >>"$C"
 S="$XDG_STATE_HOME/cc-parallel"; ST="$S/status"; LOG="$S/relay/log/relay.log"; mkdir -p "$ST"
 B="$R-lanes/b"; CL="$R-lanes/c"
 task() { printf '%s %s opus task -\n' "$(date +%s)" "$2" >"$ST/$1.sprint"; printf '%s.md\n' "$2" >"$ST/$1.file"; printf '# %s · a task\n' "$2" >"$HOME/Downloads/$2.md"; }   # LANE CODE: as launch records it
@@ -159,6 +160,25 @@ done_ B S2; tick; V="$(rv B "$B")"; wait_for '[ "$(state B "$B")" = approve ]'
 check "the next task's review leaves out the last task's commits" bash -c "grep -q '^+next, one' '$V/diff.patch' && grep -q '^+next, two' '$V/diff.patch' && ! grep -q 'mine,' '$V/diff.patch'"
 commit "$CL" late.txt "other work, late"; P "$CL"; sleep 1; task B S3; G -C "$B" pull -q --ff-only origin main; done_ B S3; tick
 check "a task that only pulled others' work has nothing to review" grep -q "REVIEW B: S3 is done with no commits ahead of" "$LOG"
+
+# 7d. A lane's done may name another code than its launch recorded (a task file with no code in its title is "Sprint"):
+# it is still that task. Its pushed work is reviewed, against its task file, and "changes" go back to the lane.
+sleep 1; task B Sprint; commit "$B" q1.txt "named otherwise"; P "$B"; echo changes >"$HOME/verdict"; rm -f "$S"/relay/inbox/B-*-relay.txt
+done_ B Q77; tick; V="$(rv B "$B")"
+check "a done under another code than the launch's is reviewed" wait_for '[ "$(state B "$B")" = changes ]'
+check "... as the lane's own commit" bash -c "grep -q '^+named otherwise' '$V/diff.patch' && ! grep -q 'other work' '$V/diff.patch'"
+check "... with its task file" grep -q "Downloads/Sprint.md (read it whole first)" "$V/prompt.txt"
+check "... and its findings go back to the lane" wait_for 'grep -q "^Q77_REVIEW_1.md " "$S"/relay/inbox/B-*-relay.txt 2>/dev/null'
+rm -f "$S"/relay/inbox/B-*-relay.txt "$ST/B.gate"
+
+# 7e. Tasks one after another under the same code: rounds and findings files are each task's own; a failed review is no round.
+sleep 1; task B Q77; echo none >"$HOME/verdict"; commit "$B" q2.txt "same code"; P "$B"; done_ B Q77; tick
+wait_for '[ "$(state B "$B")" = error ]'; echo changes >"$HOME/verdict"; commit "$B" q3.txt "same code, more"; P "$B"; done_ B Q77; tick; V="$(rv B "$B")"
+check "a new task of the same code starts at round 1, a failed review not counted" wait_for '[ "$(state B "$B")" = changes ] && grep -qx round=1 "$V/info"'
+check "its findings do not overwrite the earlier task's" wait_for 'grep -q "^Q77_B_.*_REVIEW_1.md " "$S"/relay/inbox/B-*-relay.txt 2>/dev/null'
+rm -f "$S"/relay/inbox/B-*-relay.txt; commit "$B" q4.txt "same code, fixed"; P "$B"; done_ B Q77; tick; V="$(rv B "$B")"
+check "its next review is round 2" wait_for 'grep -qx round=2 "$V/info"'; wait_for '[ "$(state B "$B")" = changes ]'
+rm -f "$S"/relay/inbox/B-*-relay.txt "$ST/B.gate"; echo approve >"$HOME/verdict"
 
 # 8. REVIEW_BY=lane, through the relay: lane B's work goes to a free lane (C) as a read-only review task; the verdict
 # file it writes comes back, and a launch queued for B --after-done waits for it.

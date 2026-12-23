@@ -44,7 +44,9 @@ An issue is queued when all of these hold:
 2. Fewer than `ISSUES_MAX_OPEN` issue tasks are queued or running.
 3. A lane is free: in `ISSUES_LANES` (or the issue's `lane:` label), not paused, not capped, not waiting on a review
    or the merge queue, without an issue task already, and either at a shell or its last task ran `done`, with nothing
-   in the inbox for it. Issues that find no lane are listed as waiting in `status`, and tried again at the next sync.
+   in the inbox for it. With a shared queue
+   ([TASKS.md](TASKS.md)), an issue that may go to a lane in `TASK_LANES` joins that line instead, and the first of those
+   lanes to come free takes it. Issues that find no lane are listed as waiting in `status`, and tried again at the next sync.
 
 The sync then writes `GH<number>.md` into `PROMPT_DIR` and queues it like `cc-parallel queue` would. If the lane's agent
 is running (its last task ran `done`), the launch is queued `--after-done`, so it replaces that session. From there it
