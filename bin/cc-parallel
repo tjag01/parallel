@@ -2513,7 +2513,7 @@ remote_control_warnings() { # what keeps Remote Control off whatever the flag sa
 }
 SECRET_RULES=()
 secret_rules() { # [remote] -> SECRET_RULES: one Read(path) deny rule per secret file. A Read rule covers the Edit and Write tools too
-  local all=() own=() p seen=$'\n'; SECRET_RULES=()
+  local all=() own=() p listed=$'\n'; SECRET_RULES=()
   read -r -d '' -a all <<<"$SECRET_FILES $SECRET_FILES_EXTRA"   # no globbing: the patterns are Claude Code's to match
   [ "${#all[@]}" -gt 0 ] || return 0
   own=("$(dash_token_file)"); [ -z "$NTFY_TOKEN_FILE" ] || own+=("$NTFY_TOKEN_FILE")
@@ -2525,8 +2525,8 @@ secret_rules() { # [remote] -> SECRET_RULES: one Read(path) deny rule per secret
   fi
   for p in "${all[@]}" "${own[@]}"; do
     case "$p" in "$HOME"/*) p="~${p#"$HOME"}" ;; //*) ;; /*) p="/$p" ;; esac   # in a rule, //path is absolute and /path is not
-    case "$seen" in *$'\n'"$p"$'\n'*) continue ;; esac
-    seen+="$p"$'\n'; SECRET_RULES+=("Read($p)")
+    case "$listed" in *$'\n'"$p"$'\n'*) continue ;; esac
+    listed+="$p"$'\n'; SECRET_RULES+=("Read($p)")
   done
 }
 secret_settings() { # [MEMBERS] [remote]: JSON members (no braces) with the secret file rules added to their permissions.deny
