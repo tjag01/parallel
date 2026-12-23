@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.59"
+VERSION="0.2.60"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -363,7 +363,7 @@ DASH_CONTROLS="off"                # on: the page gets buttons (pause/resume a l
 # Your phone (docs/PHONE.md): ntfy notifications when something needs you, with buttons that go through the relay.
 NTFY_URL=""                        # the ntfy topic's url, e.g. https://ntfy.sh/<a long random topic>; empty: no notifications
 NTFY_TOKEN_FILE=""                 # a file holding an ntfy access token (sent as a header, never on a command line); empty: none
-NTFY_EVENTS="stop waiting capped held hold review merge rollback signin reviews offline disk"   # what notifies you; also: merged approved machine tasks
+NTFY_EVENTS="stop waiting capped held hold review merge rollback signin reviews offline disk memory"   # what notifies you; also: merged approved machine tasks
 NTFY_HELD_MIN=10                   # held: a launch has waited this many minutes in the inbox
 NTFY_OFFLINE_MIN=15                # offline: a lane's machine has been unreachable this many minutes, with work of its own waiting
 SIGNIN_CHECK="on"                  # on, with NTFY_URL or DASH: ask Claude Code hourly when its sign-in here ends
@@ -647,7 +647,10 @@ remote_put() { # LANE FILE: copy PROMPT_DIR/FILE into the prompt dir of the lane
   rsh "$h" "mkdir -p $(shq "$rp") && cat >$(shq "$rp/.$2.new") && mv -f $(shq "$rp/.$2.new") $(shq "$rp/$2")" <"$PROMPT_DIR/$2" || return 1
   printf '%s' "$rp/$2"
 }
-remote_at_shell() { case "$(lane_cmd "$1")" in bash|zsh|sh|fish|dash|ksh) return 0 ;; *) return 1 ;; esac; }
+remote_at_shell() { # LANE [TRIES]: a session just made is not at its shell for a moment: look again, half a second apart
+  local n="${2:-1}"
+  while :; do case "$(lane_cmd "$1")" in bash|zsh|sh|fish|dash|ksh) return 0 ;; esac; n=$((n - 1)); [ "$n" -gt 0 ] || return 1; sleep 0.5; done
+}
 remote_run() { lt "$1" send-keys C-u && lane_type "$1" "bash $(shq "$2")"; }   # LANE SCRIPT: type it at the remote shell
 lane_tokens() { # LANE TRANSCRIPT...: tokens_of, counted on the lane's host for a remote lane ("0 0 0 0" when it cannot)
   local l="$1"; shift
@@ -952,6 +955,11 @@ cmd_init() {
   else
     local floorline="# MODEL_FLOOR=\"opus\"                      # never run a model ranked below this (MODEL_RANK); MODEL_FLOOR_ACTION raise|refuse"
     [ -n "$MODEL_FLOOR" ] && floorline="MODEL_FLOOR=\"$MODEL_FLOOR\"                      # never run a model ranked below this (MODEL_RANK); MODEL_FLOOR_ACTION raise|refuse"
+    # Many lanes: launches wait for free RAM from the start. Few: the line stays a comment with this machine's number.
+    local memline="# HOLD_MIN_FREE_MB=4096            # available RAM, MB" mg nl; mg="$(mem_guard_mb)"
+    # shellcheck disable=SC2086  # LANES is a list of words
+    nl="$(printf '%s\n' $LANES | grep -c '')"
+    [ -z "$mg" ] || { printf -v memline '%-34s # available RAM, MB (a quarter of this machine)' "HOLD_MIN_FREE_MB=$mg"; [ "$nl" -gt "$MEM_GUARD_LANES" ] || memline="# $memline"; }
     cat >"$CONF" <<EOF
 # cc-parallel config (bash). Written by cc-parallel init on $(now).
 SESSION="$SESSION"
@@ -970,7 +978,7 @@ $([ -n "$cbin_set" ] && printf 'CLAUDE_BIN=%q\n' "$CLAUDE_BIN")
 CLAUDE_FLAGS=""
 # ON_CHANGE='$onchange'
 # Hold launches while the machine is busy (docs/RELAY.md, "Machine pressure"); each is off while unset:
-# HOLD_MIN_FREE_MB=4096            # available RAM, MB
+$memline
 # HOLD_MAX_LOAD=1.5                # 1-minute load average per CPU core
 # HOLD_MAX_TEMP_C=90               # hottest temperature sensor, °C (none on macOS)
 # HOLD_MIN_FREE_GB=25              # free space on the lanes' disk, GB
@@ -1154,8 +1162,19 @@ cmd_remote_attach() { # LANE: a remote lane's window: attach to its tmux session
 }
 # statusbar: each lane's tmux status line shows only: lane · state · model · sprint · time on it, then the time.
 task_code() { # task file -> its code: the first word of its heading ("# T101 · ..."), else the file's name
-  local re='^#[ ]*([A-Za-z0-9][A-Za-z0-9_.-]*)( |:|·)' first; first="$(first_line "$1")"
-  if [[ $first =~ $re ]]; then printf '%s' "${BASH_REMATCH[1]}"; else basename -- "$1" .md; fi
+  # A heading that begins with the kind of task ("# Sprint Q1129 ROSTER", "# Grounding: A6-2b ...") is coded by the word
+  # after it when that has a digit, so a lane's sprints are not all "Sprint". A bare number keeps its kind: "Task-3".
+  local re='^#[ ]*([A-Za-z0-9][A-Za-z0-9_.-]*)( |:|·)' first w next; first="$(first_line "$1")"
+  local re2='^#[ ]*[A-Za-z]+[ :·]+([A-Za-z0-9][A-Za-z0-9_.-]*)([ :·,;)]|$)'
+  if [[ $first =~ $re ]]; then
+    w="${BASH_REMATCH[1]}"
+    case "${w,,}" in sprint|task|grounding|ground)
+      if [[ $first =~ $re2 ]]; then next="${BASH_REMATCH[1]}"
+        case "$next" in *[!0-9.]*[0-9]*|*[0-9]*[!0-9.]*) w="${next%.}" ;; *[0-9]*) w="$w-${next%.}" ;; esac
+      fi ;;
+    esac
+    printf '%s' "$w"
+  else basename -- "$1" .md; fi
 }
 label_model() { local v="MODEL_LABEL_$1"; printf '%s' "${!v:-$1}"; }
 # Models per task. pick_model FILE [MODEL|auto] sets PICK_MODEL (what to run), PICK_TAG (the tag the task is counted
@@ -1789,6 +1808,22 @@ machine_seen() { # the readings, for the log and status: "free RAM 3021 MB · lo
   printf 'free RAM %s · load %s · temp %s' "${M_FREE_MB:-n/a}${M_FREE_MB:+ MB}" "${M_LOAD:-n/a}${M_LOAD:+/core}" "${M_TEMP:-n/a}${M_TEMP:+°C}"
   [ -z "$HOLD_MIN_FREE_GB" ] || printf ' · free disk %s' "${M_DISK_GB:-n/a}${M_DISK_GB:+ GB}"
 }
+mem_total_mb() { # this machine's RAM in MB, or nothing
+  local b
+  if [ -r "$MEMINFO" ]; then awk '$1 == "MemTotal:" { print int($2 / 1024); exit }' "$MEMINFO" 2>/dev/null
+  else b="$(sysctl -n hw.memsize 2>/dev/null)"; [[ $b =~ ^[0-9]+$ ]] && echo $((b / 1048576)); fi
+  return 0
+}
+mem_guard_mb() { # a HOLD_MIN_FREE_MB for this machine: a quarter of its RAM, in steps of 512 MB; nothing when it cannot tell
+  local t; t="$(mem_total_mb)"; [[ $t =~ ^[0-9]+$ ]] && [ "$t" -ge 2048 ] && echo $((t / 4 / 512 * 512)); return 0
+}
+MEM_GUARD_LANES=4                  # more local lanes than this with no HOLD_MIN_FREE_MB: doctor warns, and init sets one
+needs_memory() { # swap nearly full and little RAM left: the system soon stops programs. Linux and WSL (macOS grows its swap)
+  local a t s; [ -r "$MEMINFO" ] || return 0
+  read -r a t s < <(awk '{ v[$1] = $2 } END { t = v["MemTotal:"]; a = v["MemAvailable:"]; s = v["SwapTotal:"]; u = s - v["SwapFree:"]
+    if (t > 0 && ("MemAvailable:" in v) && s > 0 && u >= s * 0.9 && a < t / 8) print int(a / 1024), int(t / 1024), int(u * 100 / s) }' "$MEMINFO" 2>/dev/null)
+  [ -z "${s:-}" ] || printf 'memory\t-\tmemory:low\tmemory is nearly used up: %s of %s MB RAM available and swap is %s%% full. The system may stop programs; finish or pause a lane.\n' "$a" "$t" "$s"
+}
 machine_busy() { # 0 = busy (why in BUSY_WHY, worded the same while the cause lasts, so a hold logs once); 1 = not.
   # Writes $STATE_DIR/machine-busy ("<epoch> <cause>") on a reading over a threshold, unless READ_ONLY is set (status,
   # doctor): for HOLD_COOLDOWN seconds after that, still busy ("cooling down"), so a launch does not flap the reading.
@@ -2378,7 +2413,7 @@ cmd_launch() {
     r="$(rroot "$h")" && rp="$(rprompts "$h")" || die "launch: cannot reach $h for lane $lane"
     remote_install "$h" || die "launch: could not put cc-parallel on $h"
     remote_session_up "$lane" || die "launch: no tmux session for lane $lane on $h (is tmux installed there?)"
-    remote_at_shell "$lane" || die "launch: lane $lane on $h is at '$(lane_cmd "$lane")', not a shell (queue it instead)"
+    remote_at_shell "$lane" 6 || die "launch: lane $lane on $h is at '$(lane_cmd "$lane")', not a shell (queue it instead)"
     tpath="$(remote_put "$lane" "$file")" || die "launch: could not copy $file to $h:$rp"
     bin="$r/bin/cc-parallel"
   fi
@@ -2527,7 +2562,7 @@ remote_restore() { # LANE ID MODEL: claude --resume in the lane's tmux session o
   r="$(rroot "$h")" || die "restore: cannot reach $h for lane $lane"
   remote_install "$h" || die "restore: could not put cc-parallel on $h"
   remote_session_up "$lane" || die "restore: no tmux session for lane $lane on $h"
-  remote_at_shell "$lane" || die "restore: lane $lane on $h is at '$(lane_cmd "$lane")', not a shell"
+  remote_at_shell "$lane" 6 || die "restore: lane $lane on $h is at '$(lane_cmd "$lane")', not a shell"
   # shellcheck disable=SC2086  # CLAUDE_FLAGS is a list of words
   if remote_control_on && ! has_rc_flag $CLAUDE_FLAGS; then rc=(--remote-control "$SESSION-$lane"); fi
   remote_state "$lane" "starting $(date +%s) restore ${id:0:8}" keep || die "restore: could not write lane $lane's state on $h"
@@ -2620,7 +2655,8 @@ cmd_done() {
 # Sprint metrics. launch opens a task ($STATUS/<lane>.sprint: start, code, model, mode); the next launch on that lane
 # closes it with one line in $STATUS/sprints.log:
 #   <end epoch> <lane> <code> <model> <mode> <outcome> <start epoch> <input> <cache write> <cache read> <output> <tag>
-# (tag: the task's tag as pick_model counted it, or -; lines before 0.2.23 have none)
+# (tag: the task's tag as pick_model counted it, or -; lines before 0.2.23 have none), then two more when known:
+#   <lessons given, or -> <model id its transcripts name, such as claude-opus-5-6>
 # outcome: done (it ran cc-parallel done; its end is then), stop (no done, but a STOP file newer than its start; its
 # end is the newest such file), left (neither: it was replaced, or ended some other way; its end is the next launch).
 # Tokens are summed from the transcripts of every session the task's hooks saw ($STATUS/<lane>.sessions), each API
@@ -2669,6 +2705,21 @@ tokens_of() { # transcript files -> "<input> <cache write> <cache read> <output>
     }
     END { for (k in seen) { A += a[k]; B += b[k]; C += c3[k]; D += o[k] }; printf "%.0f %.0f %.0f %.0f\n", A, B, C, D }' "${have[@]}"
 }
+model_ids_of() { # transcript files -> the model id most of their answers name ("claude-opus-5-6"), or nothing
+  # Only the message's own "model", which comes before its content, never one inside a tool call; <synthetic> is not one.
+  local f have=(); for f in "$@"; do [ -n "$f" ] && [ -f "$f" ] && have+=("$f"); done
+  [ ${#have[@]} -gt 0 ] || return 0
+  awk '(i = index($0, "\"message\":{")) { s = substr($0, i, 600); if (j = index(s, "\"content\":")) s = substr(s, 1, j)
+      if (match(s, /"model":"[A-Za-z0-9][^" ]*"/)) { m = substr(s, RSTART + 9, RLENGTH - 10); n[m]++ } }
+    END { for (m in n) if (n[m] > b || (n[m] == b && m < k)) { b = n[m]; k = m }; if (k != "") print k }' "${have[@]}"
+}
+lane_model_id() { # LANE TRANSCRIPT...: model_ids_of, asked on the lane's host for a remote lane (nothing when it cannot)
+  local l="$1" r s a; shift
+  if ! is_remote "$l"; then model_ids_of "$@"; return; fi
+  r="$(rroot "$(lane_host "$l")")" || return 0
+  s="CC_PARALLEL_CONF=$(shq "$r/no-config") $(shq "$r/bin/cc-parallel") model-ids"; for a in "$@"; do s+=" $(shq "$a")"; done
+  rsh "$(lane_host "$l")" "$s" 2>/dev/null
+}
 sprint_transcripts() { # lane -> the transcripts of its current task, one per line
   if [ -s "$STATUS/$1.sessions" ]; then awk '{ $1 = ""; sub(/^ /, ""); if ($0 != "") print }' "$STATUS/$1.sessions"
   else session_transcript "$1"; echo; fi   # a task launched before 0.2.15 knows only its last session
@@ -2698,12 +2749,15 @@ sprint_outcome() { # lane -> sets SP_OUT and SP_END for its current task (as it 
 }
 sprint_close() { # lane: append its task's line to sprints.log (launch runs it before it starts the next task)
   sprint_open "$1" || return 0
-  local tk ln="" ids=""; sprint_outcome "$1"; tk="$(sprint_transcripts "$1" | { mapfile -t ts; lane_tokens "$1" ${ts[@]+"${ts[@]}"}; })"
+  local tk ln="" ids="" mid; sprint_outcome "$1"
+  mid="$(sprint_transcripts "$1" | { mapfile -t ts; lane_model_id "$1" ${ts[@]+"${ts[@]}"}; })"; [[ $mid =~ ^[A-Za-z0-9][][A-Za-z0-9_.:/@-]*$ ]] || mid=""
+  tk="$(sprint_transcripts "$1" | { mapfile -t ts; lane_tokens "$1" ${ts[@]+"${ts[@]}"}; })"
   if [ -f "$STATUS/$1.lessons-used" ]; then   # the lessons its kickoff carried: field 13 counts them, and each is scored
     ids="$(tr -s '[:space:]' ' ' <"$STATUS/$1.lessons-used")"; ids="${ids# }"; ids="${ids% }"
     local x c=0; for x in $ids; do c=$((c + 1)); done; ln=" $c"
     lessons_score "$ids" "$SP_OUT"
   fi
+  [ -z "$mid" ] || ln="${ln:- -} $mid"   # field 14: what the name (opus) stood for then
   printf '%s %s %s %s %s %s %s %s %s%s\n' "$SP_END" "$1" "$SP_CODE" "${SP_MODEL:--}" "${SP_MODE:--}" "$SP_OUT" "$SP_START" "$tk" "${SP_TAG:--}" "$ln" >>"$STATUS/sprints.log"
   rm -f -- "$STATUS/$1.sprint" "$STATUS/$1.lessons-used"
 }
@@ -2855,16 +2909,20 @@ lessons_move() { # FROM TO ID...: move those lessons (all: every one in FROM); p
   printf '%s\n' "$moved"
 }
 cmd_lesson() { # run by a lane's agent: [--code C] [--scope S] [--lane L] TEXT... -> one line in its lesson log
-  local lane="${CC_PARALLEL_LANE:-}" dir="${CC_PARALLEL_STATUS:-$STATUS}" code="" scope="all" t n
-  while [ $# -gt 0 ]; do case "$1" in --lane) lane="$2"; shift 2 ;; --code) code="$2"; shift 2 ;; --scope) scope="$2"; shift 2 ;; --) shift; break ;; *) break ;; esac; done
+  local lane="${CC_PARALLEL_LANE:-}" dir="${CC_PARALLEL_STATUS:-$STATUS}" code="" scope="all" t n since=0 sc=""
+  local use="usage: cc-parallel lesson [--code C] [--scope S] [--] \"one sentence\""
+  while [ $# -gt 0 ]; do case "$1" in --lane) lane="$2"; shift 2 ;; --code) code="$2"; shift 2 ;; --scope) scope="$2"; shift 2 ;; --) shift; break ;;
+    -h|--help) echo "$use"; return 0 ;; -*) die "lesson: unknown option $1 (a lesson that starts with - goes after --). $use" ;; *) break ;; esac; done
   [ -n "$lane" ] || die "lesson: run it from inside a lane launched by cc-parallel (or use: cc-parallel lessons add)"
   if [ -n "${CC_PARALLEL_REMOTE:-}" ]; then [[ $lane =~ ^[A-Za-z0-9]+$ ]] || die "lesson: bad lane $lane"
   else is_lane "$lane" || die "lesson: no lane $lane"; lessons_on || die "lesson: lessons are off here (LESSONS=on turns them on)"; fi
   [ -n "$code" ] || { [ -f "$dir/$lane.code" ] && code="$(tr -d '[:space:]' <"$dir/$lane.code")"; }
   [[ ${code:--} =~ ^[A-Za-z0-9_.-]+$ ]] || code=-
   scope="${scope,,}"; lesson_scope_ok "$scope" || die "lesson: scope must be all, or a comma list of lane:<L>, tag:<t>, mode:<m>, agent:<a>"
-  t="$(lesson_clean "$*")"; [ -n "$t" ] || die "lesson: usage: cc-parallel lesson [--code C] [--scope S] \"one sentence\""
-  mkdir -p "$dir"; n=0; [ -f "$dir/$lane.lesson" ] && n="$(awk -v c="${code:--}" '$2 == c' "$dir/$lane.lesson" | grep -c '')"
+  t="$(lesson_clean "$*")"; [ -n "$t" ] || die "lesson: $use"
+  # The limit is the task's own: only lessons since its launch count, as an earlier task may have had the same code.
+  [ -s "$dir/$lane.sprint" ] && { read -r since sc _ <"$dir/$lane.sprint"; [ "$sc" = "$code" ] && [[ $since =~ ^[0-9]+$ ]] || since=0; }
+  mkdir -p "$dir"; n=0; [ -f "$dir/$lane.lesson" ] && n="$(awk -v c="${code:--}" -v s="$since" '$2 == c && $1 >= s' "$dir/$lane.lesson" | grep -c '')"
   [ "$n" -lt "${LESSONS_PER_TASK:-3}" ] || die "lesson: task ${code:--} has recorded $n lessons already (LESSONS_PER_TASK)"
   printf '%s %s %s %s\n' "$(date +%s)" "${code:--}" "$scope" "$t" >>"$dir/$lane.lesson"
   echo "lesson recorded for review (lane $lane${code:+, $code})"
@@ -2887,10 +2945,12 @@ cmd_lessons() {
       lessons_effect ;;
     add)
       local scope="all" t to id
-      while [ $# -gt 0 ]; do case "$1" in --scope) scope="${2,,}"; shift 2 ;; --) shift; break ;; *) break ;; esac; done
+      local use="usage: cc-parallel lessons add [--scope S] [--] \"one sentence\""
+      while [ $# -gt 0 ]; do case "$1" in --scope) scope="${2,,}"; shift 2 ;; --) shift; break ;; -h|--help) echo "$use"; return 0 ;;
+        -*) die "lessons add: unknown option $1 (a lesson that starts with - goes after --). $use" ;; *) break ;; esac; done
       [ "$who" != lane ] || die "lessons add: a lane records its lessons with: cc-parallel lesson \"...\" (they are reviewed)"
       lesson_scope_ok "$scope" || die "lessons add: scope must be all, or a comma list of lane:<L>, tag:<t>, mode:<m>, agent:<a>"
-      t="$(lesson_clean "$*")"; [ -n "$t" ] || die "lessons add: usage: cc-parallel lessons add [--scope S] \"one sentence\""
+      t="$(lesson_clean "$*")"; [ -n "$t" ] || die "lessons add: $use"
       lessons_lock || die "lessons: $d/.lock is held"; lessons_init
       if lesson_known "$t"; then lessons_unlock; echo "lessons: already known (active, proposed or retired): $t"; return 0; fi
       to="$d/lessons.md"; [ "$who" = wake ] && [ "${LESSONS_REVIEW,,}" != supervisor ] && to="$d/proposed.md"
@@ -4571,6 +4631,25 @@ held_why() { # inbox file -> the relay's last HOLD reason for it, and when ("" w
   tail -n 20000 "$RELAY/log/relay.log" | awk -v f="HOLD $1:" 'index($0, " " f " ") == length($1) + 1 { t = $1; r = substr($0, length($1) + length(f) + 3) } END { if (t != "") print t " " r }'
 }
 inbox_line() { local w=""; IFS= read -r w <"$1" 2>/dev/null; printf '%s' "${w%$'\r'}"; }
+claude_versions() { # status: the Claude Code each running local lane has, when one is not the version installed here
+  local l t v out="" vs="" have x
+  for l in $LANES; do
+    is_remote "$l" || [ "$(launched_agent "$l")" != claude ] && continue
+    lane_runs_agent "$l" || continue
+    t="$(session_transcript "$l")"; [ -n "$t" ] && [ -f "$t" ] || continue
+    v="$(tail -c 262144 -- "$t" 2>/dev/null | grep -o '"version":"[0-9][0-9.]*"' | tail -n 1)"; v="${v#*:\"}"; v="${v%\"}"
+    [ -z "$v" ] || { out="$out $l=$v"; case " $vs " in *" $v "*) ;; *) vs="$vs $v" ;; esac; }
+  done
+  [ -n "$out" ] || return 0
+  have="$("$CLAUDE_BIN" --version </dev/null 2>/dev/null | head -n 1)"; have="${have%% *}"
+  [[ $have =~ ^[0-9]+\.[0-9.]+$ ]] && [ "$vs" != " $have" ] || return 0
+  printf 'claude: %s installed;' "$have"
+  for v in $vs; do
+    [ "$v" = "$have" ] && continue
+    printf ' %s in lane(s)' "$v"; for x in $out; do [ "${x#*=}" = "$v" ] && printf ' %s' "${x%%=*}"; done; printf ','
+  done
+  echo " which get the new one at their next launch"
+}
 cmd_status() {
   local l st ts age cmd note now_s; now_s="$(date +%s)"
   printf '%-6s %-14s %-6s %-10s %-34s %s\n' LANE STATE FOR PANE TASK DIRECTORY
@@ -4588,6 +4667,7 @@ cmd_status() {
   done
   local others=""; for l in $LANES; do [ "$(lane_agent "$l")" = claude ] || others="$others $l $(lane_agent "$l"),"; done
   [ -z "$others" ] || echo "agents: Claude Code, except${others%,}"
+  claude_versions
   echo
   status_metrics "$now_s"
   status_budget
@@ -4873,6 +4953,10 @@ cmd_doctor() {
   else d_ok "HOLD_FILE $HOLD_FILE says FREE"; fi
 
   # Machine pressure.
+  if [ -z "$HOLD_MIN_FREE_MB" ]; then
+    local ll=0 mg; for l in $LANES; do is_remote "$l" || ll=$((ll + 1)); done; mg="$(mem_guard_mb)"
+    [ "$ll" -le "$MEM_GUARD_LANES" ] || d_warn "$ll lanes run on this machine and HOLD_MIN_FREE_MB is not set: launches never wait for memory${mg:+ (a quarter of its RAM: HOLD_MIN_FREE_MB=$mg)}"
+  fi
   if ! pressure_on; then d_ok "machine pressure is not checked (no HOLD_MIN_FREE_MB, HOLD_MAX_LOAD, HOLD_MAX_TEMP_C or HOLD_MIN_FREE_GB)"
   else
     machine_read
@@ -5061,7 +5145,7 @@ dash_card() { # lane now -> one lane's card in $card (and lane_look's look_* for
 }
 # needs_list: what waits on a person now, one line each: KIND<TAB>LANE<TAB>KEY<TAB>TEXT (LANE is "-" for none). KEY
 # changes when the thing happens again (a newer STOP file, a new wait, a new cap), so ntfy sends each one once. Kinds:
-#   stop waiting capped paused gate rollback hold machine held signin reviews offline disk. The dash's "Needs you" box and ntfy_tick both read it.
+#   stop waiting capped paused gate rollback hold machine held signin reviews offline disk memory. The dash's "Needs you" box and ntfy_tick both read it.
 needs_list() {
   local l st ts lab m e cnt=0 old="" oldf="" f p why
   for l in $LANES; do
@@ -5093,7 +5177,7 @@ needs_list() {
     why="$(held_why "$oldf")"
     [ -n "$why" ] && printf 'held\t%s\theld:%s\t%s launch(es) waiting, the oldest for %s: %s\n' "${oldf%%-*}" "$oldf" "$cnt" "$(age_str $(( $(date +%s) - old )))" "${why#* }"
   fi
-  needs_signin; needs_reviews; needs_offline; needs_disk
+  needs_signin; needs_reviews; needs_offline; needs_disk; needs_memory
   return 0
 }
 needs_signin() { # the Claude Code sign-in on this machine ends soon, may have ended, or is gone (from signin_check's file)
@@ -5202,7 +5286,7 @@ footer { margin-top: 22px; margin-bottom: 40px; font-size: 12px; }
 button { font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); cursor: pointer; }
 button.warn { border-color: var(--waiting); color: var(--waiting); } .note { border-left: 4px solid var(--done); padding-left: 8px; margin-top: 10px; }
 .needs li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; border-left: 4px solid var(--k, var(--waiting)); padding-left: 8px; }
-.needs li p { flex: 1 1 220px; overflow-wrap: anywhere; } .needs .k-stop, .needs .k-signin, .needs .k-reviews { --k: var(--stop); } .needs .k-hold, .needs .k-machine, .needs .k-held, .needs .k-offline { --k: var(--done); }
+.needs li p { flex: 1 1 220px; overflow-wrap: anywhere; } .needs .k-stop, .needs .k-signin, .needs .k-reviews, .needs .k-memory { --k: var(--stop); } .needs .k-hold, .needs .k-machine, .needs .k-held, .needs .k-offline { --k: var(--done); }
 .needs .ok { border: 0; padding: 0; }
 /* a phone: room for a thumb, the notch and the badge; the header stays in view while you scroll */
 body { padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) calc(48px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
@@ -5553,6 +5637,7 @@ ntfy_need() { # KIND LANE TEXT: a needs_list line as a notification, with the bu
     machine) ntfy_send machine "Parallel: launches held" "$t" low pause_button "view:Open dash" ;;
     signin) ntfy_send signin "Parallel: Claude sign-in" "$t" high key "view:Open dash" ;;
     reviews) ntfy_send reviews "Parallel: reviews keep failing" "$t" high warning "view:Open dash" ;;
+    memory) ntfy_send memory "Parallel: memory is nearly used up" "$t" high warning "view:Open dash" ;;
     offline) if [ "$l" = - ]; then ntfy_send offline "Parallel: a machine is offline" "$t" default electric_plug "view:Open dash"
              else ntfy_send offline "Parallel: lane $l is offline" "$t" default electric_plug "ctl:pause:$l:Pause $l" "view:Open dash"; fi ;;
     disk) ntfy_send disk "Parallel: disk space is low" "$t" high floppy_disk "view:Open dash" ;;
@@ -5578,13 +5663,13 @@ ntfy_tick() { # the relay, each poll: each new needs_list line in NTFY_EVENTS on
   ntfy_on || return 0
   if ! command -v curl >/dev/null 2>&1; then [ -n "${NTFY_NOCURL:-}" ] || blog "NTFY not sent: curl is not installed"; NTFY_NOCURL=1; return 0; fi
   ntfy_dir || return 0
-  local k l key txt seen="" cur="" sent=0 more=0 now_s f e h short=""; now_s="$(date +%s)"
+  local k l key txt seen="" cur="" sent=0 more=0 now_s f e h short="" retry=""; now_s="$(date +%s)"
   [ "$NTFY_DETAIL" = short ] && short=1
   e="$(cat "$NTFY_DIR/fail_at" 2>/dev/null)"   # the server failed lately: try again after a minute, not every poll
   [[ $e =~ ^[0-9]+$ ]] && [ $(( now_s - e )) -lt 60 ] && return 0
   [ -f "$NTFY_DIR/seen" ] && seen="$(<"$NTFY_DIR/seen")"
   if [ -s "$NTFY_DIR/failed" ]; then   # not sent: off the sent list, so this poll sends them again
-    seen="$(grep -vxF -f "$NTFY_DIR/failed" <<<"$seen")"; rm -f -- "$NTFY_DIR/failed"
+    retry="$(<"$NTFY_DIR/failed")"; seen="$(grep -vxF -f "$NTFY_DIR/failed" <<<"$seen")"; rm -f -- "$NTFY_DIR/failed"
   fi
   while IFS=$'\t' read -r k l key txt; do
     [ -n "$k" ] || continue
@@ -5597,6 +5682,11 @@ ntfy_tick() { # the relay, each poll: each new needs_list line in NTFY_EVENTS on
       f="$NTFY_DIR/offline.$(cut -d: -f2 <<<"$key")"; e="" h=""; [ -f "$f" ] && read -r e h <"$f"
       [[ $e =~ ^[0-9]+$ ]] && [ "$h" != "$key" ] && [ $((now_s - e)) -lt 43200 ] && continue
       printf '%s %s\n' "$now_s" "$key" >"$f"
+    fi
+    if [ "$k" = memory ] && ! grep -qxF -- "$key" <<<"$retry"; then   # memory comes and goes with each build: at most one every 12 hours
+      e=""; [ -f "$NTFY_DIR/memory.at" ] && read -r e <"$NTFY_DIR/memory.at"
+      [[ $e =~ ^[0-9]+$ ]] && [ $((now_s - e)) -lt 43200 ] && continue
+      printf '%s\n' "$now_s" >"$NTFY_DIR/memory.at"
     fi
     if [ "$sent" -ge 4 ]; then more=$((more + 1)); continue; fi
     NTFY_KEY="$key" ntfy_need "$k" "$l" "$txt"; sent=$((sent + 1))
@@ -8742,6 +8832,7 @@ case "$sub" in
   wake-batch) cmd_wake_batch "$@" ;;   # internal: started detached by wake-scan
   statusbar) cmd_statusbar "$@" ;;
   remote-attach) cmd_remote_attach "$@" ;;
+  model-ids) model_ids_of "$@" ;;   # internal: a remote lane's model id, read on its host
   tokens) tokens_of "$@" ;;   # internal: a remote lane's token count, run on its host
   bar) cmd_bar "$@" ;;
   version|--version) echo "cc-parallel $VERSION" ;;
