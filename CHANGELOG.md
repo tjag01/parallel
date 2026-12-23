@@ -2,6 +2,24 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.60 (23 Dec 2026)
+
+From the CloudOS lanes' notes of 23 December.
+
+- **A task's code skips "Sprint".** `# Sprint Q1129 ROSTER` is now `Q1129`, not `Sprint`; the same for `Task`,
+  `Grounding` and `Ground` when the next word has a digit. `# Task 3` is `Task-3`. In CloudOS's record 76 of 201 tasks
+  were called "Sprint", so they shared one lesson limit and one history.
+- **The lesson limit is each task's own.** Only lessons since the lane's launch count towards `LESSONS_PER_TASK`.
+- `cc-parallel lesson --help` prints the usage instead of recording "--help" as a lesson. An unknown option is refused; a
+  lesson that starts with `-` goes after `--`. The same for `lessons add`.
+- **Memory.** With more than four lanes on this machine, `init` sets `HOLD_MIN_FREE_MB` to a quarter of its RAM, and
+  `doctor` warns when it is not set. New kind `memory` in **Needs you** and in `NTFY_EVENTS`' default: swap is 90% full
+  and under an eighth of the RAM is available (Linux and WSL), sent at most once in 12 hours.
+- **The real model.** A task's line in `sprints.log` ends with the model id its answers name (`claude-opus-5-6`).
+- `status` says which running lanes have an older Claude Code than the one installed. A lane's next launch is a new
+  process, so it gets the new version then; nothing restarts a lane.
+- Resuming or launching a lane on another machine waits up to three seconds for a session it has just made there to reach its shell.
+
 ## 0.2.59 (23 Dec 2026)
 
 Lanes that follow capacity (docs/CAPACITY.md). Off by default: set `SCALE=watch` to see what it would do, `SCALE=on` to
