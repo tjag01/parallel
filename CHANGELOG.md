@@ -2,6 +2,20 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.63 (23 Dec 2026)
+
+Heavy builds take turns, so lanes that all build at once no longer use up the machine's memory. Off by default. See
+[docs/SLOTS.md](docs/SLOTS.md).
+
+- **`BUILD_SLOTS`** (empty: off; a number or `auto`): at most this many heavy builds or test runs at once on this
+  machine, across all your sessions, oldest waiter first, and only with enough RAM available (`SLOT_MIN_FREE_MB`).
+- **`cc-parallel slot CMD`** waits for a slot, says what it waits for, runs CMD and exits as it does. A build that ends
+  or is killed frees its slot by itself. `cc-parallel slots`, `status` and `doctor` show them.
+- Each kickoff tells the lane, and a Claude Code lane that starts a heavy command without a slot is told how to run it
+  (`SLOT_ENFORCE`, `SLOT_COMMANDS`).
+- `SLOT_LOCKS` and `SLOT_SKIP` share one limit with a tool that already limits builds, instead of limiting twice.
+- Tests: `tests/slots-smoke.sh`, in CI on Linux and macOS.
+
 ## 0.2.62 (23 Dec 2026)
 
 Lanes no longer open your sign-ins and private keys by accident. Every Claude Code lane and every headless round
