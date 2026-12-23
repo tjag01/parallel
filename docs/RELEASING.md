@@ -6,6 +6,8 @@
    matches a `Write(path)` rule, and CI stayed green. Put its last line and the Claude Code version in the release's
    pull request or notes. Update Claude Code first, so that the test meets what new users will have.
    - It works in a throwaway repository, state directory and tmux server, so lanes can run beside it.
+   - Run it from an ordinary terminal. Inside a Claude Code session, remove that session's `CLAUDE*` and `ANTHROPIC*`
+     variables first (`env -u NAME ...`), or the rounds inherit them.
    - After a failure, run only the parts that failed: `bash tests/real-claude.sh review plan`. The work directory it
      names holds what each round said.
    - It does not cover what needs a person's screen: Claude Code's exit dialogs, `Notification` (a lane waiting for an
