@@ -2,6 +2,19 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.61 (23 Dec 2026)
+
+Parallel drafts the next tasks when the shared queue runs low, so lanes don't sit idle for want of one. Off by default.
+See [docs/TASKS.md](docs/TASKS.md#drafting-the-next-tasks).
+
+- **`TASK_DRAFT=you`**: a headless round reads the files in `TASK_DRAFT_FROM` (your roadmap) and the newest code, and
+  drafts at most `TASK_DRAFT_MAX` tasks. They wait for your yes: `cc-parallel tasks drafts`, `accept`, `drop`.
+  **`auto`** puts them straight into the queue.
+- **Checked first.** A draft without its files, or one that waits for a task nobody has, is refused and kept with why.
+- **Bounded.** No round while drafts wait, within an hour of the last, under a hold, or after three failures in a row.
+  When nothing is left to draft it says so once, and waits until the roadmap changes.
+- Tests: `tests/draft-smoke.sh` (34 checks, with a stub claude), on Linux and macOS.
+
 ## 0.2.54 (23 Dec 2026)
 
 You hear about a disk that is filling up before it is full. Since 0.2.46 cleanup leaves working lanes alone, so with
