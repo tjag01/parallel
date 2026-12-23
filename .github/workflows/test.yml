@@ -31,6 +31,8 @@ jobs:
         run: bash tests/review-merge-smoke.sh
       - name: claims, acting on overlaps, version at merge time
         run: bash tests/claims-smoke.sh
+      - name: the shared task queue
+        run: bash tests/tasks-smoke.sh
       - name: GitHub issues as tasks (stub gh)
         run: bash tests/issues-smoke.sh
       - name: from a phone (dash layout, ntfy and its buttons)
@@ -72,6 +74,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/review-merge-smoke.sh
       - name: claims, acting on overlaps, version at merge time
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/claims-smoke.sh
+      - name: the shared task queue
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/tasks-smoke.sh
       - name: GitHub issues as tasks (stub gh)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/issues-smoke.sh
       - name: from a phone (dash layout, ntfy and its buttons)
