@@ -94,7 +94,9 @@ check "the archiving is logged" wait_for "grep -q 'LOCK build: archived build.lo
 
 # Off means off.
 sed 's/^API_RESUME_AFTER=2$/API_RESUME="off"/' "$CONF" >"$CONF.n" && cat "$CONF.n" >"$CONF"
-kill "$(cat "$XDG_STATE_HOME/cc-parallel/relay/log/relay.pid")"; sleep 1; "$CCP" up >/dev/null
+# bash ends the relay only when the command it is in returns: on a slow machine that took over a second, and `up` then
+# found the old relay still running and started none. So wait until it is gone.
+rp="$(cat "$XDG_STATE_HOME/cc-parallel/relay/log/relay.pid")"; kill "$rp"; wait_for "! kill -0 $rp 2>/dev/null"; "$CCP" up >/dev/null
 cnt() { cat "$1" 2>/dev/null | grep -c 'cut off by a dropped connection'; }
 printf '# T2\n' >"$HOME/Downloads/t2.md"; "$CCP" queue B t2.md opus sprint >/dev/null
 check "lane B starts" wait_for "tmux capture-pane -p -t parallel:B | grep -q 'API Error'"
