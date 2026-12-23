@@ -1924,6 +1924,8 @@ slot_read() { # FILE -> 0 with SL_* set when its process still runs
   local pid="${1##*-}"; SL_N=""
   { IFS=$'\t' read -r SL_N SL_AT SL_BORN SL_KIND SL_SESS SL_LANE SL_LABEL <"$1"; } 2>/dev/null
   [[ $SL_N =~ ^[0-9]+$ ]] && pid_alive "$pid" && [ "$(slot_born "$pid")" = "$SL_BORN" ]; }
+slot_files() { # wait|run -> those files in the order they got in line (by name, pid 1201 would come before 951)
+  local f; for f in "$SLOTS/$1"-*; do [ -f "$f" ] && printf '%s\t%s\n' "$(cut -f1 "$f" 2>/dev/null)" "$f"; done | sort -n | cut -f2-; }
 slot_who() { printf '%s %s (%s, %s)' "$([ "$SL_LANE" = - ] && echo shell || echo "lane $SL_LANE")" "$SL_LABEL" "$SL_SESS" "$(age_str $(( $(date +%s) - SL_AT )))"; }
 slot_label() { # CMD... -> its first words, for status and the log: no values, which could be secret, and no paths
   local w o="" n=0
@@ -1947,14 +1949,14 @@ slot_try() { # (under slot_lock) may this waiter start? 0: yes, its run file is 
   SLOT_WHY=""; now_s="$(date +%s)"
   slot_read "$me" || { slot_ticket "$me" || return 1; slot_read "$me"; }     # someone removed it: back in line
   mine="$SL_N"
-  for f in "$SLOTS"/wait-* "$SLOTS"/run-*; do
-    [ -f "$f" ] && [ "$f" != "$me" ] || continue
+  while IFS= read -r f; do
+    [ "$f" != "$me" ] || continue
     slot_read "$f" || { rm -f -- "$f"; continue; }
     case "$f" in
       */wait-*) [ "$SL_N" -lt "$mine" ] && [ -z "$ahead" ] && ahead="its turn, behind $(slot_who)" ;;
       *) [ "$SL_KIND" = own ] && n=$((n + 1)); who="$who${who:+; }$(slot_who)" ;;
     esac
-  done
+  done < <(slot_files wait; slot_files run)
   [ -z "$ahead" ] || { SLOT_WHY="$ahead"; return 1; }
   max="$(slots_max)"; min="$(slots_min_free)"; machine_read
   [[ $SLOT_EXTRA_FREE_MB =~ ^[0-9]+$ ]] && [ -n "$M_FREE_MB" ] && [ "$M_FREE_MB" -ge "$SLOT_EXTRA_FREE_MB" ] && max=$((max + 1))
@@ -2049,9 +2051,9 @@ slot_refuses() { # HOOK-JSON -> 0, with SLOT_CMD, when it is a Bash call that st
 }
 slots_held() { # -> sets SH_RUN SH_WAIT (counts) and SH_LINES, read-only
   local f; SH_RUN=0; SH_WAIT=0; SH_LINES=""
-  for f in "$SLOTS"/run-*; do [ -f "$f" ] && slot_read "$f" && { SH_RUN=$((SH_RUN + 1)); SH_LINES+="  running  $(slot_who)"$'\n'; }; done
+  while IFS= read -r f; do slot_read "$f" && { SH_RUN=$((SH_RUN + 1)); SH_LINES+="  running  $(slot_who)"$'\n'; }; done < <(slot_files run)
   while IFS= read -r f; do slot_read "$f" && { SH_WAIT=$((SH_WAIT + 1)); SH_LINES+="  waiting  $(slot_who)"$'\n'; }
-  done < <(for f in "$SLOTS"/wait-*; do [ -f "$f" ] && printf '%s\t%s\n' "$(cut -f1 "$f" 2>/dev/null)" "$f"; done | sort -n | cut -f2-)
+  done < <(slot_files wait)
   return 0
 }
 slots_line() { # status's line
