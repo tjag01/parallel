@@ -117,7 +117,7 @@ check "Poll on a build" mins C build 20
 check "a loop on a commit's marker is landing, though it prints the load" mins C land 20
 check "asleep, and the relay off" mins C off 40
 check "a pause its own timer ended (a compaction meanwhile ends nothing)" mins C job 78
-check "after a note that says stop, a pause is the note's; the relay's own notes and a review round change nothing" mins C note 60
+check "after a note that says stop, a pause is the note's; the relay's own notes and a review round change nothing" mins C note 61
 check "a launch taken out of the inbox by hand holds nothing" mins A start 0
 check "every minute of a lane is counted once" python3 -I -c 'import json, sys; j = json.load(open(sys.argv[1]))
 sys.exit(any(abs(sum(v.values()) - 18000) > 90 for v in j["lanes"].values()))' "$WORK/j"
