@@ -4,8 +4,8 @@ Earlier versions are described in their commit messages (`git log`).
 
 ## Unreleased
 
-A laptop that is plugged in no longer stops your lanes when its lid closes. In 12 days a closed lid cost one laptop 96
-hours of lane time. See [docs/AWAKE.md](docs/AWAKE.md).
+A laptop that is plugged in no longer stops your lanes when its lid closes. It helps only
+while it is plugged in: on battery it sleeps as before. See [docs/AWAKE.md](docs/AWAKE.md).
 
 - **`KEEP_AWAKE`** (off by default): `work` keeps the machine from sleeping while a lane works or something waits to go,
   and for `KEEP_AWAKE_GRACE` (900) seconds after; `on` does so whenever it is plugged in. Unplugged, it sleeps as
@@ -14,7 +14,7 @@ hours of lane time. See [docs/AWAKE.md](docs/AWAKE.md).
   yourself still works.
 - `status`, `doctor` and the log say whether the machine is kept awake and why; `doctor` also says when a restart
   would leave Parallel down (`cc-parallel autostart install --linger`).
-- Tests: `tests/awake-smoke.sh` (28 checks), in CI on Linux and macOS.
+- Tests: `tests/awake-smoke.sh` (29 checks), in CI on Linux and macOS.
 
 ## 0.2.54 (23 Dec 2026)
 

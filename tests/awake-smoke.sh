@@ -9,7 +9,7 @@ WORK="$(cd -P -- "$(mktemp -d "${TMPDIR:-/tmp}/ccp-aw.XXXXXX")" && pwd)"
 export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"
 T="${TMPDIR:-/tmp}"; [ "${#T}" -le 50 ] || T=/tmp
 TMUX_TMPDIR="$(mktemp -d "${T%/}/ccpaw.XXXX")"; export TMUX_TMPDIR
-mkdir -p "$HOME/Downloads" "$WORK/bin" "$WORK/power/AC" "$WORK/power/BAT0" "$WORK/power/mouse" "$WORK/lid"
+mkdir -p "$HOME/Downloads" "$WORK/bin" "$WORK/power/AC" "$WORK/power/BAT0" "$WORK/power/mouse" "$WORK/power/usbc" "$WORK/lid"
 unset TMUX
 MAC=""; [ "$(uname -s)" = Darwin ] && MAC=1
 pass=0; fail=0
@@ -51,6 +51,7 @@ put() { printf '%s\n' "$2" >"$1.new" && mv "$1.new" "$1"; }
 put "$WORK/power/AC/type" Mains; put "$WORK/power/AC/online" 1
 put "$WORK/power/BAT0/type" Battery; put "$WORK/power/BAT0/capacity" 80; put "$WORK/power/BAT0/status" Discharging
 put "$WORK/power/mouse/type" Battery; put "$WORK/power/mouse/scope" Device; put "$WORK/power/mouse/capacity" 3
+put "$WORK/power/usbc/type" USB; put "$WORK/power/usbc/online" 1   # a phone charging from the laptop
 put "$WORK/lid/state" "state:      open"
 held() { compgen -G "$WORK/locked.*" >/dev/null; }
 state() { printf '%s %s hook\n' "$2" "$(date +%s)" >"$ST/$1"; }
@@ -89,6 +90,7 @@ check "... and the new relay goes on with the same one" bash -c "ls '$WORK'/lock
 put "$WORK/power/AC/online" 0
 check "unplugged: it lets go, so a closed lid sleeps as usual" wait_for "! held"
 check "... and the log says why" wait_for "grep -q 'AWAKE the machine may sleep: not plugged in' '$LOG'"
+[ -n "$MAC" ] || check "a USB-C port in use is not taken for the charger" bash -c "[ \$(cat '$WORK/power/usbc/online') = 1 ] && '$CCP' status | grep -q '^awake:  the machine may sleep: not plugged in'"
 put "$WORK/power/AC/online" 1
 check "plugged in again: awake again" wait_for held
 

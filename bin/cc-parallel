@@ -6990,7 +6990,7 @@ free_gb() { df -Pk -- "$(lane_dir "$(first_lane)")" 2>/dev/null | awk 'NR==2 { p
 # ---------------------------------------------------------------------------------------------------------------
 # ---------------------------------------------------------------------------------------------------------------
 # awake: KEEP_AWAKE keeps the machine from sleeping while there is work. A closed lid suspends a laptop, relay and all:
-# from 11 to 23 Dec 2026 that was 96 of 299 hours. The relay decides every poll and says so with one file, $AWAKE/want.
+# from 11 to 23 Dec 2026 that was 96 of 299 hours (most of it on battery, where this lets it sleep). The relay decides every poll and says so with one file, $AWAKE/want.
 # A holder process (`cc-parallel awake-hold` under systemd-inhibit, or caffeinate on macOS) has the lock for as long as
 # that file is there. It is not the relay's child, so a relay that restarts into an update leaves no gap in which a
 # closed lid would suspend at once; if no relay is back within a minute it lets go.
@@ -6999,7 +6999,7 @@ free_gb() { df -Pk -- "$(lane_dir "$(first_lane)")" 2>/dev/null | awk 'NR==2 { p
 AWAKE="$STATE_DIR/awake"
 awake_mode() { case "${KEEP_AWAKE,,}" in work) echo work ;; on|1|true|yes|always) echo on ;; *) echo off ;; esac; }
 awake_power() { # sets PW_AC (1 = plugged in) and PW_BAT (percent, empty without a battery)
-  local d t c st="" ac="" seen=""
+  local d t c st="" ac="" seen="" usb="" useen=""
   PW_AC=1; PW_BAT=""
   if [ "$OS" = Darwin ]; then
     t="$(pmset -g batt 2>/dev/null)"; case "$t" in *"'Battery Power'"*) PW_AC="" ;; esac
@@ -7008,7 +7008,8 @@ awake_power() { # sets PW_AC (1 = plugged in) and PW_BAT (percent, empty without
   for d in "$POWER_DIR"/*; do
     t=""; { read -r t <"$d/type"; } 2>/dev/null
     case "$t" in
-      Mains|USB*) c=""; { read -r c <"$d/online"; } 2>/dev/null; seen=1; [ "${c:-0}" = 0 ] || ac=1 ;;
+      Mains) c=""; { read -r c <"$d/online"; } 2>/dev/null; seen=1; [ "${c:-0}" = 0 ] || ac=1 ;;
+      USB*) c=""; { read -r c <"$d/online"; } 2>/dev/null; useen=1; [ "${c:-0}" = 0 ] || usb=1 ;;
       Battery)
         c=""; { read -r c <"$d/scope"; } 2>/dev/null; [ "$c" = Device ] && continue   # a mouse's, not the machine's
         c=""; { read -r c <"$d/capacity"; } 2>/dev/null; [[ $c =~ ^[0-9]+$ ]] || continue
@@ -7017,7 +7018,8 @@ awake_power() { # sets PW_AC (1 = plugged in) and PW_BAT (percent, empty without
     esac
   done
   [ -n "$PW_BAT" ] || return 0   # no battery: it is plugged in
-  if [ -n "$seen" ]; then PW_AC="$ac"; elif [ -n "$st" ]; then PW_AC=""; fi
+  # A USB-C port also reads online while the laptop charges a phone, so it counts only where no Mains entry does.
+  if [ -n "$seen" ]; then PW_AC="$ac"; elif [ -n "$useen" ]; then PW_AC="$usb"; [ -z "$st" ] || PW_AC=""; elif [ -n "$st" ]; then PW_AC=""; fi
 }
 awake_work() { # 0 = there is work, named in AW_WHY
   local l p st
