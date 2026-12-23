@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.50 (22 Dec 2026)
+## 0.2.56 (23 Dec 2026)
 
 Batch landing. The merge queue ran the whole of `MERGE_TEST` once per branch, so with many lanes the tests set the pace.
 
@@ -17,7 +17,7 @@ Batch landing. The merge queue ran the whole of `MERGE_TEST` once per branch, so
   queue during its test no longer lands; and one whose changes are all on the target already no longer raises the version.
 - `status`, `merge` and `doctor` show the batch size. New test: `tests/batch-smoke.sh`.
 
-## 0.2.49 (22 Dec 2026)
+## 0.2.55 (23 Dec 2026)
 
 Review before landing. Lanes that push to the shared branch themselves are reviewed only afterwards; now they can hand
 their work over instead. Off by default. See [docs/REVIEW.md](docs/REVIEW.md#hand-over-review-before-anything-is-pushed).
@@ -31,7 +31,107 @@ their work over instead. Off by default. See [docs/REVIEW.md](docs/REVIEW.md#han
 - **A failed review is tried again once** (`REVIEW_RETRIES`, after `REVIEW_RETRY_WAIT` seconds), with or without
   hand-over. This one is on by default. `cc-parallel review LANE` now also runs a failed review again.
 - `status`, `doctor` and the failed-review notification say when work is held back.
-- Tests: `tests/handover-smoke.sh` (48 checks); CI runs it on Linux and macOS.
+- Tests: `tests/handover-smoke.sh` (50 checks); CI runs it on Linux and macOS.
+
+## 0.2.54 (23 Dec 2026)
+
+You hear about a disk that is filling up before it is full. Since 0.2.46 cleanup leaves working lanes alone, so with
+every lane busy it could free nothing and only say so in the log. See [docs/RELAY.md](docs/RELAY.md#low-disk).
+
+- **Low-disk warning.** When the disk is still under `GC_MIN_FREE_GB` after cleanup, your phone (`disk` in
+  `NTFY_EVENTS`, on by default), the dash's "Needs you" box and `status` say how much is free and which lanes hold the
+  most. Sent once, until there is clearly room again.
+- **`HOLD_MIN_FREE_GB`** (off by default): under this many GB free, new launches wait; they start by themselves once
+  there is room. Running sessions go on. `doctor` warns when it is not under `GC_MIN_FREE_GB`.
+- With `GC_TRIM=on` the warning waits until the hourly trim, and `gc` after it, have had their chance.
+- `GC_EVERY` (30): polls between two looks at the free space.
+- Tests: `tests/disk-smoke.sh` (17 checks), in CI on Linux and macOS.
+
+## 0.2.53 (23 Dec 2026)
+
+Your phone hears before lanes break. An expired sign-in, 43 failed reviews and a lane's Mac that was off for nine hours
+were each found only by reading logs. Three new kinds in the dash's **Needs you** box and in `NTFY_EVENTS`' default:
+
+- **`signin`: the Claude Code sign-in is about to end.** The relay asks `claude auth status --text` hourly (Claude Code
+  2.1.318 or later); no credential file is read, no account is kept or logged. Warns `SIGNIN_WARN_DAYS` (3) days before
+  the earliest end, when it can end any day, and when it is gone. New: `cc-parallel signin [check]`, and a line in
+  `status` and `doctor`.
+- **`reviews`: reviews keep failing.** One notification from the third failure in a row, instead of one per review.
+- **`offline`: a lane's machine is off while work waits for it.** After `NTFY_OFFLINE_MIN` (15) minutes, once per outage
+  and at most once in 12 hours. A machine closed with nothing to do, or whose lane is paused, stays quiet.
+- A config that sets its own `NTFY_EVENTS` gets the new kinds once it names them. They show on the dash either way.
+- Tests: `tests/warnings-smoke.sh`.
+
+## 0.2.52 (23 Dec 2026)
+
+One shared task queue. Add tasks without naming a lane (`cc-parallel tasks add FILE...`), and any free lane named in
+`TASK_LANES` takes the next one it may start. Off by default; lanes not named there work as before. See
+[docs/TASKS.md](docs/TASKS.md).
+
+- **Order.** `**Priority:** high | normal | low`, then oldest first. A task that must wait doesn't hold up the rest.
+- **Dependencies.** `**After:** T41` waits until T41's work has landed: by the merge queue, or found on the base as it
+  was, rebased or squashed. Until then only a lane whose branch has that work may take the task.
+- **Files.** A task waits while its `**Files:**` meet another lane's open task or unlanded change, with `CLAIMS` off too.
+- **Assigned work goes first.** A lane with its own launch or relay waiting, a pause, a cap, an open review, a STOP or an
+  unfinished task is given nothing. `cc-parallel tasks lanes` says why.
+- **Warns when it runs low.** With `TASK_LOW` (1) or fewer tasks waiting, or a lane free and nothing it can start, the wake
+  gets a `TASKS_LOW` event, once until that is over.
+- GitHub issues for those lanes join the same line.
+- Tests: `tests/tasks-smoke.sh` (50 checks), on Linux and macOS.
+
+## 0.2.51 (23 Dec 2026)
+
+Trim tries a lane that was building again within minutes.
+
+- The first trim on a busy machine skipped its largest lane, which held 240 GB of incremental data, because it was
+  building; the next chance was an hour later. The relay now tries such lanes again every five minutes, those lanes only.
+- `cc-parallel trim [--dry-run] [LANE...]`: trim only the lanes you name.
+- Tests: six more checks in `tests/trim-smoke.sh`.
+
+## 0.2.50 (22 Dec 2026)
+
+Reviews of tasks that share a code, or whose `done` names another one. A task file named `Q1121_SPRINT_...` is recorded
+as "Sprint", so a lane's sprints one after another looked like one task.
+
+- **Rounds are counted per task.** Only reviews since the task's launch count, and a review that failed is not a round.
+  Before, a lane's third "Sprint" started at round 3 of 3, and its "changes" were not sent back to the lane.
+- **Findings never overwrite another task's.** When `<code>_REVIEW_<round>.md` exists already, the file also gets the
+  lane and commit in its name.
+- **A `done` under another code** than the launch recorded is still that task: pushed work is reviewed (0.2.47 read it as
+  "no commits ahead"), with its task file, and "changes" go back to the lane.
+
+## 0.2.49 (22 Dec 2026)
+
+`cc-parallel trim` frees disk without throwing build caches away. Off in the relay until `GC_TRIM=on`.
+
+- **Why.** Measured on eight busy Rust lanes: four `target/debug` folders held 390 GB of cargo incremental data, and
+  171 GB of it was sessions rustc keeps beside a newer one. `gc` could only delete a whole `target/debug`, which the
+  lane then built again: 1.8 TB removed in five days, back to about 170 GB a lane within ten hours.
+- **What goes.** Older and unfinished incremental sessions, and crate folders not written for `GC_TRIM_HOURS` (24). The
+  newest finished session, libraries, programs and tests stay, so nothing is rebuilt. Task scratch folders
+  (`GC_TRIM_SKIP`, `target/*-scratch`) are never entered.
+- **Safe while a lane works.** It takes cargo's own build lock without waiting and skips the folder when a build has it.
+  Without a `flock` command (macOS) it leaves working lanes and recently used folders alone, as `gc` does.
+- With `GC_TRIM=on` the relay trims every `GC_TRIM_EVERY` seconds, in the background. A low disk is trimmed first; whole
+  caches go at a later look, five minutes on, only if that was not enough.
+- [docs/DISK.md](docs/DISK.md) also says when a compiler cache (sccache) helps, and why lanes should not share a target folder.
+- Tests: `tests/trim-smoke.sh`.
+
+## 0.2.48 (22 Dec 2026)
+
+A bad update takes itself back. With `AUTO_UPDATE="pull"` a merge reaches the relays and every lane's hooks within
+minutes, and nothing undid one that broke them.
+
+- **A pulled version is watched** for `AUTO_UPDATE_WATCH` (600) s by a separate process running the version before it.
+  If the relay stops, finishes no poll for `AUTO_UPDATE_STALL` (240) s, or logs script errors the version before did
+  not, the checkout goes back, the relay starts on it in the same window, and that version is not pulled again.
+  `AUTO_UPDATE_ROLLBACK="off"` turns it off.
+- **You are told**: Needs you on the dash, ntfy (`rollback`), `ON_CHANGE`, a `ROLLBACK` wake event, `status`, `doctor`.
+- **Hooks are tried before a version is installed.** One whose hooks fail is not pulled at all.
+- Two sessions on one checkout go back together. No other version is pulled while one is being watched.
+- `cc-parallel update [rollback [WHY] | retry]`: see the last pull, go back by hand, allow a version again.
+- The relay's own errors are kept in `relay/log/relay.err`.
+- Tests: `tests/rollback-smoke.sh`.
 
 ## 0.2.47 (22 Dec 2026)
 

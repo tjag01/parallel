@@ -29,8 +29,10 @@ The relay pulls only when every one of these holds. Each one it is waiting on is
   with `gh` when it is installed and signed in, otherwise with `curl` and the public API (a public repository only;
   it asks only when there is a newer version upstream). No checks yet, checks still running, or GitHub out of reach:
   it waits;
-- the new script **parses** (`bash -n`) and, run, reports the version it declares. This is checked on the fetched
-  script before the checkout is touched.
+- the new script **parses** (`bash -n`), reports the version it declares, and **every hook in it works** when tried on
+  a made-up lane. This is checked on the fetched script before the checkout is touched: a broken hook would reach
+  every lane at its next tool call;
+- the version has not been taken back here before, and the last pull is no longer being watched (below).
 
 Then it runs `git merge --ff-only`, logs `UPDATE pulled v<new> (<sha8>)`, and restarts into it on the same poll.
 
@@ -46,6 +48,43 @@ it declares (a half-written file, say). It logs why and stays on its version.
 
 Lane sessions are not restarted: their hooks already run the new file. The status line and the wall pick up the new
 version on their next refresh.
+
+## When a new version is bad
+
+With `AUTO_UPDATE_ROLLBACK="on"` (the default), a version the relay pulled is watched for `AUTO_UPDATE_WATCH` (600)
+seconds. The watch is a process of its own, running a copy of the version before, so it does not depend on the relay or
+on the new code. It takes the update back when the relay:
+
+- **stops** (its process is gone, and nobody stopped it: a `kill` or a closed relay window is not a fault);
+- **stalls**: no poll finished for `AUTO_UPDATE_STALL` (240) seconds. A disk cleanup or a sleeping machine does not count;
+- **logs script errors**: three or more of bash's own (`command not found`, `unbound variable` and the like) that the
+  version before did not log. The relay's stderr is kept in `relay/log/relay.err` for this.
+
+Then, in this order: the version goes on a list, so it is not pulled again; the checkout goes back to the commit before
+the pull (`git reset --keep`, which never discards a local change), and the lanes' hooks with it; the relay is started
+on that version in the window it had. Lane sessions go on as they were. This happens under a machine hold too:
+the relay that comes back still holds every launch.
+
+You are told: a **Needs you** line on the dash and an ntfy notification (`rollback` in `NTFY_EVENTS`; add it if your
+config sets that list), `ON_CHANGE` with `EVENT=rollback`, a `ROLLBACK` wake event, and lines in `status`, `doctor` and
+`relay.log`. If going back fails too, or the checkout has local changes, the notification is urgent and says so.
+
+The next version is pulled as usual once upstream has one **newer** than the one taken back. A commit that keeps the
+same `VERSION` is not enough.
+
+```
+cc-parallel update                  the last pull, whether it is still watched, and what was taken back
+cc-parallel update rollback [WHY]   go back to the version before the last pull yourself, at any time
+cc-parallel update retry            allow versions that were taken back again
+```
+
+**Two sessions on one checkout** share the last pull and the list. When one takes a version back, the other's relay
+sees it on its next poll and restarts into the version before as well.
+
+What it does not cover: a version you pulled by hand; a machine that restarts during the watch; and a fault that leaves
+the relay polling without errors, for which there is `update rollback`. Files are not converted back: the version before
+reads the state directory as the newer one left it. So a change to Parallel must keep the files it already has readable
+by the version before it: add a new file, or a field at the end of a line, rather than change what a field means.
 
 ## Checking it
 

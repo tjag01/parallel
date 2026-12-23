@@ -142,6 +142,13 @@ check "the newer hand-over lands" until_ 'pushed c8.txt "second try"'
 check "the older one's verdict is set aside" has 'T8 .* was handed over again meanwhile' "$LOG"
 git -C "$O" log --format=%s main >"$WORK/landed"; check "... and it never landed" hasnt 'first try' "$WORK/landed"
 
+# 8b. The same when the second done names the task differently: still this launch's task.
+G -C "$CL" fetch -q origin; G -C "$CL" reset -q --hard origin/main; rm -f "$HOME/slow-started"; : >"$HOME/slow"
+task C T8b; commit "$CL" c8b.txt "early try"; done_ C T8b; until_ '[ -f "$HOME/slow-started" ]'
+G -C "$CL" reset -q --hard HEAD^; commit "$CL" c8b.txt "late try"; done_ C Sprint-T8b; tick; rm -f "$HOME/slow"
+check "a second hand-over under another code lands" until_ 'pushed c8b.txt "late try"'
+git -C "$O" log --format=%s main >"$WORK/landed"; check "... instead of the first" hasnt 'early try' "$WORK/landed"
+
 # 9. A lane working on main itself (the main checkout) hands over too, and a failing test pushes nothing.
 G -C "$A" fetch -q origin; G -C "$A" reset -q --hard origin/main
 task A T9; commit "$A" a9.txt nine; done_ A T9
