@@ -44,7 +44,7 @@ now="$(date +%s)"
 for l in B C D; do printf 'working %s hook\n' "$now" >"$ST/$l"; done
 NP=$(( 20000 + $$ % 20000 )); NL="$WORK/ntfy.log"; : >"$NL"
 printf 'STATE_DIR=%q\nLANES="A B C D"\nSESSION=disk\nCLAUDE_BIN=true\nHOLD_FILE=\nWAKE_CMD=\nPOLL=1\nAUTO_UPDATE=off\n' "$S" >>"$C"
-printf 'GC_GLOBS="target/debug"\nGC_MIN_FREE_GB=100\nGC_EVERY=4\nHOLD_MIN_FREE_GB=25\nHOLD_COOLDOWN=2\nNTFY_URL=http://127.0.0.1:%s/disk-smoke-topic-abcdef\n' "$NP" >>"$C"
+printf 'GC_GLOBS="target/debug"\nGC_MIN_FREE_GB=100\nGC_EVERY=4\nGC_TRIM=on\nHOLD_MIN_FREE_GB=25\nHOLD_COOLDOWN=2\nNTFY_URL=http://127.0.0.1:%s/disk-smoke-topic-abcdef\n' "$NP" >>"$C"
 cat >"$WORK/ntfy-stub.py" <<'EOS'
 import http.server, json, sys
 class H(http.server.BaseHTTPRequestHandler):
@@ -67,6 +67,9 @@ check "room on the disk: no mark, and status says how much is free" bash -c "[ !
 
 # Low, and every lane that holds a cache is working: cleanup runs and may take nothing.
 free 62
+wait_for "grep -q 'GC end' '$LOG'"; sleep 2
+check "a trim that has just begun may still free enough: no warning yet" bash -c "grep -q 'TRIM start' '$LOG' && [ ! -e '$S/disk-low' ]"
+OLD=$(( $(date +%s) - 600 )); touch -t "$(date -d "@$OLD" +%Y%m%d%H%M.%S 2>/dev/null || date -r "$OLD" +%Y%m%d%H%M.%S)" "$S/relay/log/trim.at"
 check "cleanup keeps every cache, and the relay then says the disk is low" wait_for "grep -q 'DISK LOW' '$LOG'" 160
 check "... after cleanup ran" bash -c "[ \"\$(grep -n 'GC end' '$LOG' | head -n 1 | cut -d: -f1)\" -lt \"\$(grep -n 'DISK LOW' '$LOG' | head -n 1 | cut -d: -f1)\" ]"
 check "... naming the lanes that hold the most, largest first, and what they are doing" \
