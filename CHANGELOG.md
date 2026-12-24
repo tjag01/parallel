@@ -2,6 +2,14 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.65 (23 Dec 2026)
+
+Two notes the relay writes in the same second no longer share a file. The second replaced the first, whose queued sha then
+no longer matched, so the relay refused it and the lane never got it.
+
+- Overlap, rebase, review and could-not-land notes each take a free name as they are made (`-2`, `-3` when it is taken).
+- Tests: three more checks in `tests/claims-smoke.sh`.
+
 ## 0.2.64 (23 Dec 2026)
 
 A queued launch can be taken back, and an update that waits says why. A launch someone had moved out of the inbox by hand
