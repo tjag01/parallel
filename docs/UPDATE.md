@@ -34,6 +34,11 @@ The relay pulls only when every one of these holds. Each one it is waiting on is
   every lane at its next tool call;
 - the version has not been taken back here before, and the last pull is no longer being watched (below).
 
+While it waits, `cc-parallel status`, `cc-parallel update` and the dash's Machine box say which version, for how long and
+why: `update: v0.2.54 (cda9038f) has waited 45m to be pulled: its CI is pending (windows-wsl)`. It turns red on the dash,
+and `doctor` warns, when a check has failed or the wait has passed an hour. A failed check doesn't clear by itself:
+re-run it on GitHub, or push a newer version.
+
 Then it runs `git merge --ff-only`, logs `UPDATE pulled v<new> (<sha8>)`, and restarts into it on the same poll.
 
 ## The restart

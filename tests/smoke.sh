@@ -59,6 +59,7 @@ R="$WORK/repo"; git init -q -b main "$R"; git -C "$R" -c user.email=t@example.co
 
 "$CCP" init --repo "$R" --lanes 6 >/dev/null
 printf 'POLL=1\nCLAUDE_BIN=%q\nBUDGET_CHECK=100000\n' "$WORK/bin/claude" >>"$XDG_CONFIG_HOME/cc-parallel/config"   # the main relay checks caps once, at its start
+printf 'HOLD_MIN_FREE_MB=\n' >>"$XDG_CONFIG_HOME/cc-parallel/config"   # init sets it for six lanes; launches here do not wait 30 s apart
 check "init makes six lanes (one checkout and five worktrees)" test "$(git -C "$R" worktree list | wc -l)" -eq 6
 check "init writes the four kickoff templates" test "$(ls "$XDG_CONFIG_HOME/cc-parallel/kickoff" | wc -l)" -eq 4
 
@@ -126,7 +127,7 @@ printf '# T6 · rewritten while held, v2\n' >"$HOME/Downloads/t6.md"; s6b="$(sha
 check "a held launch whose file was rewritten is rejected" wait_for "grep -q 'REJECT A-.*t6.md changed after it was queued' '$RL'"
 check "the rejection shows both sha prefixes" grep -q "queued sha $s6a, now $s6b" "$RL"
 check "the rejection gives the exact re-queue command" grep -q "re-queue: cc-parallel queue A t6.md opus task --after-done\$" "$RL"
-check "nothing of the rewritten file was launched" bash -c "! grep -q 'T6' '$HOME/claude-args-A'"
+check "nothing of the rewritten file was launched" bash -c "! grep -q 'T6 · ' '$HOME/claude-args-A'"   # the heading: the paths in there hold a random folder name
 "$CCP" queue A t6.md opus task --after-done >/dev/null
 CC_PARALLEL_LANE=A CC_PARALLEL_STATUS="$XDG_STATE_HOME/cc-parallel/status" "$CCP" "done" T5 >/dev/null
 check "the re-queued launch starts with the new text" wait_for "grep -q 'T6 · lane A' '$HOME/claude-args-A' 2>/dev/null" 80
@@ -521,9 +522,12 @@ check "status: the relay, its version and its last poll" grep -q "^relay:  runni
 check "status: recent rejects, with why" grep -q 'REJECT .*changed after it was queued' "$WORK/status.out"
 check "status: the wake and its last run" bash -c "grep -q '^wake:   on, [0-9]* event(s) queued' '$WORK/status.out' && grep -q '  last run: .*WAKE ran rc=' '$WORK/status.out'"
 check "status: a lane's task from its status line" grep -q '^A .*Opus 5.5 · T7' "$WORK/status.out"
-"$CCP" doctor >"$WORK/doctor.out" 2>&1; drc=$?
+mkdir -p "$HOME/.ssh"; "$CCP" doctor >"$WORK/doctor.out" 2>&1; drc=$?
 check "doctor passes on a healthy setup" bash -c "[ $drc = 0 ] && grep -q '^doctor: [0-9]* ok, [0-9]* warning(s), 0 failure(s)' '$WORK/doctor.out'"
 check "doctor finds the lanes' hooks in their Claude Code processes" grep -q "^ok    [0-9]* lane(s) run Claude Code with cc-parallel's hooks" "$WORK/doctor.out"
+check "doctor finds the secret file rules in those lanes" bash -c "! grep -q '^warn  running without some of the secret file rules' '$WORK/doctor.out'"
+echo "a made-up key" >"$HOME/.ssh/newer_key"; "$CCP" doctor >"$WORK/doctor-key.out" 2>&1; rm -f "$HOME/.ssh/newer_key"
+check "doctor names lanes started before a rule" grep -q '^warn  running without some of the secret file rules (started before them): .*next launch' "$WORK/doctor-key.out"
 check "doctor checks the relay's version" grep -q '^ok    the relay runs this version' "$WORK/doctor.out"
 cp "$XDG_CONFIG_HOME/cc-parallel/config" "$WORK/config-doc"
 printf 'WAKE_CMD=%q
@@ -581,10 +585,20 @@ sed "s|^STATE_DIR=.*|STATE_DIR=$FS|" "$XDG_CONFIG_HOME/cc-parallel/config-met" >
 CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-fx" "$CCP" status >"$WORK/status-fx.out" 2>&1
 check "metrics: a real-format transcript counts only its messages' own usage, with its subagents" grep -Eq '^  A .* F1 opus running 1h30m 4k/48k/597$' "$WORK/status-fx.out"
 CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-fx" "$CCP" launch A t1.md opus task >/dev/null 2>&1
-check "metrics: a real-format transcript closes with exact counts" grep -Eq " A F1 opus task left $n0 12 3900 47800 597 -\$" "$FS/status/sprints.log"
+check "metrics: a real-format transcript closes with exact counts" grep -Eq " A F1 opus task left $n0 12 3900 47800 597 - - claude-opus-5-5\$" "$FS/status/sprints.log"
 rm -rf -- "$FX/0b9c7f1e-1111-4a2b-9c3d-000000000001"; printf '%s F2 opus task\n' "$n0" >"$FS/status/A.sprint" && printf 's1 %s\n' "$FX1" >"$FS/status/A.sessions"
 CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-fx" "$CCP" launch A t1.md opus task >/dev/null 2>&1
-check "metrics: a transcript without subagents counts its own messages" grep -Eq " A F2 opus task left $n0 4 1600 31200 407 -\$" "$FS/status/sprints.log"
+check "metrics: a transcript without subagents counts its own messages" grep -Eq " A F2 opus task left $n0 4 1600 31200 407 - - claude-opus-5-5\$" "$FS/status/sprints.log"
+MI="$WORK/mi.jsonl"
+{ printf '{"message":{"model":"<synthetic>","id":"m0","role":"assistant"},"type":"assistant"}\n{"message":{"model":"<synthetic>","id":"m1","role":"assistant"},"type":"assistant"}\n'
+  printf '{"message":{"model":"claude-opus-5-6","id":"m2","role":"assistant","content":[{"type":"tool_use","input":{"model":"haiku","message":{"id":"x"}}}]},"type":"assistant"}\n'; } >"$MI"
+check "metrics: the model id is the answers' own, not a tool call's or a synthetic one" test "$("$CCP" model-ids "$MI" "$WORK/none.jsonl")" = claude-opus-5-6
+# A task's code: the first word of its title, or the word after "Sprint", "Task", "Grounding" or "Ground" when it has a digit.
+tcode() { printf '%s\n' "$1" >"$HOME/Downloads/tc.md"; CC_PARALLEL_CONF="$XDG_CONFIG_HOME/cc-parallel/config-met" "$CCP" launch A tc.md opus task 2>/dev/null | sed -n 's/^lane A · .* · \([^ ]*\) · opus .*/\1/p'; }
+check "codes: T101 and Q9:" test "$(tcode '# T101 · fix') $(tcode '# Q9: x')" = "T101 Q9"
+check "codes: a sprint, grounding or task is coded by the word after, when that has a digit" test "$(tcode '# Sprint Q1129 ROSTER') $(tcode '# Grounding: A6-2b why') $(tcode '# SPRINT AR-1a: roles') $(tcode '# Ground Q9')" = "Q1129 A6-2b AR-1a Q9"
+check "codes: a bare number keeps its kind" test "$(tcode '# Task 3. fix') $(tcode '# Sprint 12: x')" = "Task-3 Sprint-12"
+check "codes: with no digit after it, the first word stays" test "$(tcode '# Sprint: lane C changed 3 files') $(tcode '# Task (lane H): x') $(tcode '# GROUNDING — SNP S1')" = "Sprint Task GROUNDING"
 # Lessons (LESSONS=on): a lane records one, it waits for review, an approved one goes into the kickoffs it matches
 # (most specific first, within LESSONS_MAX), and each closed task scores the lessons it was given.
 LC="$XDG_CONFIG_HOME/cc-parallel/config-lessons"; LSD="$WORK/les-state"; mkdir -p "$LSD/status"
@@ -601,6 +615,13 @@ llane lesson --code L1 --scope tag:docs "Docs pages need a front-matter title." 
 llane lesson --code L1 "run MAKE fmt before you commit, CI rejects unformatted code" >/dev/null
 check "lessons: a lane records them in its log" test "$(grep -c ' L1 ' "$LSD/status/A.lesson")" -eq 3
 check "lessons: at most LESSONS_PER_TASK per task" bash -c "! CC_PARALLEL_CONF='$LC' CC_PARALLEL_LANE=A CC_PARALLEL_STATUS='$LSD/status' '$CCP' lesson --code L1 'one more' 2>/dev/null"
+lh="$(llane lesson --help 2>&1)"; lhc=$?
+check "lessons: --help prints the usage, an option it does not know is refused, and neither is recorded" bash -c "[ $lhc = 0 ] && grep -q '^usage: cc-parallel lesson' <<<'$lh' && ! CC_PARALLEL_CONF='$LC' CC_PARALLEL_LANE=A CC_PARALLEL_STATUS='$LSD/status' '$CCP' lesson --code L7 --verbose 2>/dev/null && ! grep -Eq 'help|verbose' '$LSD/status/A.lesson'"
+CC_PARALLEL_CONF="$LC" CC_PARALLEL_LANE=B CC_PARALLEL_STATUS="$LSD/status" "$CCP" lesson --code L7 -- "-j1 is needed for make test here" >/dev/null
+check "lessons: after -- a lesson may start with a dash" grep -q ' L7 all -j1 is needed' "$LSD/status/B.lesson"; rm -f "$LSD/status/B.lesson"
+printf '%s Sprint opus task -\n' "$(date +%s)" >"$LSD/status/B.sprint"; printf '1 Sprint all one\n2 Sprint all two\n3 Sprint all three\n' >"$LSD/status/B.lesson"
+check "lessons: an earlier task with the same code does not use up this one's" bash -c "CC_PARALLEL_CONF='$LC' CC_PARALLEL_LANE=B CC_PARALLEL_STATUS='$LSD/status' '$CCP' lesson --code Sprint 'a fourth' >/dev/null 2>&1"
+rm -f "$LSD/status/B.lesson" "$LSD/status/B.sprint"
 check "lessons: a bad scope is refused" bash -c "! CC_PARALLEL_CONF='$LC' CC_PARALLEL_LANE=A CC_PARALLEL_STATUS='$LSD/status' '$CCP' lesson --code L9 --scope 'rm -rf' 'x' 2>/dev/null"
 lccp lessons >"$WORK/lessons1.out" 2>&1
 check "lessons: list moves new ones into proposed, a repeat (case and punctuation aside) once" bash -c "[ \"\$(grep -c '^- L' '$LD/proposed.md')\" -eq 2 ] && grep -q '^- L1 \[all\] Run make fmt before you commit; CI rejects unformatted code.  <!-- lane A · L1 · ' '$LD/proposed.md' && grep -q '^- L2 \[tag:docs\] ' '$LD/proposed.md'"

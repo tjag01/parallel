@@ -13,6 +13,7 @@ TMUX_TMPDIR="$(mktemp -d "${T%/}/ccprm.XXXX")"
 export HOME="$WORK/home" TMUX_TMPDIR XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"
 mkdir -p "$HOME/Downloads" "$WORK/bin" "$WORK/stub"
 unset TMUX
+export GIT_ALLOW_PROTOCOL=file; cd "$WORK" || exit 1   # it pushes: only ever to local paths, never from your clone
 pass=0; fail=0
 ok() { echo "ok   $*"; pass=$((pass + 1)); }
 no() { echo "FAIL $*"; fail=$((fail + 1)); }
@@ -46,7 +47,7 @@ printf '#!/bin/sh\n! grep -rqs BROKEN --include=*.txt .\n' >"$R/check.sh"; print
 G -C "$R" add -A && G -C "$R" commit -q -m init
 "$CCP" init --repo "$R" --lanes 3 >/dev/null
 C="$XDG_CONFIG_HOME/cc-parallel/config"
-printf 'POLL=1\nCLAUDE_BIN=%q\nREVIEW=on\nMERGE_QUEUE=on\nMERGE_TEST="sh check.sh"\nMODEL_FLOOR=opus\n' "$WORK/bin/claude" >>"$C"
+printf 'POLL=1\nCLAUDE_BIN=%q\nREVIEW=on\nMERGE_QUEUE=on\nMERGE_TEST="sh check.sh"\nMODEL_FLOOR=opus\nREVIEW_RETRIES=0\n' "$WORK/bin/claude" >>"$C"
 S="$XDG_STATE_HOME/cc-parallel"; ST="$S/status"; LOG="$S/relay/log/relay.log"; mkdir -p "$ST"
 B="$R-lanes/b"; CL="$R-lanes/c"
 task() { printf '%s %s opus task -\n' "$(date +%s)" "$2" >"$ST/$1.sprint"; printf '%s.md\n' "$2" >"$ST/$1.file"; printf '# %s · a task\n' "$2" >"$HOME/Downloads/$2.md"; }   # LANE CODE: as launch records it
@@ -65,6 +66,7 @@ check "a done with commits ahead of main is queued for review" grep -q "REVIEW B
 check "the review gate holds lane B meanwhile" grep -q '^review B-' "$ST/B.gate"
 check "the round runs and approves" wait_for '[ "$(state B "$B")" = approve ]'
 check "the round runs opus, may write only its verdict" bash -c "grep -qx opus '$HOME/review-args' && grep -q 'Edit(//.*/verdict.md)' '$HOME/review-args'"
+check "the round gets the secret file rules" grep -q '"deny":\[.*"Read(~/.aws/\*\*)"' "$HOME/review-args"
 check "it may read the lane's commits, also as git -C" grep -q "Bash(git -C $B show \*)" "$HOME/review-args"
 check "the prompt names the task file" grep -q "Downloads/T1.md (read it whole first)" "$S/reviews/B-$(G -C "$B" rev-parse --short=12 HEAD)/prompt.txt"
 check "an approved branch joins the merge queue" grep -q " B $(G -C "$B" rev-parse HEAD) T1 B-" "$S/merge/queue"

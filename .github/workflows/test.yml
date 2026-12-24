@@ -4,12 +4,16 @@ on:
   pull_request:
 permissions:
   contents: read
+# Every job has a limit well above its usual time (linux 24-28 min, macos 29-32, wsl 7-8), so a hung one fails instead of
+# keeping AUTO_UPDATE=pull waiting. Raise a job's limit when its tests grow.
 jobs:
   linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - name: Install tmux and shellcheck
+        timeout-minutes: 5
         run: sudo apt-get update && sudo apt-get install -y tmux shellcheck
       - name: shellcheck
         run: shellcheck -S warning bin/cc-parallel tests/*.sh install.sh
@@ -17,8 +21,12 @@ jobs:
         run: bash tests/install-smoke.sh
       - name: smoke test (stub claude)
         run: bash tests/smoke.sh
+      - name: the secret file rules
+        run: bash tests/secrets-smoke.sh
       - name: lanes on another machine (stand-in ssh)
         run: bash tests/remote-smoke.sh
+      - name: lanes that follow capacity
+        run: bash tests/scale-smoke.sh
       - name: agents smoke test (stub codex and gemini)
         run: bash tests/agents-smoke.sh
       - name: the relay updates itself (AUTO_UPDATE)
@@ -29,28 +37,50 @@ jobs:
         run: bash tests/resume-locks-smoke.sh
       - name: review and the merge queue
         run: bash tests/review-merge-smoke.sh
+      - name: batch landing smoke test (several branches tested and landed together)
+        run: bash tests/batch-smoke.sh
+      - name: hand-over (lanes push nothing) and the review retry
+        run: bash tests/handover-smoke.sh
       - name: claims, acting on overlaps, version at merge time
         run: bash tests/claims-smoke.sh
+      - name: the shared task queue
+        run: bash tests/tasks-smoke.sh
+      - name: taking a queued launch back
+        run: bash tests/withdraw-smoke.sh
       - name: GitHub issues as tasks (stub gh)
         run: bash tests/issues-smoke.sh
       - name: from a phone (dash layout, ntfy and its buttons)
         run: bash tests/phone-smoke.sh
+      - name: warnings before lanes break (sign-in, failing reviews, an offline machine)
+        run: bash tests/warnings-smoke.sh
       - name: the auto model pick
         run: bash tests/auto-model-smoke.sh
       - name: disk cleanup never removes a cache in use
         run: bash tests/gc-smoke.sh
+      - name: where lane time goes (bottleneck)
+        run: bash tests/bottleneck-smoke.sh
       - name: trim removes only the leftovers of cargo builds
         run: bash tests/trim-smoke.sh
+      - name: a low disk that cleanup cannot fix
+        run: bash tests/disk-smoke.sh
+      - name: build slots
+        run: bash tests/slots-smoke.sh
+      - name: pacing to the Claude limits
+        run: bash tests/pace-smoke.sh
+      - name: awake while lanes have work (stand-in systemd-inhibit and caffeinate)
+        run: bash tests/awake-smoke.sh
       - name: smoke test with BSD-style tools (a GNU-only flag fails here before it reaches a Mac)
         run: bash tests/bsd-smoke.sh
 
   macos:
     runs-on: macos-latest
+    timeout-minutes: 55
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - uses: actions/checkout@v5
       - name: Install bash and tmux (macOS ships bash 3.2 and no tmux)
+        timeout-minutes: 10
         run: brew install bash tmux
       - name: under macOS's own bash 3.2, cc-parallel hands over to Homebrew's bash
         run: /bin/bash bin/cc-parallel --version
@@ -58,8 +88,12 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/install-smoke.sh
       - name: smoke test (stub claude)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/smoke.sh
+      - name: the secret file rules
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/secrets-smoke.sh
       - name: lanes on another machine (stand-in ssh)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/remote-smoke.sh
+      - name: lanes that follow capacity
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/scale-smoke.sh
       - name: agents smoke test (stub codex and gemini)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/agents-smoke.sh
       - name: the relay updates itself (AUTO_UPDATE)
@@ -70,24 +104,46 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/resume-locks-smoke.sh
       - name: review and the merge queue
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/review-merge-smoke.sh
+      - name: batch landing smoke test (several branches tested and landed together)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/batch-smoke.sh
+      - name: hand-over (lanes push nothing) and the review retry
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/handover-smoke.sh
       - name: claims, acting on overlaps, version at merge time
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/claims-smoke.sh
+      - name: the shared task queue
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/tasks-smoke.sh
+      - name: taking a queued launch back
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/withdraw-smoke.sh
       - name: GitHub issues as tasks (stub gh)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/issues-smoke.sh
       - name: from a phone (dash layout, ntfy and its buttons)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/phone-smoke.sh
+      - name: warnings before lanes break (sign-in, failing reviews, an offline machine)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/warnings-smoke.sh
       - name: the auto model pick
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/auto-model-smoke.sh
       - name: disk cleanup never removes a cache in use
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/gc-smoke.sh
+      - name: where lane time goes (bottleneck)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/bottleneck-smoke.sh
       - name: trim removes only the leftovers of cargo builds
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/trim-smoke.sh
+      - name: a low disk that cleanup cannot fix
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/disk-smoke.sh
+      - name: build slots
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/slots-smoke.sh
+      - name: pacing to the Claude limits
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/pace-smoke.sh
+      - name: awake while lanes have work (stand-in systemd-inhibit and caffeinate)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/awake-smoke.sh
 
   windows-wsl:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: Vampire/setup-wsl@v7
+        timeout-minutes: 8
         with:
           distribution: Ubuntu-24.04
           additional-packages: tmux git

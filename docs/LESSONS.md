@@ -17,7 +17,7 @@ Off until you set `LESSONS=on` in the config.
    ```
 
    It goes into `status/<lane>.lesson` (on a lane's own host for a remote lane; the relay copies it back). At most
-   `LESSONS_PER_TASK` (3) per task, each cut to `LESSON_LEN` (280) characters, one line, no control characters.
+   `LESSONS_PER_TASK` (3) per task, counted since its launch, each cut to `LESSON_LEN` (280) characters, one line, no control characters.
 2. **The relay proposes it.** Every few polls (and whenever you run `cc-parallel lessons` or a launch starts) new
    lines go into `proposed.md`, each with an id and where it came from. A lesson that says what an active, proposed
    or retired one already says (case and punctuation aside) is skipped, so a rejected lesson does not come back.

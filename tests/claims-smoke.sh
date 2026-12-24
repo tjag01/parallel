@@ -94,6 +94,23 @@ check "once B runs done, C is told its pause is over" bash -c "f=\$(ls '$P'/T4_R
 check "status shows no act left" test ! -f "$ST/conflicts.d/B-C.act"
 rm -f "$S"/relay/inbox/*-relay.txt; G -C "$B" checkout -q -- .; G -C "$CL" checkout -q -- .; scan
 
+# 3b. Notes written in the same second: C overlaps A and B, both run done, and one look tells C twice. The clock's
+# HHMMSS stands still here, so the two notes want the same name; each must keep its own text and its queued sha.
+A="$R"; mkdir -p "$WORK/clock"; rd="$(command -v date)"
+printf '#!/bin/sh\ncase "$*" in *+%%H%%M%%S*) echo 120000 ;; *) exec "%s" "$@" ;; esac\n' "$rd" >"$WORK/clock/date"; chmod +x "$WORK/clock/date"
+task A T10; task B T11; sleep 1; task C T12
+printf 'a edit\n' >>"$A/src/api.txt"; printf 'b edit\n' >>"$B/docs/guide.md"
+printf 'c edit\n' >>"$CL/src/api.txt"; printf 'c edit\n' >>"$CL/docs/guide.md"
+fresh() { local f s n=0; while read -r f s; do n=$((n + 1)); [ "$({ sha256sum "$P/$f" 2>/dev/null || shasum -a 256 "$P/$f"; } | cut -c1-8)" = "$s" ] || return 1; done < <(inbox C); [ "$n" = 2 ]; }
+( PATH="$WORK/clock:$PATH"; touch "$ST/A"; scan )
+check "C is told about A and about B in one second, in two files as queued" fresh
+rm -f "${S:?}"/relay/inbox/C-*-relay.txt
+( PATH="$WORK/clock:$PATH"; done_ A T10; done_ B T11; touch "$ST/A"; scan )
+check "so are its two rebase notes" fresh
+check "... one about each lane" bash -c "cat '$P'/T12_REBASE_120000-C*.md | grep -q 'Lane A has finished' && cat '$P'/T12_REBASE_120000-C*.md | grep -q 'Lane B has finished'"
+rm -f "${S:?}"/relay/inbox/*-relay.txt "${ST:?}"/A.sprint "${ST:?}"/A.done
+for d in "$A" "$B" "$CL"; do G -C "$d" checkout -q -- .; done; touch "$ST/A"; scan
+
 # 4. CLAIMS through the relay. B's task claims src/*; C's claims src/api.txt and waits until B runs done.
 printf 'CLAIMS=on\nCONFLICT_ACT=off\nCLAIMS_UNDECLARED=reject\n' >>"$C"   # the relay reads its config as it starts
 for l in B C; do rm -f "$ST/$l.sprint" "$ST/$l.done"; done

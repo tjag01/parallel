@@ -10,6 +10,8 @@ A session that is running finishes its turn; it just gets nothing new until you 
 | `cc-parallel pause LANE [WHY]` | That lane alone: the relay sends it no launch and no relay. What is queued for it stays in the inbox, held. |
 | `cc-parallel resume LANE` | Lifts the pause. The held files go out on the relay's next poll. |
 
+To take a queued launch back instead of holding it: `cc-parallel withdraw LANE [WHY]` ([RELAY.md](RELAY.md#taking-one-back)).
+
 `status` shows `+PAUSED` on a paused lane and a `pause:` line with who paused it and why, and a `hold:   HAND HOLD`
 line while launches are held by hand. The lane's tmux status line and the dash say `paused` too. Every change is a
 `CONTROL` line in `relay.log`.

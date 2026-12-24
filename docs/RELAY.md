@@ -12,6 +12,7 @@ Its directory is `~/.local/state/cc-parallel/relay/`:
 inbox/      one-line files to deliver
 sent/       delivered files (moved here, never deleted)
 rejected/   refused files (moved here; the reason is in log/relay.log)
+withdrawn/  files taken back before they were sent (cc-parallel withdraw)
 panes/      <lane>.txt: the last 200 lines of each lane's screen, refreshed about every minute
 log/        relay.log, heartbeat (written every poll), relay.pid
 ```
@@ -23,6 +24,27 @@ across both kinds, so several sends or queues in one second each get their own f
 order they were made. The file is written whole before it appears under that name. A hand-written name may leave out
 `-<NN>`, as before 0.2.10. If a name is already taken in `sent/` or `rejected/`, the relay files it there with a suffix
 rather than leave it in the inbox.
+
+### Taking one back
+
+```
+cc-parallel withdraw K "rewriting the task"     # the one launch waiting for lane K
+cc-parallel withdraw K-20261221T101500-00-launch.txt     # or any inbox file, by its name in status
+```
+
+The file moves to `withdrawn/`, `relay.log` gets a `WITHDRAW` line with your reason, and the command prints how to queue
+it again. With several launches waiting for the lane it lists them and takes none. It can't cross a launch that is going
+out: either it is taken back whole, or you are told it was sent.
+
+- If the launch had already used the lane's `done`, that marker is put back. If it had already sent `/exit`, the session
+  still ends, and the command says so.
+- One that the shared queue gave out is cancelled there too, so no other lane gets it. A lane's review goes to a headless
+  round instead.
+- `status` and the dash list what was taken back in the last 24 hours.
+
+Don't move files out of `inbox/` by hand. If someone does, the relay notices within about a minute, also when it was
+restarting at the time, and logs `GONE <file>: moved out of the inbox by hand, never sent`, with where it is now. It can
+only tell for a file it had logged as held.
 
 ### `<LANE>-<YYYYMMDDTHHMMSS>-<NN>-relay.txt`
 ```
@@ -86,7 +108,7 @@ Every check runs before anything is typed. A file that fails one is moved to `re
   missing file or an empty or unknown first line holds too). Relay lines are not held. When the file says `FREE`
   again, every held launch goes in the next poll, so several lanes can start at once.
 
-- With a machine-pressure threshold set (`HOLD_MIN_FREE_MB`, `HOLD_MAX_LOAD`, `HOLD_MAX_TEMP_C`), a launch also
+- With a machine-pressure threshold set (`HOLD_MIN_FREE_MB`, `HOLD_MAX_LOAD`, `HOLD_MAX_TEMP_C`, `HOLD_MIN_FREE_GB`), a launch also
   waits while the machine is busy, then through a cooldown, and launches go one `HOLD_LAUNCH_GAP` apart. See
   "Machine pressure" below.
 
@@ -111,9 +133,11 @@ the machine's own readings, so a launch never piles onto a laptop that is short 
 | --- | --- | --- | --- |
 | `HOLD_MIN_FREE_MB` | available RAM is under this many MB | `MemAvailable` in `/proc/meminfo` | `vm_stat`: free, inactive and speculative pages |
 | `HOLD_MAX_LOAD` | the 1-minute load average per CPU core is over this | `/proc/loadavg` | `sysctl vm.loadavg` |
+| `HOLD_MIN_FREE_GB` | the lanes' disk has under this many GB free | `df` on the first lane | the same |
 | `HOLD_MAX_TEMP_C` | the hottest sensor reads over this many °C | `/sys/class/thermal/thermal_zone*/temp` | nothing (needs root): ignored |
 
-- Each threshold is off while empty, and all are off by default. A starting point:
+- Each threshold is off while empty, and all are off by default, except that `init` sets `HOLD_MIN_FREE_MB` to a quarter
+  of the RAM for more than four lanes. `doctor` warns when so many lanes run here without it. A starting point:
   `HOLD_MIN_FREE_MB=4096`, `HOLD_MAX_LOAD=1.5`, `HOLD_MAX_TEMP_C=90`.
 - A reading this machine does not have (temperature on macOS, and usually in WSL) is skipped, never held on: the
   `START relay` log is followed by a `MACHINE checks:` line that names what is ignored, and `doctor` warns for it.
@@ -134,6 +158,23 @@ the machine's own readings, so a launch never piles onto a laptop that is short 
   with this machine's reading. Neither writes anything.
 - The reading paths are settings too (`MEMINFO`, `LOADAVG`, `THERMAL_GLOB`), which the smoke tests use to feed
   readings on every platform.
+
+## Low disk
+
+Cleanup (`gc`, with `GC_GLOBS` set) leaves the caches of working lanes and those a process uses alone, so with every
+lane busy it may free too little. Two things then happen before the disk is full:
+
+- **A warning.** Every `GC_EVERY` (30) polls the relay looks at the free space. When it is still under
+  `GC_MIN_FREE_GB` after cleanup ran, the log says `DISK LOW`, and `status`, the dash's "Needs you" box and your phone
+  (`disk` in `NTFY_EVENTS`) say how much is free and which three lanes hold the most, with what each is doing. It is
+  sent once: the warning lasts until a tenth more than the limit is free (`DISK OK`), and only then can a new one start.
+- **A pause, if you set one.** Under `HOLD_MIN_FREE_GB` new launches wait, as under any machine pressure; running
+  sessions go on. When there is room again they start by themselves. Keep it well under `GC_MIN_FREE_GB`, so that
+  cleanup and the warning come first (`doctor` warns when it is not).
+
+Without `GC_GLOBS`, the warning uses `HOLD_MIN_FREE_GB` as its limit; with neither set, the disk is not watched. The
+sizes are of whole lane directories, read by `du` in the background, and refreshed hourly while the disk is low. The
+disk is the one the first lane is on; lanes on other hosts are not counted.
 
 ## Lane states
 
