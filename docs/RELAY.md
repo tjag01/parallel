@@ -200,7 +200,8 @@ Sessions resumed by an older version have no `SessionStart` hook; `status`, the 
 
 ## Waking an agent on lane events
 
-`ON_CHANGE` tells a person. `WAKE_CMD` starts a supervisor: a command the relay runs once per batch of lane events,
+`ON_CHANGE` tells a person; it gets `WHY` (finished, stopped, paused, waiting, idle or ended) and `TASK`. `NOTIFY_CHAT`
+tells the Claude chat you supervise from ([CHAT.md](CHAT.md)). `WAKE_CMD` starts a supervisor: a command the relay runs once per batch of lane events,
 so an agent can rule a stop, record a report or start the next task the moment it is needed, with nothing polling.
 
 **Events.** When a lane turns `idle` or `waiting`, the relay looks for files newer than their markers in
@@ -211,6 +212,11 @@ so an agent can rule a stop, record a report or start the next task the moment i
 - with `LESSONS=on`, `status/<lane>.lesson`, grown by the lane's `cc-parallel lesson`, as the event `LESSON`
   (in the default `WAKE_QUIET_NAMES`, so it rides with the next other event; see [LESSONS.md](LESSONS.md));
 - each `NAME=glob` of `WAKE_GLOBAL_GLOBS`, absolute.
+
+Two events come from no file at all: `ENDED`, when a lane's session closes while it works, and `QUIET`, when a lane left
+its task with no done, STOP or other event file and is still idle or waiting `QUIET_AFTER` (300) seconds later. Each comes
+at most once per launch or relay. A lane that ends its turn while a background job runs can also be `QUIET`; name it in
+`WAKE_QUIET_NAMES` if that wakes your supervisor too often.
 
 A marker moves to the newest file it has seen (`touch -r`). The relay's start sets every missing marker without an
 event, so turning the wake on never replays old files. A lane turning `working` starts nothing.
@@ -229,7 +235,7 @@ wakes once: it wakes again only after it has cleared and come back. `CONFLICT_WA
 no event; or name `CONFLICT` in `WAKE_QUIET_NAMES` to let it ride the next batch.
 
 **Batches.** Each event is one line in `wake/pending`. When a pending event is not quiet (`WAKE_QUIET_NAMES`, default
-`PAUSED`), the relay starts a detached batch and goes straight back to its loop. The batch:
+`LESSON`; `PAUSED` too before 0.2.66), the relay starts a detached batch and goes straight back to its loop. The batch:
 
 1. gathers events (see *Adaptive cadence* below; with `WAKE_ADAPTIVE="off"` it just sleeps `WAKE_BATCH_SLEEP`
    seconds), so events that come together make one run;

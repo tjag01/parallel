@@ -112,6 +112,8 @@ the lane's environment: `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` pointing to a 
 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `CLAUDE_CODE_DISABLE_FEATURE_FLAGS`, or a Bedrock, Vertex or Foundry
 provider. Check a lane with `/remote-control` or `/status` at its keyboard.
 
+To have Parallel itself tell a chat in the cloud when a lane finishes, stops, pauses or ends, see [CHAT.md](CHAT.md).
+
 Three things to know before you rely on it:
 
 - **Replies come back through the relay.** A cloud session cannot answer another machine with `SendMessage`. A cloud
