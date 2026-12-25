@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.65"
+VERSION="0.2.66"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -123,7 +123,8 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/cc-parallel"
 CC_PROCS="claude [0-9]*.[0-9]*.[0-9]*"   # pane commands (globs) that mean "Claude Code is running in this lane". tmux on
                                    # macOS names a pane by its executable, and the native installer's is named by version
 RELAY_TEXT='Read {path} whole (sha256 starts {sha8}) and follow it.'
-ON_CHANGE=""                       # run when a lane turns idle or waiting; gets LANE, STATE, EVENT in its env
+ON_CHANGE=""                       # run when a lane turns idle or waiting, or its session ends mid-task; gets LANE, STATE, EVENT, WHY
+                                   # (finished stopped paused waiting idle ended) and TASK in its env
 POLL=10                            # relay poll, seconds
 GC_GLOBS=""                        # build caches the relay may remove, as globs under each lane dir, e.g. "target/*-scratch/clone/target"
 GC_MIN_FREE_GB=100                 # the relay collects when the lanes' disk has less free than this (and after any lane says done)
@@ -209,7 +210,15 @@ LID_GLOB="/proc/acpi/button/lid/*/state"
 WAKE_CMD=""                        # a command (run with sh -c) given WAKE_EVENTS_FILE; empty: no wake
 WAKE_LANE_GLOBS=""                 # NAME=glob pairs under each lane dir; a new or changed match is an event, e.g. "STOP=target/*-scratch/drafts/STOP_QUESTIONS.md"
 WAKE_GLOBAL_GLOBS=""               # NAME=glob pairs, absolute, e.g. "REPORT=$HOME/Downloads/*_REPORT_*.md"
-WAKE_QUIET_NAMES="PAUSED LESSON"   # event names that are recorded but never start a wake on their own
+WAKE_QUIET_NAMES="LESSON"          # event names that are recorded but never start a wake on their own
+QUIET_AFTER=300                    # a lane that left its task with no done, STOP or other event file, and is still idle or waiting
+                                   # this many seconds later, is a QUIET event; one whose session ended mid-task is ENDED at once
+# Tell a chat (docs/CHAT.md): post lane events into one Claude chat that runs in the cloud, so its Claude hears by itself.
+# It uses this machine's Claude sign-in (claude -p --cloud), so the chat may show a notice as if you had typed it.
+NOTIFY_CHAT=""                     # the chat: its session id (session_... or cse_...) or claude.ai/code/... address; empty: off
+NOTIFY_CHAT_EVENTS="DONE STOP PAUSED CAP ENDED QUIET"   # which event names are told
+NOTIFY_CHAT_GATHER=90              # seconds events gather, so lanes that stop together make one message
+NOTIFY_CHAT_GAP=600                # seconds between two messages: each one makes the chat's Claude read its whole history again
 WAKE_TRUSTED_QUIET=""              # event names that are quiet only for a trusted lane, e.g. "DONE REPORT": fewer check-ins
                                    # for lanes that keep landing; a STOP still wakes. Empty: every lane is treated alike
 TRUST_STREAK=3                     # a lane is trusted after this many tasks in a row ran done (a stop resets it)
@@ -976,10 +985,10 @@ cmd_init() {
   REPO="$repo"
   [ -n "$floor_set" ] && MODEL_FLOOR="$floor"
   mkdir -p "$CONF_DIR/kickoff"
-  # shellcheck disable=SC2016  # $LANE and $STATE are for ON_CHANGE to expand when it runs
-  local onchange='notify-send "lane $LANE is $STATE"'                         # a desktop notification, per system
+  # shellcheck disable=SC2016  # $LANE, $TASK and $WHY are for ON_CHANGE to expand when it runs
+  local onchange='notify-send "lane $LANE ${TASK:+($TASK) }$WHY"'                         # a desktop notification, per system
   # shellcheck disable=SC2016
-  [ "$OS" = Darwin ] && onchange='osascript -e "display notification \"lane $LANE is $STATE\" with title \"Parallel\""'
+  [ "$OS" = Darwin ] && onchange='osascript -e "display notification \"lane $LANE $WHY $TASK\" with title \"Parallel\""'
   [ "$IS_WSL" = 1 ] && onchange='powershell.exe -NoProfile -Command "[console]::beep(880,300)"'
   if [ -f "$CONF" ] && [ -n "$rewrite" ]; then
     a="$CONF.bak-$(date +%Y%m%d-%H%M%S)"; cp -p -- "$CONF" "$a" && echo "kept the old config as $a" || die "init: could not back up $CONF"
@@ -3442,8 +3451,8 @@ budget_cap() { # lane scope why: cap it (once), log it, a CAP event for the wake
   local lift="cc-parallel budget lift $1"; case "$2" in plan:*) lift="cc-parallel budget lift --plan ${2#plan:}" ;; esac
   printf '%s %s %s\n' "$(date +%s)" "$2" "$3" >"$STATUS/.$1.capped.$$" && mv -f "$STATUS/.$1.capped.$$" "$STATUS/$1.capped"
   blog "CAP $1 ($2): $3; no launch or relay goes to it until $lift"
-  if [ -n "$WAKE_CMD" ] && wake_lock; then
-    printf '%s %s CAP %s\n' "$(now)" "$1" "$STATUS/$1.capped" >>"$WAKE/pending"; wlog "EVENT $1 CAP $STATUS/$1.capped"; wake_unlock
+  if events_on && wake_lock; then
+    ev_add "$1" CAP "$STATUS/$1.capped"; wake_unlock
     wake_scan "$1"
   fi
   [ -z "$ON_CHANGE" ] || LANE="$1" STATE=capped EVENT=CAP bash -c "$ON_CHANGE" >>"$RELAY/log/relay.log" 2>&1 &
@@ -5038,6 +5047,7 @@ cmd_status() {
     dash_ctl_on && printf '; controls on (token needed to use them)'; echo
   else echo "dash:   off (DASH=on shows the wall as a read-only web page)"; fi
   ntfy_status
+  chat_status
   { ntfy_on || dash_on; } && on_val "$SIGNIN_CHECK" && signin_used && echo "signin: $(signin_words)"
   if [ -z "$WAKE_CMD" ]; then echo "wake:   off (WAKE_CMD is empty)"; return 0; fi
   local pend=0 quiet=0 _t _l nm _p bp
@@ -5315,6 +5325,11 @@ cmd_doctor() {
     case "$r" in "") ;; *" rc=0 "*) d_ok "the last wake run succeeded (${r%% *})" ;; *) d_warn "the last wake run failed: ${r#* }" ;; esac
     if [ -f "$WAKE/retry" ]; then read -r r _ <"$WAKE/retry"; [ "$r" = gaveup ] && d_warn "the wake gave up retrying a failed batch; the next new event starts a fresh one"; fi
   fi
+  # The chat.
+  if ! chat_on; then d_ok "no Claude chat is told of lane events (NOTIFY_CHAT)"
+  elif ! chat_id >/dev/null; then d_fail "NOTIFY_CHAT is not a session id (session_... or cse_...) or a claude.ai/code address"
+  elif [ -s "$CHAT/fail" ]; then d_warn "the last lane notice did not reach the chat: $(cut -d' ' -f3- <"$CHAT/fail")"
+  else d_ok "lane events go to the chat $(chat_id) (cc-parallel chat test posts one now)"; fi
   # Lessons.
   if ! lessons_on; then d_ok "lessons are off (LESSONS)"
   else
@@ -8051,21 +8066,30 @@ cmd_relay() {
     done < <(lock_list)
   }
 
-  declare -A LAST=()
+  declare -A LAST=() STILL=()   # STILL: since when a lane that left its task has been idle or waiting
   watch_states() {
-    local l st _x
+    local l st _x was why t
     for l in $LANES; do
       [ -f "$STATUS/$l" ] || continue
       read -r st _x <"$STATUS/$l"
       if [ "${LAST[$l]:-}" != "$st" ]; then
-        [ -n "${LAST[$l]:-}" ] && log "STATE $l ${LAST[$l]} -> $st"
-        if [ -n "${LAST[$l]:-}" ] && [ -n "$ON_CHANGE" ] && { [ "$st" = idle ] || [ "$st" = waiting ]; }; then
-          LANE="$l" STATE="$st" EVENT="${LAST[$l]}->$st" bash -c "$ON_CHANGE" >>"$LOG" 2>&1 &
-        fi
-        if [ -n "${LAST[$l]:-}" ] && [ -n "$WAKE_CMD" ] && { [ "$st" = idle ] || [ "$st" = waiting ]; }; then
-          wake_scan "$l"   # quick and quiet: the run itself is a detached batch
-        fi
+        was="${LAST[$l]:-}"; [ -n "$was" ] && log "STATE $l $was -> $st"
+        case "$was:$st" in
+          :*) ;;
+          *:idle|*:waiting|working:ended)
+            wake_scan "$l"   # quick and quiet: the run itself is a detached batch
+            [ "$st" != ended ] || lane_silent "$l" ENDED
+            if [ -n "$ON_CHANGE" ]; then
+              why="$(lane_why "$l" "$st")"; sprint_open "$l" || SP_CODE=""
+              LANE="$l" STATE="$st" EVENT="$was->$st" WHY="$why" TASK="$SP_CODE" bash -c "$ON_CHANGE" >>"$LOG" 2>&1 &
+            fi ;;
+        esac
+        case "$st" in idle|waiting) [ -n "${STILL[$l]:-}" ] || [ -z "$was" ] || STILL[$l]="$(date +%s)" ;; *) unset "STILL[$l]" ;; esac
         LAST[$l]="$st"
+      fi
+      if [ -n "${STILL[$l]:-}" ]; then
+        t="$(date +%s)"
+        [ $((t - STILL[$l])) -lt "$QUIET_AFTER" ] || { lane_silent "$l" QUIET && unset "STILL[$l]"; }
       fi
     done
   }
@@ -8276,14 +8300,14 @@ cmd_relay() {
     [ -z "$HOLD_MIN_FREE_GB" ] || [ -n "$M_DISK_GB" ] || miss+=" disk"
     log "MACHINE checks: $(pressure_limits) · $(machine_seen)${miss:+ · no reading here for:$miss (ignored)}"
   fi
-  [ -z "$WAKE_CMD" ] || { wake_baseline; wake_scan ""; }   # events a stopped relay or a lost batch left in pending
+  ! events_on || { wake_baseline; wake_scan ""; }   # events a stopped relay or a lost batch left in pending
   echo "relay $VERSION watching $RELAY/inbox (Ctrl-C is ignored; stop it with: kill $$)"
   waits_from_log
   local n=0 p ms MS="" t tick="" BT=0 IT=0
   while :; do
     t="$(date +%s)"   # a poll that comes far too late: the machine slept. Events may have come in meanwhile.
     if [ -n "$tick" ] && [ $((t - tick)) -gt $((POLL + 120)) ]; then
-      log "RESUME after $((t - tick))s without a poll"; [ -z "$WAKE_CMD" ] || wake_scan ""
+      log "RESUME after $((t - tick))s without a poll"; wake_scan ""
     fi
     tick="$t"
     scale_load   # lanes added or parked since the last poll
@@ -8330,6 +8354,7 @@ cmd_relay() {
     signin_tick
     awake_tick   # last: what this poll queued or launched counts
     ntfy_on && ntfy_tick
+    chat_on && chat_tick
     if dash_on; then mkdir -p "$DASH_DIR"; dash_tick; fi
     now >"$RELAY/log/heartbeat"
     n=$((n + 1)); sleep "$POLL"
@@ -8381,10 +8406,42 @@ wake_check() { # MARK LANE NAME FILE...: an event per file newer than MARK, whic
   fi
   for f in "$@"; do
     [ -e "$f" ] && [ "$f" -nt "$m" ] || continue
-    printf '%s %s %s %s\n' "$(now)" "$l" "$n" "$f" >>"$WAKE/pending"; wlog "EVENT $l $n $f"; WAKE_NEW=1
+    ev_add "$l" "$n" "$f"; WAKE_NEW=1
     { [ -z "$new" ] || [ "$f" -nt "$new" ]; } && new="$f"
   done
   [ -z "$new" ] || touch -r "$new" "$m"
+}
+ev_add() { # LANE NAME PATH: one event, for the wake (WAKE_CMD) and for the chat (NOTIFY_CHAT). The caller holds the lock.
+  # wake/last/<lane> holds the name of the lane's last event; its time tells lane_told what has been told since a launch.
+  wlog "EVENT $1 $2 $3"
+  [ -z "$WAKE_CMD" ] || printf '%s %s %s %s\n' "$(now)" "$1" "$2" "$3" >>"$WAKE/pending"
+  [ "$1" = - ] || [ "$2" = LESSON ] || { mkdir -p "$WAKE/last"; printf '%s\n' "$2" >"$WAKE/last/$1"; }
+  chat_add "$1" "$2" "$3"
+}
+events_on() { [ -n "$WAKE_CMD" ] || chat_on; }
+lane_ref() { # LANE -> when it was last given something: its newest launch or relay
+  local new=0 f m
+  [ -f "$STATUS/$1.code" ] && new="$(mtime "$STATUS/$1.code" || echo 0)"
+  for f in "$RELAY/sent/$1"-*; do [ -e "$f" ] || continue; m="$(mtime "$f" || echo 0)"; [ "$m" -gt "$new" ] && new="$m"; done
+  printf '%s' "$new"
+}
+lane_told() { # LANE -> 0 when an event of it was recorded since its last launch or relay
+  local m; m="$(mtime "$WAKE/last/$1" 2>/dev/null)" || return 1
+  [ -n "$m" ] && [ "$m" -ge "$(lane_ref "$1")" ]
+}
+lane_why() { # LANE STATE -> why it is not working: finished stopped paused, or its state
+  local n=""
+  if [ -f "$STATUS/$1.done" ]; then echo finished; return 0; fi
+  if lane_stopped "$1"; then echo stopped; return 0; fi
+  lane_told "$1" && n="$(first_line "$WAKE/last/$1")"
+  case "$n" in DONE) echo finished ;; STOP) echo stopped ;; PAUSED) echo paused ;; *) printf '%s\n' "$2" ;; esac
+}
+lane_silent() { # LANE NAME: it left its task and no file says why. An ENDED or QUIET event, once per launch or relay.
+  compgen -G "$RELAY/inbox/.exit-sent-$1-*" >/dev/null && return 0   # the relay itself ends this session for a launch
+  events_on && sprint_open "$1" && [ ! -f "$STATUS/$1.done" ] && ! lane_stopped "$1" && ! lane_told "$1" || return 0
+  wake_lock || return 1
+  ev_add "$1" "$2" "$STATUS/$1"; wake_unlock
+  [ -z "$WAKE_CMD" ] || wake_scan ""
 }
 wake_files() { # LANE ONLY-BASELINE: check every glob of the lane (and the global ones) against its marker; LANE "": global only
   local l="$1" base="${2:-}" d pair n g p
@@ -8392,6 +8449,7 @@ wake_files() { # LANE ONLY-BASELINE: check every glob of the lane (and the globa
   mkdir -p "$WAKE/mark"
   [ -z "$l" ] || d="$(lane_evdir "$l")"
   local lp=""; lessons_on && lp=LESSON=
+  chat_on && [ -n "$STOP_GLOB" ] && [[ " $WAKE_LANE_GLOBS" != *" STOP="* ]] && lp+=" STOP=$STOP_GLOB"   # the chat hears of stops without it
   for pair in $WAKE_LANE_GLOBS DONE= $lp; do
     [ -n "$l" ] || break
     n="${pair%%=*}"; g="${pair#*=}"
@@ -8422,9 +8480,10 @@ wake_spawn() { # a detached batch: it outlives the relay (a relay restart does n
   else nohup "$SELF" wake-batch </dev/null >/dev/null 2>&1 & fi
 }
 wake_scan() { # LANE: record its new events; start a batch when one is due and none is running. Prints nothing.
-  [ -n "$WAKE_CMD" ] || return 0   # LANE "": only the global globs, and events already pending (relay start, resume)
+  events_on || return 0            # LANE "": only the global globs, and events already pending (relay start, resume)
   wake_lock || return 0            # busy: the markers have not moved, so the next scan finds these events
   WAKE_NEW=0; wake_files "$1"
+  [ -n "$WAKE_CMD" ] || { wake_unlock; return 0; }
   wake_retry_state
   if [ "$WAKE_NEW" = 1 ] && [ "$RETRY_N" = gaveup ]; then rm -f "$WAKE/retry"; RETRY_N=0; fi   # a new event carries the old ones
   if [ "$RETRY_N" != gaveup ] && wake_due && wake_claim; then wake_unlock; wake_spawn; else wake_unlock; fi
@@ -8587,6 +8646,106 @@ cmd_wake_test() { # one TEST event and one batch now, in the foreground
   echo "wake-test: running WAKE_CMD now (log: $RELAY/log/wake.log)"
   ( CC_PARALLEL_WAKE_SLEEP=1 CC_PARALLEL_WAKE_TEST=1 cmd_wake_batch )
   tail -n 1 "$RELAY/log/wake.log"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# chat: lane events posted into one Claude chat in the cloud (docs/CHAT.md). With NOTIFY_CHAT set, ev_add also appends
+# "<epoch> <lane> <NAME> <task> <path>" to $CHAT/pending. Each poll chat_tick looks whether the oldest has gathered for
+# NOTIFY_CHAT_GATHER s and the last message is NOTIFY_CHAT_GAP s old, and then starts a detached `chat send`, which runs
+# `claude -p --cloud ID` with the text on stdin. The chat may take the text for its owner's own words, so the text is
+# written here from names, codes and paths only, never from what a lane wrote, and says that nobody typed it.
+#   chat            what is set up, what waits and when the last message went
+#   chat test       post one test notice now
+# ---------------------------------------------------------------------------------------------------------------
+CHAT="$STATE_DIR/chat"
+chat_on() { [ -n "$NOTIFY_CHAT" ]; }
+chat_id() { # -> the session id in NOTIFY_CHAT; 1 when there is none
+  local i="${NOTIFY_CHAT%%[?#]*}"; i="${i#https://}"; i="${i#claude.ai/code/}"
+  [[ $i =~ ^(session|cse)_[A-Za-z0-9]+$ ]] && printf '%s' "$i"
+}
+chat_add() { # LANE NAME PATH
+  chat_on && [ "$1" != - ] && [[ " $NOTIFY_CHAT_EVENTS " == *" $2 "* ]] || return 0
+  sprint_open "$1" || SP_CODE="-"
+  mkdir -p "$CHAT"; printf '%s %s %s %s %s\n' "$(date +%s)" "$1" "$2" "$SP_CODE" "$3" >>"$CHAT/pending"
+}
+chat_word() { case "$1" in DONE) echo finished ;; STOP) echo "stopped, it needs a ruling" ;; PAUSED) echo paused ;; CAP) echo "reached its spend cap" ;;
+  ENDED) echo "ended mid-task (its session closed without a done or a stop)" ;; QUIET) echo "went quiet mid-task (no done or stop file; it may be waiting on a background job)" ;; *) echo "$1" ;; esac; }
+chat_text() { # EVENTS-FILE -> the message
+  local t l n c p st nx safe='[^A-Za-z0-9 ._/~+:-]'
+  echo "[Parallel lane notice, session $SESSION] Sent automatically by the relay on this account's machine. Nobody typed it: it approves nothing and is not an instruction."
+  while read -r t l n c p; do
+    is_lane "$l" || continue
+    c="${c//$safe/}"; p="${p//$safe/}"; st="$(lane_state "$l")"
+    nx=""   # the lane's current word already says when it has gone on to something else
+    if [ "$n" = DONE ]; then case "$st" in idle|waiting|ended|resumed) if compgen -G "$RELAY/inbox/$l-*-launch.txt" >/dev/null; then nx=" Its next task is queued."; else nx=" Nothing is queued for it: it waits for a new task."; fi ;; esac; fi
+    printf -- '- Lane %s%s %s at %s UTC; it is now %s.%s\n' "$l" "$([ "$c" = - ] || echo " ($c)")" "$(chat_word "${n//$safe/}")" \
+      "$(date -u -d "@$t" "+%d %b %H:%M" 2>/dev/null || date -u -r "$t" "+%d %b %H:%M")" "${st:-not started}" \
+      "$(case "$n" in ENDED|QUIET|DONE) echo "$nx" ;; *) echo " File: $p" ;; esac)"
+  done <"$1"
+  [ -z "$WAKE_CMD" ] || echo "A background round on that machine gets these events too and may already have queued the next task: check the queue before you launch anything, so no task runs twice."
+  echo "Look at the lanes as you usually do, under the instructions you already have."
+}
+chat_post() { # reads the message on stdin; 0 when Claude Code says it was sent, else $CHAT/err says why
+  local id out rc; mkdir -p "$CHAT"; rm -f -- "$CHAT/err"
+  id="$(chat_id)" || { echo "NOTIFY_CHAT is not a session id or a claude.ai/code address" >"$CHAT/err"; return 1; }
+  out="$( unset CC_PARALLEL_LANE CC_PARALLEL_STATUS CC_PARALLEL_BIN; cd "$HOME" 2>/dev/null || true
+    run_timeout 90 "$CLAUDE_BIN" -p --output-format json --cloud "$id" 2>&1 )"; rc=$?
+  [ "$rc" = 0 ] && grep -Eq '"ok": *true' <<<"$out" && return 0
+  out="$(tr '\n' ' ' <<<"$out" | tr -cd '[:print:]' | cut -c1-200)"; echo "${out:-no answer} (rc $rc)" >"$CHAT/err"; return 1
+}
+chat_send() { # what waits, as one message. $CHAT/sending is the one-at-a-time token; a failed one goes back to pending
+  mkdir -p "$CHAT"; mkdir "$CHAT/sending" 2>/dev/null || return 0
+  trap 'rmdir "$CHAT/sending" 2>/dev/null' EXIT
+  local f="$CHAT/batch" n=0 w
+  wake_lock 100 || return 0
+  if [ -s "$CHAT/pending" ]; then cat "$CHAT/pending" >>"$f"; rm -f -- "$CHAT/pending"; fi   # a batch a killed send left goes first
+  wake_unlock
+  [ -s "$f" ] || return 0
+  tail -n 40 "$f" >"$f.new" && mv -f -- "$f.new" "$f"; w="$(grep -c '' "$f")"
+  if chat_text "$f" | chat_post; then
+    date +%s >"$CHAT/last"; rm -f -- "$f" "$CHAT/fail"; blog "CHAT sent $w event(s) to $(chat_id)"
+  else
+    read -r n _ 2>/dev/null <"$CHAT/fail"; n=$(( ${n:-0} + 1 ))
+    printf '%s %s %s\n' "$n" "$(date +%s)" "$(cat "$CHAT/err" 2>/dev/null)" >"$CHAT/fail"
+    blog "CHAT not sent ($w event(s) wait; try $n): $(cat "$CHAT/err" 2>/dev/null)"
+  fi
+}
+chat_tick() { # the relay, each poll
+  local t first last="" n at gap m
+  if [ -d "$CHAT/sending" ]; then
+    m="$(mtime "$CHAT/sending")" || return 0
+    [ $(( $(date +%s) - m )) -gt 300 ] && rmdir "$CHAT/sending" 2>/dev/null   # its sender is gone
+    return 0
+  fi
+  [ -s "$CHAT/batch" ] || [ -s "$CHAT/pending" ] || return 0
+  t="$(date +%s)"
+  first="$(cat "$CHAT/batch" "$CHAT/pending" 2>/dev/null | head -n 1)"; first="${first%% *}"
+  [ $((t - first)) -ge "$NOTIFY_CHAT_GATHER" ] || return 0
+  last="$(cat "$CHAT/last" 2>/dev/null)"; [ -z "$last" ] || [ $((t - last)) -ge "$NOTIFY_CHAT_GAP" ] || return 0
+  if [ -s "$CHAT/fail" ]; then   # after a failure: 5 minutes, then twice as long each time, at most an hour
+    read -r n at _ <"$CHAT/fail"; gap=300; while [ "$n" -gt 1 ] && [ "$gap" -lt 3600 ]; do gap=$((gap * 2)); n=$((n - 1)); done
+    [ "$gap" -le 3600 ] || gap=3600
+    [ $((t - at)) -ge "$gap" ] || return 0
+  fi
+  detach "$SELF" chat send
+}
+chat_status() { # status's chat line
+  chat_on || { echo "chat:   off (NOTIFY_CHAT names no Claude chat to tell)"; return 0; }
+  local id w l n at e; id="$(chat_id)" || { echo "chat:   NOTIFY_CHAT is not a session id or a claude.ai/code address"; return 0; }
+  w="$(cat "$CHAT/batch" "$CHAT/pending" 2>/dev/null | grep -c '')"; l="$(cat "$CHAT/last" 2>/dev/null)"
+  echo "chat:   lane events go to $id ($w wait; last message $([ -n "$l" ] && echo "$(age_str $(( $(date +%s) - l ))) ago" || echo none))"
+  [ ! -s "$CHAT/fail" ] || { read -r n at e <"$CHAT/fail"; echo "  not sent, $n time(s) in a row, $(age_str $(( $(date +%s) - at ))) ago: $e"; }
+}
+cmd_chat() {
+  case "${1:-}" in
+    "") chat_status ;;
+    send) chat_on && chat_send ;;   # internal: started detached by chat_tick
+    test)
+      chat_on || die "chat: NOTIFY_CHAT is empty in $CONF (docs/CHAT.md)"
+      if echo "[Parallel lane notice, session $SESSION] A test. Sent by cc-parallel chat test, not typed as an instruction: it approves nothing and needs no action." | chat_post
+      then echo "sent to $(chat_id): look for it in that chat"; else die "chat: not sent: $(cat "$CHAT/err" 2>/dev/null)"; fi ;;
+    *) die "chat: usage: cc-parallel chat [test]" ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -9337,6 +9496,8 @@ cc-parallel $VERSION: several Claude Code agents in parallel, one per git worktr
   cc-parallel update [rollback [WHY] | retry]   what the last pull was and whether it is still watched; go back to the
                                          version before it; allow a version that was taken back (docs/UPDATE.md)
   cc-parallel wake-test                  one TEST event and one run of WAKE_CMD now (the wake on lane events)
+  cc-parallel chat [test]                tell a Claude chat in the cloud when a lane finishes, stops, pauses, ends or
+                                         goes quiet (NOTIFY_CHAT; docs/CHAT.md); test: post one notice now
   cc-parallel remote-attach LANE         a remote lane's window: its tmux session on LANE_HOST_<lane> (up runs it;
                                          docs/REMOTE.md)
   cc-parallel statusbar                  each lane's status line and every open wall's look: lane, state, model, sprint, time on it,
@@ -9401,6 +9562,7 @@ case "$sub" in
   install-app) cmd_install_app "$@" ;;
   autostart) cmd_autostart "$@" ;;
   wake-test) cmd_wake_test "$@" ;;
+  chat) cmd_chat "$@" ;;
   wake-scan) is_lane "${1:-}" || die "wake-scan: usage: cc-parallel wake-scan LANE"; wake_scan "$1" ;;   # what the relay runs when a lane turns idle or waiting
   wake-batch) cmd_wake_batch "$@" ;;   # internal: started detached by wake-scan
   statusbar) cmd_statusbar "$@" ;;

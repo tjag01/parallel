@@ -69,6 +69,8 @@ jobs:
         run: bash tests/pace-smoke.sh
       - name: awake while lanes have work (stand-in systemd-inhibit and caffeinate)
         run: bash tests/awake-smoke.sh
+      - name: chat smoke test (lane events reach a Claude chat; stub claude)
+        run: bash tests/chat-smoke.sh
       - name: smoke test with BSD-style tools (a GNU-only flag fails here before it reaches a Mac)
         run: bash tests/bsd-smoke.sh
 
@@ -136,6 +138,8 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/pace-smoke.sh
       - name: awake while lanes have work (stand-in systemd-inhibit and caffeinate)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/awake-smoke.sh
+      - name: chat smoke test (lane events reach a Claude chat; stub claude)
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/chat-smoke.sh
 
   windows-wsl:
     runs-on: windows-latest

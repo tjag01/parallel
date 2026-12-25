@@ -433,7 +433,7 @@ change:
 | `WAKE_LANE_GLOBS` | empty | `NAME=glob` pairs, relative to each lane's directory, e.g. `"STOP=target/*-scratch/drafts/STOP_QUESTIONS.md"`. A match that is new or changed when the lane turns idle or waiting is a `NAME` event. A lane's `cc-parallel done` is always the event `DONE`. |
 | `WAKE_GLOBAL_GLOBS` | empty | `NAME=glob` pairs with absolute globs, e.g. `"REPORT=$HOME/Downloads/*_REPORT_*.md"`, checked whenever any lane turns idle or waiting. |
 | `LESSONS`, `LESSONS_REVIEW`, `LESSONS_MAX`, `LESSONS_CHARS` | `off`, `you`, `6`, `1500` | `on`: a lane may record a lesson for later tasks (`cc-parallel lesson`); once approved (`cc-parallel lessons approve`; `supervisor` lets a wake run approve, `off` skips review) each launch's kickoff gets the matching ones, at most `LESSONS_MAX` and `LESSONS_CHARS`. A new one is a quiet `LESSON` wake event. See [docs/LESSONS.md](docs/LESSONS.md). |
-| `WAKE_QUIET_NAMES` | `PAUSED LESSON` | Event names that go into the next batch but never start one on their own. |
+| `WAKE_QUIET_NAMES` | `LESSON` | Event names that go into the next batch but never start one on their own. |
 | `WAKE_TRUSTED_QUIET` | empty | Event names (e.g. `DONE REPORT`) that are quiet only for a trusted lane: one whose last `TRUST_STREAK` tasks ran done with no stop. Fewer check-ins for lanes that keep landing. See [docs/RELAY.md](docs/RELAY.md). |
 | `TRUST_STREAK` | `3` | Tasks in a row that must run done (no stop) before a lane is trusted. |
 | `TRUST_MAX_QUIET` | `14400` | Seconds a trusted lane's quiet event waits before it starts a wake on its own. |
