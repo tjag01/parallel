@@ -191,6 +191,19 @@ lane busy it may free too little. Two things then happen before the disk is full
   sessions go on. When there is room again they start by themselves. Keep it well under `GC_MIN_FREE_GB`, so that
   cleanup and the warning come first (`doctor` warns when it is not).
 
+**What cleanup never removes**, however broad `GC_GLOBS` is: a directory that holds, at any depth, a `.git` (a nested
+repository, a submodule or a worktree), a `.env` or `.env.*` file, or a file that git tracks. `gc` keeps the whole
+directory and says why (`gc: keep <dir> (it holds a git repository: clone/.git)`), also with `--dry-run`, and it keeps
+it when find or git cannot tell. Tools leave such names in real caches too, so these do not count:
+
+- `.env.example`, `.env.sample` and `.env.template`;
+- env files inside a package in `node_modules` (one directly in `node_modules` does count, and so does any `.git`);
+- anything in cargo's `build/<crate>-<hash>/out`, which only build scripts write.
+
+Other tools that clone into their build folder (CMake's `_deps`, for one) keep it from being collected: name the folders
+beside the clone in `GC_GLOBS`, or delete it yourself. A `.cc-parallel-gc.*` folder that `gc` keeps is what an earlier
+version began to delete: take what you need from it, then remove it.
+
 Without `GC_GLOBS`, the warning uses `HOLD_MIN_FREE_GB` as its limit; with neither set, the disk is not watched. The
 sizes are of whole lane directories, read by `du` in the background, and refreshed hourly while the disk is low. The
 disk is the one the first lane is on; lanes on other hosts are not counted.

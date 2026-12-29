@@ -12,7 +12,8 @@ the loop:
   with `MERGE_TEST`, and only then fast-forwarded in. A conflict or a failing test goes back to the lane.
 
 Both are off by default. Neither touches a lane's worktree or branch: the review only reads, and the queue works in
-`$STATE_DIR/merge/work`.
+`$STATE_DIR/merge/work`. When that folder is missing or broken the queue makes it again; no other worktree's entry in the
+repository is touched, so a lane whose disk is away for a while is not forgotten.
 
 ```bash
 # ~/.config/cc-parallel/config

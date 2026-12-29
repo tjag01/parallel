@@ -2325,7 +2325,10 @@ tree_prepare() { # REPO DIR BRANCH [BASE]: a worktree at DIR on BRANCH, at the b
     [ -z "$x" ] || cgit -C "$r" merge-base --is-ancestor "$x" "$b" 2>/dev/null \
       || git -C "$r" update-ref "refs/cc-parallel/parked/${br##*/}-${x:0:12}" "$x" || { echo "could not keep a ref to ${x:0:12}"; return 1; }
   done
-  if [ -e "$d" ]; then why="$(git -C "$d" checkout -q --no-track -B "$br" "$b" 2>&1)" && return 0
+  if [ -e "$d" ]; then   # git status does not list an ignored file (.env), and a plain checkout writes over it when the base tracks that path
+    why="$(git -C "$d" checkout -q --no-overwrite-ignore --no-track -B "$br" "$b" 2>&1)" && return 0
+    x="$(awk '/^\t/ { if (n++ < 5) printf "%s%s", (n > 1 ? ", " : ""), substr($0, 2) } END { if (n > 5) printf " and %d more", n - 5 }' <<<"$why")"
+    [ -z "$x" ] || { echo "$d: moving it to $b would overwrite or remove file(s) git does not track: $x"; return 1; }
   else mkdir -p "$(dirname -- "$d")"; why="$(git -C "$r" worktree add --no-track -B "$br" "$d" "$b" 2>&1)" && return 0; fi
   echo "git: $(tail -n 1 <<<"$why")"; return 1
 }
@@ -6897,9 +6900,12 @@ merge_batch() { # up to MERGE_BATCH branches from the head of the queue, stacked
     tsha="$(cgit -C "$REPO" rev-parse -q --verify "FETCH_HEAD^{commit}" 2>/dev/null)"
   else tsha="$(cgit -C "$REPO" rev-parse -q --verify "refs/heads/$t^{commit}" 2>/dev/null)"; fi
   [ -n "$tsha" ] || { merge_result "$e" failed - "target $t does not resolve" "$lg"; return 0; }
-  if ! git -C "$w" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-    rm -rf -- "${MERGE:?}/work"; git -C "$REPO" worktree prune 2>/dev/null
-    git -C "$REPO" worktree add -q --detach "$w" "$tsha" >>"$lg" 2>&1 || { merge_say "cannot make the merge worktree $w (see $lg)"; return 2; }
+  # Its own .git, of this repository: without one, git would work in whatever repository lies around $w. Never git worktree
+  # prune: that forgets every lane whose directory is away just now, and its commits. add -f -f replaces the entry of this
+  # path alone, also one that a killed add left locked.
+  if ! { [ -e "$w/.git" ] && [ "$(git_common "$w")" = "$(git_common "$REPO")" ] && git -C "$w" rev-parse -q --verify HEAD >/dev/null 2>&1; }; then
+    rm -rf -- "${MERGE:?}/work"
+    git -C "$REPO" worktree add -q -f -f --detach "$w" "$tsha" >>"$lg" 2>&1 || { merge_say "cannot make the merge worktree $w (see $lg)"; return 2; }
   fi
 
   tip="$tsha"
@@ -8857,8 +8863,9 @@ cmd_wake_test() { # one TEST event and one batch now, in the foreground
 # status/<lane>.code appears nowhere in the path), whose lane is not working, that no file anywhere inside was changed
 # in for GC_MIN_AGE_MIN minutes, and that no process holds (a working directory, an open file, a running program or a
 # mapped library inside it). Everything else is left, and when gc cannot tell whether a process holds a cache it keeps
-# it. A cache is renamed away before it is removed, so a build started meanwhile begins afresh beside it instead of
-# losing files mid-run. Each removal is logged with its size. --dry-run lists, removes nothing.
+# it. Nor does a directory go that may hold work, however broad the glob (gc_precious). A cache is renamed away before it
+# is removed, so a build started meanwhile begins afresh beside it instead of losing files mid-run. Each removal is
+# logged with its size. --dry-run lists, removes nothing.
 # (0.2.46: lane J's 111 GB target/debug went while its tests ran from it; the old check read only two levels of
 # mtimes, and a test run reads its binaries without changing a file.)
 # ---------------------------------------------------------------------------------------------------------------
@@ -8893,10 +8900,28 @@ gc_held() { # DIR -> 0 (and why on stdout) when a process holds something under 
   fi
   printf 'cannot tell whether a process uses it (no /proc, no lsof)'; return 0
 }
+gc_precious() { # DIR [WAS]: 0 (and why on stdout) when DIR may hold work: a .git, an env file, a file git tracks, or when
+  # that cannot be told. WAS: its path before gc renamed it away. Stops at the first hit.
+  # Not counted, or a build cache would never go: .env.example, .env.sample and .env.template; env files that came inside a
+  # package in node_modules; and what is in cargo's build/<crate>-<16 hex digits>/out, which only build scripts write (some
+  # clone a repository there). [/.] because a renamed DIR is called .cc-parallel-gc.<pid>.<name>.
+  local at="${2:-$1}" hit p h='[0-9a-f][0-9a-f][0-9a-f][0-9a-f]'; h="$h$h$h$h"
+  hit="$(cd -- "${1%/*}" && LC_ALL=C find "./${1##*/}" \( -name .git -o \( -name .env -o -name '.env.*' \) ! -type d \
+         ! -name .env.example ! -name .env.sample ! -name .env.template ! -path '*[/.]node_modules/*/.env*' \) \
+         ! -path "*[/.]build/*[-/]$h/out/*" -print -quit 2>/dev/null)" || { printf 'cannot tell whether it holds work: not all of it can be read'; return 0; }
+  if [ -n "$hit" ]; then
+    hit="${hit#./}"; p="a git repository"; [ "${hit##*/}" = .git ] || p="an env file"
+    [ "$hit" = "${1##*/}" ] || hit="${hit#*/}"; printf 'it holds %s: %s' "$p" "${hit//[[:cntrl:]]/?}"; return 0
+  fi
+  p="${at%/*}"; while [ ! -e "$p/.git" ] && [ ! -L "$p/.git" ]; do [ -n "$p" ] || return 1; p="${p%/*}"; done   # in no repository
+  hit="$(cd -- "${at%/*}" && cgit --literal-pathspecs ls-files -- "${at##*/}" 2>/dev/null)" || { printf 'cannot tell whether git tracks files in it: git fails there'; return 0; }
+  [ -n "$hit" ] || return 1
+  hit="${hit%%$'\n'*}"; printf 'git tracks files in it: %s' "${hit#"${at##*/}"/}"
+}
 cmd_gc() {
   local dry=0; [ "${1:-}" = --dry-run ] && dry=1
   [ -n "$GC_GLOBS" ] || { echo "gc: GC_GLOBS is empty; nothing is collected (set it in $CONF)"; return 0; }
-  local l d g p real code sz why gone n=0 freed=0 parked="" x
+  local l d g p real code sz why gone n=0 freed=0 parked="" x left=$'\n'
   while read -r l _ x d; do
     [ "$x" = - ] && ! is_lane "$l" && { parked="$parked $l"; printf -v "LANE_DIR_$l" '%s' "$d"; printf -v "LANE_HOST_$l" '%s' ""; }
   done < <(cat "$SCALE_D/parked" 2>/dev/null)
@@ -8911,24 +8936,29 @@ cmd_gc() {
         real="$(abs_dir "$p")" || continue
         case "$real" in "$d"/*) ;; *) echo "gc: skip $p (outside lane $l)"; continue ;; esac
         [ "$real" = "$d/target" ] && { echo "gc: skip $p (the lane's own target)"; continue; }
-        if [ "$dry" = 0 ]; then   # a cache an earlier gc renamed away but could not finish removing (relay restarted mid-rm)
-          for gone in "$(dirname -- "$real")"/.cc-parallel-gc.*; do
-            [ -d "$gone" ] && [ ! -L "$gone" ] || continue
-            rm -rf -- "$gone" && echo "gc: finished removing $gone (left by an earlier gc)"
-          done
-        fi
+        for gone in "$(dirname -- "$real")"/.cc-parallel-gc.*; do   # a cache an earlier gc renamed away but could not finish removing (relay restarted mid-rm)
+          [ -d "$gone" ] && [ ! -L "$gone" ] && [[ $left != *$'\n'"$gone"$'\n'* ]] || continue
+          x="${gone##*/.cc-parallel-gc.}"   # an older gc took directories that hold work too
+          if why="$(gc_precious "$gone" "${gone%/*}/${x#*.}")"; then echo "gc: keep $gone (left by an earlier gc; $why)"; left+="$gone"$'\n'; continue; fi
+          [ "$dry" = 1 ] || { rm -rf -- "$gone" && echo "gc: finished removing $gone (left by an earlier gc)"; }
+        done
         if [ -n "$code" ] && is_task_path "${real#"$d"/}" "$code"; then echo "gc: keep $p (lane $l's current task $code)"; continue; fi
         if why="$(gc_lane_busy "$l")"; then echo "gc: keep $p (lane $l is $why)"; continue; fi
         # Any file at any depth: a build writes deep (target/debug/deps, incremental/...), not at the top.
         if [ -n "$(find "$real" -mmin "-$GC_MIN_AGE_MIN" -print -quit 2>/dev/null)" ]; then echo "gc: keep $p (used in the last $GC_MIN_AGE_MIN min)"; continue; fi
         if why="$(gc_held "$real")"; then echo "gc: keep $p (in use: $why)"; continue; fi
+        if why="$(gc_precious "$real")"; then echo "gc: keep $p ($why)"; continue; fi
         sz="$(du -sk -- "$real" 2>/dev/null | cut -f1)"; sz="${sz:-0}"
         if [ "$dry" = 1 ]; then echo "gc: would remove $p ($((sz / 1048576)) GB)"; n=$((n + 1)); freed=$((freed + sz)); continue; fi
         # du can take a while on a big cache: look again, then rename it away in one step before the slow rm.
         if why="$(gc_lane_busy "$l")"; then echo "gc: keep $p (lane $l is $why)"; continue; fi
         if why="$(gc_held "$real")"; then echo "gc: keep $p (in use: $why)"; continue; fi
-        gone="$(dirname -- "$real")/.cc-parallel-gc.$$.$(basename -- "$real")"
+        x="$$"; while gone="$(dirname -- "$real")/.cc-parallel-gc.$x.$(basename -- "$real")"; [ -e "$gone" ]; do x="$x-"; done   # one that was kept: mv would put this inside it
         mv -- "$real" "$gone" 2>/dev/null || { echo "gc: keep $p (could not rename it away)"; continue; }
+        if why="$(gc_precious "$gone" "$real")"; then   # again, now that nothing reaches it by its name: back it goes
+          if [ ! -e "$real" ] && mv -- "$gone" "$real" 2>/dev/null; then echo "gc: keep $p ($why)"; else echo "gc: keep $gone (could not rename it back to $p; $why)"; fi
+          continue
+        fi
         if rm -rf -- "$gone"; then echo "gc: removed $p ($((sz / 1048576)) GB)"; n=$((n + 1)); freed=$((freed + sz))
         else echo "gc: could not remove all of $gone"; fi
       done
