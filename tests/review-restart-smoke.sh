@@ -140,7 +140,7 @@ check "... and the gate opens" wait_for '[ ! -e "$ST/G.gate" ]' 8
 part3() {
 # 5. Work that cannot be taken in comes to an end too.
 echo later >"$(D F)/F2.txt"; G -C "$(D F)" add -A; G -C "$(D F)" commit -q -m F2; s="$(G -C "$(D F)" rev-parse --short=12 HEAD)"; : >"$RV/F-$s"   # no directory can be made there
-"$CCP" "done" F2 --lane F >/dev/null
+sleep 1; "$CCP" "done" F2 --lane F >/dev/null
 check "work that cannot be taken in is given up after five tries, and says so" wait_for "[ \"\$(logged 'REVIEW F: F2 could not be taken in, 5 tries')\" = 1 ]"
 sleep 2; check "... once, with the gate open" bash -c "[ \"\$(grep -c 'F2 could not be taken in' '$LOG')\" = 1 ] && [ ! -e '$ST/F.gate' ]"
 
