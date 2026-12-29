@@ -4,9 +4,9 @@
 set -uo pipefail
 ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
 CCP="$ROOT/bin/cc-parallel"
-WORK="$(cd -P -- "$(mktemp -d "${TMPDIR:-/tmp}/ccp-smoke.XXXXXX")" && pwd)"  # physical: macOS TMPDIR is /var/..., a link to /private/var/..., and cc-parallel resolves its own path
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ccp-smoke.XXXXXX")" && WORK="$(cd -P -- "$WORK" && pwd)" && [ -n "$WORK" ] || { echo "no scratch directory" >&2; exit 1; }  # physical: macOS TMPDIR is /var/..., a link to /private/var/..., and cc-parallel resolves its own path
 T="${TMPDIR:-/tmp}"; [ "${#T}" -le 50 ] || T=/tmp   # a socket path is capped at ~100 bytes: a long TMPDIR (macOS's) uses /tmp
-TMUX_TMPDIR="$(mktemp -d "${T%/}/ccpt.XXXX")"
+TMUX_TMPDIR="$(mktemp -d "${T%/}/ccpt.XXXX")" || { echo "no directory for the test's own tmux server" >&2; exit 1; }
 export HOME="$WORK/home" TMUX_TMPDIR
 # 
 export XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"

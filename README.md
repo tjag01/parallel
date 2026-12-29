@@ -498,6 +498,15 @@ uninstall. It also drives `cc-parallel init` with typed answers and runs its dem
 that `install.sh`'s pin matches `bin/cc-parallel` while their versions agree.
 
 ```
+bash tests/delivery-smoke.sh
+```
+
+This stops the relay at the worst moments (between typing a line and filing it, before its Enter, while the shared queue
+gives a task out) and checks that each note and launch arrives once. It also checks that nothing is typed into a lane that
+shows a permission prompt. `bash tests/guard-smoke.sh` checks that every test script stops when it cannot make its scratch
+directory, because one that went on would stop the default tmux server.
+
+```
 bash tests/review-merge-smoke.sh
 ```
 
