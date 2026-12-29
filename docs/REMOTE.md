@@ -87,6 +87,7 @@ hand, or by `cc-parallel launch` or `restore` run by hand, has no name.
   pushed commits and copied-back report.
 - The "replace a resumed session nobody used" rule (0.2.21) applies to local lanes only.
 - The conflict radar compares local lanes only.
+- Old plugins and skills are not checked for remote lanes ([PLUGINS.md](PLUGINS.md)).
 - A remote lane runs Claude Code only (no `AGENT_<lane>` adapters there yet).
 - The machine-pressure holds (RAM, load, temperature) read this machine, and hold launches on this machine's lanes only.
 - To have lanes added on other machines as work and memory allow, see [CAPACITY.md](CAPACITY.md).
