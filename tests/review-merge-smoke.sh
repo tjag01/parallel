@@ -74,7 +74,7 @@ check "the gate now waits for the landing" grep -q '^merge ' "$ST/B.gate"
 tick; check "the queue lands it on main (checked out in lane A, clean, not working)" wait_for 'on_main b.txt "from b"'
 check "the landing is logged as tested" wait_for 'grep -q "MERGE B: T1 .* landed: on main, tests passed" "$LOG"'
 check "the gate is released once it landed" wait_for '[ ! -f "$ST/B.gate" ]'
-check "the queue is empty" test ! -s "$S/merge/queue"
+check "the queue is empty" wait_for "[ ! -s '$S/merge/queue' ]"   # the entry goes last: a runner killed before that is done again
 
 # 3. Changes: lane C's review asks for changes, which go back to C; its fix is reviewed again (round 2) and lands,
 # rebased onto the main that now has B's work.

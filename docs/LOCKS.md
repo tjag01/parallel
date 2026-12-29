@@ -3,15 +3,18 @@
 ## Locks (`LOCKS`)
 
 Some steps must not run in two lanes at once: landing a commit that rewrites generated files every lane touches, a
-deploy, a migration. The simplest lock is a directory, because `mkdir` either makes it or fails, atomically:
+deploy, a migration. The simplest lock is a directory, because only one process can make it:
 
 ```bash
 L=~/locks/build.lock
-until mkdir "$L" 2>/dev/null; do sleep 60; done      # take it
+until [ -n "$(mkdir -v "$L" 2>/dev/null)" ]; do sleep 60; done      # take it
 echo "lane $CC_PARALLEL_LANE, $SPRINT, step 3, $(date -u +%FT%TZ)" > "$L/owner"
 # … the locked step …
 mv "$L" "$L.released-$CC_PARALLEL_LANE-$(date -u +%Y%m%dT%H%M%SZ)"   # release: a rename, so nothing is deleted
 ```
+
+Take the lock by what `mkdir -v` prints, as above, not by its exit status (`until mkdir "$L"`). On Ubuntu 25.10 and 26.04
+`mkdir` can exit 0 for two processes that ask at the same moment; only the one that made the directory prints a line.
 
 Tell Parallel about it and it watches the lock for you:
 
