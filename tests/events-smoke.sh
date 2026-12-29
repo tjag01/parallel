@@ -9,7 +9,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/ccp-ev.XXXXXX")" && WORK="$(cd -P -- "$WORK" 
 T="${TMPDIR:-/tmp}"; [ "${#T}" -le 50 ] || T=/tmp
 TMUX_TMPDIR="$(mktemp -d "${T%/}/ccpev.XXXX")" || { echo "no directory for the test's own tmux server" >&2; exit 1; } && [ -n "$TMUX_TMPDIR" ] || { echo "no directory for the test's own tmux server"; exit 1; }
 export HOME="$WORK/home" TMUX_TMPDIR XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"
-mkdir -p "$HOME/Downloads" "$WORK/bin"
+mkdir -p "$HOME/Downloads" "$WORK/bin"; export PATH="$WORK/bin:$PATH"
 unset TMUX
 pass=0; fail=0
 ok() { echo "ok   $*"; pass=$((pass + 1)); }
@@ -117,12 +117,22 @@ go_on; check "what came meanwhile runs when it has ended" wait_for '[ "$(ran b/q
 quiet; check "and its own events do not, since it finished" [ "$(ran repo/qk6)" = 1 ]
 held_run A qkt; kill "$(batch_pid)"; sleep 0.3; go_on; polls 2; quiet
 check "nor do those of a run that finishes after its batch was told to stop" [ "$(ran repo/qkt)" = 1 ]
+# timeout(1) of newer systems (coreutils on Ubuntu 26.04) takes its command with it when it is killed. Elsewhere, and on
+# macOS, the command lives on, so a stand-in shows that case everywhere.
+cat >"$WORK/bin/timeout" <<'STUB'
+#!/bin/sh
+[ "$1" = -k ] && shift 2
+t="$1"; shift; "$@" & p=$!
+( while [ "$t" -gt 0 ] && kill -0 $p 2>/dev/null; do sleep 1; t=$((t - 1)); done; [ "$t" -gt 0 ] || kill $p 2>/dev/null ) &
+wait $p
+STUB
+chmod +x "$WORK/bin/timeout"
 held_run A qk7; tree "$(batch_pid)" | grep -vx "$(cat "$K/pid")" | crash; mkdir "$K/on"; stop B qk7; "$CCP" wake-scan B; polls 2
 check "nor does a run whose every parent was killed" [ "$(runs)" = $((r0 + 1)) ]
 go_on; check "nobody saw how that one ended, so it is tried again" wait_for '[ "$(ran repo/qk7)" = 2 ]' 40
 quiet; held_run A qk12; tree "$(batch_pid)" | grep -vx "$(cat "$K/pid")" | crash; P="$(cat "$K/pid")"; touch -t 202001010000 "$W"/runs/*.run; polls 2
 check "one that is long past WAKE_TIMEOUT, with nobody left to stop it, is stopped and not repeated" bash -c "case \"\$(ps -o stat= -p $P)\" in ''|Z*) ;; *) false ;; esac && [ ! -e '$W/run' ] && [ $(ran repo/qk12) = 1 ]"
-go_on; quiet; echo alone >"$K/end"; stop A qk8; "$CCP" wake-scan A; wait_for '[ "$(ran repo/qk8)" -ge 1 ]'; polls 2; quiet
+rm -f -- "${WORK:?}/bin/timeout"; go_on; quiet; echo alone >"$K/end"; stop A qk8; "$CCP" wake-scan A; wait_for '[ "$(ran repo/qk8)" -ge 1 ]'; polls 2; quiet
 check "a run that finished as its batch was killed is not repeated" [ "$(ran repo/qk8)" = 1 ]
 rm -f "${K:?}/end"; echo WAKE_TIMEOUT=2 >>"$C"; held_run A qk9; kill -9 "$(batch_pid)"; wait_for "! kill -0 $(cat "$K/pid") 2>/dev/null"; rmdir "$K/on"; go_on; polls 2; quiet
 check "nor one that WAKE_TIMEOUT stopped after its batch was killed" [ "$(ran repo/qk9)" = 1 ]
