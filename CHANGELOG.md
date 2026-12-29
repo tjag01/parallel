@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.71 (29 Dec 2026)
+## 0.2.69 (29 Dec 2026)
 
 Parallel's locks hold on Ubuntu 25.10 and 26.04. No new setting.
 
