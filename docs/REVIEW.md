@@ -73,6 +73,17 @@ tried again once, as a round, after `REVIEW_RETRY_WAIT` (60) seconds; `REVIEW_RE
 waits meanwhile. If it fails again, that is a `review-error` event and the gate opens: without hand-over the work goes on
 unreviewed, with it the work stays unpushed. `cc-parallel review B` runs a failed review again.
 
+**When the relay or the machine stops.** A done the relay was taking in when it was killed is taken in again by the next
+relay: one review, or one place in the queue, for the commit the lane stood at then. After five tries that fail or are cut
+off, `relay.log` says it was given up and the gate opens. A round runs on without the relay, so a restart never disturbs
+it. When a round's own runner is gone (`kill -9`, a reboot), the relay sees it within a few polls:
+
+- the round had written its verdict: it is used; the round itself still runs: it is left to finish;
+- otherwise the review goes back in line, with a line in `relay.log` (`runner was stopped before the review was
+  done; back in line`), at most twice. After that it counts as a review that could not run, as above, so a round that takes the
+  machine down each time cannot go on for ever;
+- a review you started by hand is not run again unasked: it ends as an error, and `cc-parallel review B` repeats it.
+
 On "changes", with `REVIEW_SEND_BACK=on` (the default), the findings go into `PROMPT_DIR/<code>_REVIEW_<round>.md` and
 the relay types "read it and follow it" into the author lane, as `cc-parallel send` would. That happens only while the
 lane is still on that task and only for the first `REVIEW_MAX_ROUNDS - 1` rounds (3 rounds in all by default); after
