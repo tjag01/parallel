@@ -452,13 +452,13 @@ After `Sprint`, `Task`, `Grounding` or `Ground` it is the next word, when that h
 Parallel collects nothing about you. It has no tracking, no usage reports and no account, and it sends nothing to its
 author.
 
-**What stays on your computer:** Parallel's settings, your task files, its logs, and its counts of tokens and cost.
+**What Parallel keeps, on your own computer:** its settings, your task files, its logs, and its counts of tokens and cost.
 
 **What leaves it:**
 
-- **Claude Code** sends your prompts, and the code it reads, to Anthropic under your own account, as it does without
-  Parallel. [Anthropic's page on data use](https://code.claude.com/docs/en/data-usage) says what else it sends. A lane
-  that runs Codex or Gemini sends to that company instead.
+- **Claude Code** sends your prompts, and the files it reads (your code and task files), to Anthropic under your own
+  account, as it does without Parallel. [Anthropic's page on data use](https://code.claude.com/docs/en/data-usage) says
+  what else it sends. A lane that runs Codex or Gemini sends to OpenAI or Google instead.
 - **GitHub** sees your download when you install or update, like any other. It shows the author totals of visits and
   clones, not who made them.
 - **Lanes** are ordinary coding agent sessions, so they can use the internet or push code when a task calls for it.
