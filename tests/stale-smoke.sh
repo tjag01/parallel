@@ -91,6 +91,9 @@ quit A; start A; look
 check "a lane launched again is not named" has "lanes B, C: plugin demo changed"
 quit B; start B restore; look
 check "a lane resumed is not named" has "lane C: plugin demo changed"
+rm -f -- "${ST:?}"/*.stale; tmux new-window -d -t parallel -n relay "$CCP relay"
+check "a running relay marks the bar by itself" wait_for 'grep -q "old plugin" <<<"$("$CCP" bar C)"' 80
+tmux kill-window -t =parallel:relay; sleep 1
 sleep 1; printf '{"type":"user","message":{"content":"Reloaded: 1 plugin"},"timestamp":"%s"}\n' "$(iso 0)" >>"$HOME/t-C.jsonl"; look
 check "words about a reload are not a reload" has "lane C: plugin demo changed"
 printf '{"type":"system","subtype":"local_command","content":"<local-command-stdout>Reloaded: 2 plugins</local-command-stdout>","timestamp":"%s"}\n' "$(iso 0)" >>"$HOME/t-C.jsonl"
@@ -109,7 +112,12 @@ check "all of it put back: no line" quiet
 
 skill "$WORK/own/plugins/mine/skills/s" two; look
 check "a plugin loaded from your own folder: its files count, whatever its version" has "plugin mine changed since the start (its files; the version is the same)"
-skill "$WORK/own/plugins/mine/skills/s" one
+skill "$WORK/own/plugins/mine/skills/s" one; mkdir -p "$WORK/own/plugins/mine/logs"; echo x >"$WORK/own/plugins/mine/logs/a"; echo x >"$WORK/own/plugins/mine/run.log"
+check "what a plugin logs in its own folder is no change" quiet
+mkfifo "$WORK/own/plugins/mine/pipe" "$CL/skills/synced/acct/notes/pipe"; ln -s /dev/zero "$WORK/own/plugins/mine/zero"
+# shellcheck disable=SC2034  # read in the check
+a="$(date +%s)"
+check "a named pipe or a device among the files: no line, and no wait" eval 'quiet && [ $(($(date +%s) - a)) -lt 12 ]'
 
 skill "$CL/skills/synced/acct/notes" two
 check "a claude.ai skill that lands as the lane starts is its own sync: no line" quiet

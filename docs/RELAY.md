@@ -194,7 +194,7 @@ lane busy it may free too little. Two things then happen before the disk is full
   cleanup and the warning come first (`doctor` warns when it is not).
 
 **What cleanup never removes**, however broad `GC_GLOBS` is: a directory that holds, at any depth, a `.git` (a nested
-repository, a submodule or a worktree), a `.env` or `.env.*` file, or a file that git tracks. `gc` keeps the whole
+repository, a submodule or a worktree) or a folder named `*.git` (a bare one), a `.env` or `.env.*` file, or a file that git tracks. `gc` keeps the whole
 directory and says why (`gc: keep <dir> (it holds a git repository: clone/.git)`), also with `--dry-run`, and it keeps
 it when find or git cannot tell. Tools leave such names in real caches too, so these do not count:
 

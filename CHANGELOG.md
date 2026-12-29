@@ -11,7 +11,8 @@ plugin or skill is named. One new setting: `STALE_CHECK` (on).
   git tracks in it. It says why. Real caches (`target/`, `node_modules`) still go.
 - **The merge queue touches only its own worktree.** It made git forget a lane whose folder was away at that moment. With its
   own folder broken, inside another repository, it could reset that repository.
-- **Landed work no longer replaces a file git ignores** (a `.env`) in your checkout. It waits and the log names the file.
+- **Landed work no longer replaces a file git ignores** (a `.env`) in your checkout. The queue waits and
+  `cc-parallel status` names the file.
 - **Reusing a parked lane** is refused when that would overwrite such a file; the next free lane is used.
 - **A line for a lane on another machine arrives once,** also when only ssh's answer was lost: the relay asks that machine
   whether the line went in. An `/exit` that never got there is typed again instead of holding the launch for good.

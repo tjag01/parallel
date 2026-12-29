@@ -63,7 +63,7 @@ mkdir -p "$L/b/target/debug/deps" "$L/b/target/debug/$O/src/.git" "$L/b/node_mod
 echo o >"$L/b/target/debug/deps/o"; echo x >"$L/b/target/debug/$O/.env"; : >"$L/b/target/debug/$O/src/.git/HEAD"
 echo x >"$L/b/node_modules/pkg/.env"; echo x >"$L/b/node_modules/pkg/.env.local"; for x in example sample template; do echo x >"$L/b/cache/.env.$x"; done
 git init -q -b main "$L/b/target/spike/clone"; git -C "$L/b/target/spike/clone" commit -q --allow-empty -m unpushed
-mkdir -p "$L/b/target/sub/a b"; echo "gitdir: elsewhere" >"$L/b/target/sub/a b/.git"
+git init -q --bare "$L/b/target/bare/keep.git"; mkdir -p "$L/b/target/sub/a b"; echo "gitdir: elsewhere" >"$L/b/target/sub/a b/.git"
 mkdir -p "$L/b/target/conf/deep/er" "$L/b/build/app"; echo KEY=1 >"$L/b/target/conf/deep/er/.env"; echo KEY=1 >"$L/b/build/app/.env.local"
 mkdir -p "$L/c/src/gen" "$L/c/node_modules/pkg/.git"; echo x >"$L/c/src/gen/api.rs"; git -C "$L/c" add src; git -C "$L/c" commit -q -m gen
 echo x >"$L/c/src/gen/more.rs"; : >"$L/c/node_modules/pkg/.git/HEAD"
@@ -76,6 +76,7 @@ check "dry run: names a repository in it" grep -qF "gc: keep $L/b/target/spike (
 check "normal: dry run lists the real caches and removes nothing" eval 'grep -qF "would remove $L/b/target/debug" <<<"$out" && cmp -s "$WORK/before" "$WORK/after"'
 out="$("$CCP" gc)"; printf '%s\n' "$out"
 check "a repository with an unpushed commit is kept, and why" kept "$L/b/target/spike" clone/.git/HEAD "it holds a git repository: clone/.git)"
+check "a bare repository" kept "$L/b/target/bare" keep.git/HEAD "it holds a git repository: keep.git)"
 check "a .git file (submodule, worktree) too" kept "$L/b/target/sub" "a b/.git" "it holds a git repository: a b/.git)"
 check "a .env deep inside" kept "$L/b/target/conf" deep/er/.env "it holds an env file: deep/er/.env)"
 check "a .env.local" kept "$L/b/build" app/.env.local "it holds an env file: app/.env.local)"
@@ -102,7 +103,7 @@ W="$S/merge/work"
 land() { # LANE CODE: the lane commits a file and the queue lands it
   local d; d="$L/$(tr '[:upper:]' '[:lower:]' <<<"$1")"
   printf '%s %s opus task -\n' "$(date +%s)" "$2" >"$ST/$1.sprint"; printf '%s.md\n' "$2" >"$ST/$1.file"; printf '# %s\n' "$2" >"$HOME/Downloads/$2.md"
-  git -C "$d" reset -q --hard main; echo "$2" >"$d/$2.txt"; git -C "$d" add "$2.txt"; [ -z "${WITH_ENV:-}" ] || { echo base >"$d/.env"; git -C "$d" add -f .env; }; git -C "$d" commit -q -m "$2"
+  git -C "$d" reset -q --hard main; echo "$2" >"$d/$2.txt"; git -C "$d" add "$2.txt"; [ -z "${WITH_LOC:-}" ] || { echo base >"$d/m.loc"; git -C "$d" add -f m.loc; }; git -C "$d" commit -q -m "$2"
   "$CCP" merge add "$1" >/dev/null; "$CCP" merge run >/dev/null 2>&1; git -C "$R" cat-file -e "main:$2.txt" 2>/dev/null
 }
 git -C "$L/f" checkout -q --detach; git -C "$L/f" commit -q --allow-empty -m "only here"; F="$(git -C "$L/f" rev-parse HEAD)"
@@ -116,10 +117,12 @@ check "the lane is back, on its commit" test "$(git -C "$L/f" rev-parse HEAD 2>/
 check "... which git still holds" eval 'git -C "$R" worktree list --porcelain | grep -c "^HEAD $F" >/dev/null'
 git -C "$R" worktree lock "$W"; rm -rf "${W:?}"; mkdir "$W"; echo junk >"$W/.git"
 check "broken, and its entry locked as a killed 'worktree add' leaves it: it still lands" land C M3
-echo MY=key >"$R/.env"; git -C "$L/c" reset -q --hard main; WITH_ENV=1 land C M4
-check "landed work that brings a file git ignored in your checkout: yours stays, and the log names it" eval 'grep -qx MY=key "$R/.env" && grep -q "MERGE .*files of yours there are in the way, move them: .env;" "$LOG"'
-rm -f "$R/.env"; "$CCP" merge run >/dev/null 2>&1
-check "... and once you moved it, the work lands" eval 'git -C "$R" cat-file -e main:M4.txt 2>/dev/null && [ -e "$R/M4.txt" ]'
+printf 'MERGE_TEST=%q\n' "echo x >>'$WORK/tested'" >>"$CONF"; echo MY=key >"$R/m.loc"; git -C "$L/c" reset -q --hard main; WITH_LOC=1 land C M5
+check "landed work that brings a file git ignored in your checkout: yours stays, and the log names it" eval 'grep -qx MY=key "$R/m.loc" && grep -q "MERGE .*files of yours .* in the way .*: m.loc" "$LOG"'
+"$CCP" merge run >/dev/null 2>&1; "$CCP" merge run >/dev/null 2>&1
+check "... the tests are not run again meanwhile, and status says what it waits for" eval '[ "$(grep -c "" "$WORK/tested")" = 1 ] && grep -q "WAITS: files of yours .*: m.loc" <<<"$("$CCP" status 2>/dev/null)"'
+rm -f "$R/m.loc"; "$CCP" merge run >/dev/null 2>&1
+check "... and once you moved it, the work lands" eval 'git -C "$R" cat-file -e main:M5.txt 2>/dev/null && [ -e "$R/M5.txt" ]'
 git init -q -b main "$S"; echo a >"$S/mine"; git -C "$S" add mine; git -C "$S" commit -q -m mine; echo b >"$S/mine"
 rm -rf "${W:?}"; mkdir "$W"
 check "half made, without a .git, inside another repository: it still lands" land C M4

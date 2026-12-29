@@ -30,7 +30,7 @@ message then reads the whole conversation again).
 A launch and a resume write `~/.local/state/cc-parallel/status/<lane>.loaded`: the names of the plugins that are on, their
 versions, and hashes. Later that is compared with what is there now. No file's text is stored, and nothing leaves the
 machine. A plugin from a marketplace that is a folder of yours loads from that folder, so there the files are compared,
-whatever the version says.
+whatever the version says. Folders named `logs`, `target` or `node_modules` and `*.log` files do not count.
 
 `STALE_CHECK="off"` in the config turns it off.
 

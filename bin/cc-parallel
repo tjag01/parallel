@@ -5029,12 +5029,16 @@ stale_on() { on_val "$STALE_CHECK" && command -v python3 >/dev/null 2>&1; }
 stale_py() { # record STATUS LANE DIR | check STATUS LANE... | scan STATUS LANE...: the last two print LANE<TAB>KIND<TAB>TEXT;
   # scan also takes what a reloaded lane has now as its new start
   python3 -I -c '
-import calendar, glob, hashlib, json, os, re, sys, time
-SKIP = {".git", "node_modules", "__pycache__", ".in_use", ".orphaned_at", ".DS_Store"}
+import builtins, calendar, glob, hashlib, json, os, re, signal, stat, sys, time
+signal.alarm(15)   # a disk that does not answer ends this, not the launch or the status that waits for it
+SKIP = {".git", "node_modules", "__pycache__", ".in_use", ".orphaned_at", ".DS_Store", "logs", "target"}
 PARTS = (".claude-plugin", ".mcp.json", "agents", "hooks", "output-styles")   # what a plugin in the skills folder loads only at a start or reload
 SYNC = 120   # a session fetches from claude.ai as it starts: a copy that lands within this time is its own
 HOW = "until you type /reload-plugins in the lane or it restarts (its next launch does that)"
 
+def open(p, mode="r", **k):   # to read: plain files only, as a named pipe or a device would never end
+    if "w" not in mode and not stat.S_ISREG(os.stat(p).st_mode): raise OSError("not a file")
+    return builtins.open(p, mode, **k)
 def load(path, missing=None):
     try:
         with open(path, encoding="utf-8") as f: d = json.load(f)
@@ -5055,14 +5059,20 @@ def files(root, parts):   # its files with size and time, or None when there are
         for at, dirs, names in ([(os.path.dirname(top), [], [os.path.basename(top)])] if os.path.isfile(top) else os.walk(top)):
             dirs[:] = sorted(d for d in dirs if d not in SKIP)
             for n in sorted(names):
-                if n in SKIP: continue
+                if n in SKIP or n.endswith(".log"): continue   # what a plugin writes itself is no change
                 p = os.path.join(at, n)
                 try: s = os.stat(p)
                 except OSError: continue
+                if not stat.S_ISREG(s.st_mode): continue
                 out.append((p, s.st_size, s.st_mtime))
             if len(out) > 2000: return None
     return None if sum(f[1] for f in out) > 20000000 else out
+DONE = {}   # one reading serves all the lanes
 def digest(root, fs):
+    k = (root, tuple(fs))
+    if k not in DONE: DONE[k] = read_all(root, fs)
+    return DONE[k]
+def read_all(root, fs):
     h = hashlib.sha256()
     for p, _, _ in fs:
         try:
@@ -6498,6 +6508,7 @@ cmd_withdraw() { # LANE|INBOX-FILE [WHY]: take a waiting launch (or relay) back 
   local line; line="$(inbox_line "$RELAY/inbox/$f")"; [[ $line =~ ^[A-Za-z0-9\ ._-]+$ ]] || line=""
   read -r file model mode _ ex <<<"$line"
   [ -e "$RELAY/inbox/.exit-sent-$f" ] && note="lane $l was already told to exit for it: that session ends, and nothing follows it"
+  is_remote "$l" && [ -e "$RELAY/inbox/.typing-$f" ] && note="it may have reached lane $l all the same: $(lane_host "$l") has not said. Look there before you queue it again"
   mv -n -- "$RELAY/inbox/$f" "$RELAY/withdrawn/$f" 2>/dev/null; [ ! -e "$RELAY/inbox/$f" ] || die "withdraw: could not move $f to $RELAY/withdrawn"
   blog "WITHDRAW $f: taken back by hand${file:+, $file}${why:+: $why}"
   markers_away "$f" "was withdrawn" withdrawn
@@ -7103,9 +7114,18 @@ merge_busy() { # TARGET -> 0, with BUSY_WHY, while it is checked out somewhere i
   [ -n "$(cgit -C "$HOLDER" status --porcelain --untracked-files=no 2>/dev/null)" ] || [ "$st" = working ] || [ "$st" = starting ] || return 1
   BUSY_WHY="$1 is checked out in $HOLDER${hl:+ (lane $hl, ${st:-?})} with work going on; the queue lands once it is clean and not working"
 }
+merge_blocked() { # TARGET SHA: 0, with BUSY_WHY, while the last landing on SHA was refused for files of yours, and one is still there
+  local at="" shas="" f any="" names=""; BUSY_WHY=""
+  [ -f "$MERGE/.blocked" ] && [ "$MERGE_LAND" != push ] || return 1
+  HOLDER="$(merge_holder "$1")"
+  { read -r at; read -r shas; while IFS= read -r f; do names="$names${names:+, }$f"; [ -n "$HOLDER" ] && [ -e "$HOLDER/$f" ] && any=1; done; } <"$MERGE/.blocked"
+  [ "$at" = "$2" ] && [ -n "$any" ] || return 1
+  for f in $shas; do merge_queued "$f" || return 1; done
+  BUSY_WHY="files of yours in $HOLDER are in the way of the landing; move them and it goes on: $names"
+}
 merge_land() { # TARGET OLD NEW LOG ENTRY...: move the target from OLD to NEW, which holds the entries
   # 0: landed; 1: given up on an entry whose push keeps failing; 2: nothing moved, try again later
-  local t="$1" old="$2" to="$3" lg="$4" e l sha code tries gave=2; shift 4
+  local t="$1" old="$2" to="$3" lg="$4" e l sha code tries gave=2 x; shift 4
   for e in "$@"; do   # taken off the queue (merge remove) while the tests ran
     read -r _ l sha code _ <<<"$e"
     merge_queued "$sha" || { merge_say "$l: $code ${sha:0:8} left the queue while it was tested; the rest is tried again without it"; return 2; }
@@ -7130,8 +7150,12 @@ merge_land() { # TARGET OLD NEW LOG ENTRY...: move the target from OLD to NEW, w
   else
     # git would replace a file it ignores (a .env) without a word. What it says is in the runner's language, but it puts a tab before each name.
     e="$(git -C "$HOLDER" merge -q --ff-only --no-overwrite-ignore "$to" 2>&1)" && { echo "$e" >>"$lg"; return 0; }
-    echo "$e" >>"$lg"; e="$(sed -n $'s/^\t//p' <<<"$e" | head -n 5 | tr '\n' ' ')"
-    merge_say "$t in $HOLDER did not fast-forward to ${to:0:8}${e:+; files of yours there are in the way, move them: ${e% }}; tried again"; return 2
+    echo "$e" >>"$lg"; e="$(sed -n $'s/^\t//p' <<<"$e" | head -n 5)"
+    if [ -n "$e" ]; then   # nothing changes until they are moved: note it, so the tests are not run again before that
+      { printf '%s\n' "$old"; for x in "$@"; do read -r _ _ sha _ <<<"$x"; printf '%s ' "$sha"; done; printf '\n%s\n' "$e"; } >"$MERGE/.blocked"
+      merge_blocked "$t" "$old" && { merge_say "$BUSY_WHY"; return 2; }
+    fi
+    merge_say "$t in $HOLDER did not fast-forward to ${to:0:8} (see $lg); tried again"; return 2
   fi
 }
 merge_batch() { # up to MERGE_BATCH branches from the head of the queue, stacked in order on the target, tested once, landed
@@ -7152,6 +7176,8 @@ merge_batch() { # up to MERGE_BATCH branches from the head of the queue, stacked
     tsha="$(cgit -C "$REPO" rev-parse -q --verify "FETCH_HEAD^{commit}" 2>/dev/null)"
   else tsha="$(cgit -C "$REPO" rev-parse -q --verify "refs/heads/$t^{commit}" 2>/dev/null)"; fi
   [ -n "$tsha" ] || { merge_result "$e" failed - "target $t does not resolve" "$lg"; return 0; }
+  merge_blocked "$t" "$tsha" && { merge_say "$BUSY_WHY"; return 2; }
+  rm -f -- "${MERGE:?}/.blocked"
   # Its own .git, of this repository: without one, git would work in whatever repository lies around $w. Never git worktree
   # prune: that forgets every lane whose directory is away just now, and its commits. add -f -f replaces the entry of this
   # path alone, also one that a killed add left locked.
@@ -7329,12 +7355,13 @@ review_status() { # status's review line (read-only)
 }
 merge_status() { # status's merge queue line (read-only)
   merge_on || return 0
-  local n=0 w="" e l s c o last
+  local n=0 w="" e l s c o last t
   [ -f "$MERGE/queue" ] && while read -r e l s c _; do [ -n "$s" ] || continue; n=$((n + 1)); w="$w, $l $c"; done <"$MERGE/queue"
   last="$([ -f "$MERGE/log" ] && grep -v ' push-fail ' "$MERGE/log" | tail -n 1)"
   printf 'merge queue: on, to %s (%s, %s): %s waiting%s' "$(merge_target 2>/dev/null || echo '?')" "$MERGE_LAND" "$([ -n "$MERGE_TEST" ] && echo tested || echo untested)" "$n" "${w:+ (${w#, })}"
   [ "$(merge_batch_max)" = 1 ] || printf ', up to %s at a time' "$(merge_batch_max)"
   lock_held "$MERGE/run.d" && printf ', landing now'
+  t="$(merge_target 2>/dev/null)" && merge_blocked "$t" "$(cgit -C "$REPO" rev-parse -q --verify "refs/heads/$t^{commit}" 2>/dev/null)" && printf ', WAITS: %s' "$BUSY_WHY"
   [ -n "$last" ] && { read -r e l s c o _ <<<"$last"; printf '; last: %s %s %s, %s ago' "$l" "$c" "$o" "$(ago_of "$e")"; }
   echo
 }
@@ -8366,8 +8393,8 @@ cmd_relay() {
       exit "$rc" )
   }
   deliver() { has_win "$2" || return 1; unmode "$2"; [ -z "$AGAIN" ] || { log "$AGAIN"; AGAIN=""; }; BUSY=1; guarded "$1" "$3" "$2" "$4" "${5:-$(line_key "$1")}"; }   # INBOX-FILE|- LANE lane_say|lane_run TEXT [KEY]
-  unsure() { # INBOX-FILE LANE: ssh failed on it. Nothing else goes to that host in this poll, so nothing overtakes it
-    local h; h="$(lane_host "$2")"; HOST_DOWN[$h]=1; hold "$1" "ssh to $h failed while typing into lane $2; $h is asked whether the line went in before it is typed again"; }
+  unsure() { # INBOX-FILE LANE RC: ssh failed on it (or, with 1, tmux there). Nothing else goes to that host in this poll, so nothing overtakes it
+    local h; h="$(lane_host "$2")"; [ "${3:-}" = 1 ] || HOST_DOWN[$h]=1; hold "$1" "ssh to $h failed while typing into lane $2; $h is asked whether the line went in before it is typed again"; }
   asks_why() { printf '%s' "lane $1 is asking something (a permission prompt, a question): not typed, Enter there would answer it. Answer it in the lane"; }
   fresh_over() { rm -f -- "${STATUS:?}/${1:?}.restored"; }   # LANE: a session `up` resumed has been given work
   launched() { # INBOX-FILE LANE HOW EPOCH: it is out; file it, with its markers
@@ -8570,7 +8597,7 @@ cmd_relay() {
       case $? in
         0) sent "$f" "typed into $lane ($file $s8)"; fresh_over "$lane"; unmark "$f" ;;
         2) hold "$f" "$(asks_why "$lane")" ;;
-        *) ! is_remote "$lane" || unsure "$f" "$lane" ;;
+        *) local rc=$?; ! is_remote "$lane" || unsure "$f" "$lane" "$rc" ;;
       esac
       return
     fi
@@ -8633,7 +8660,7 @@ cmd_relay() {
       elif { [ "$ex" = exit ] || [ "$ex" = next ]; } && [ ! -e "$RELAY/inbox/.exit-sent-$f" ]; then
         local xl; xl="$(agent_exit_line "$(lane_agent "$lane")")"
         deliver - "$lane" lane_say "$xl" "exit-$(line_key "$f")"
-        case $? in 0) ;; 2) hold "$f" "$(asks_why "$lane")"; return ;; *) ! is_remote "$lane" || { unsure "$f" "$lane"; return; } ;; esac
+        case $? in 0) ;; 2) hold "$f" "$(asks_why "$lane")"; return ;; *) local rc=$?; ! is_remote "$lane" || { unsure "$f" "$lane" "$rc"; return; } ;; esac
         : >"$RELAY/inbox/.exit-sent-$f"; log "EXIT sent to $lane for $f"
       elif [ -e "$RELAY/inbox/.exit-sent-$f" ] && exit_dialog "$lane"; then
         # Claude Code asks before exiting when background work (a shell, a scheduled wake-up) is still running.
@@ -8792,7 +8819,7 @@ cmd_relay() {
     [ $((n % 6)) -eq 3 ] && plan_watch
     [ $((n % 3)) -eq 2 ] && lessons_harvest
     [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % CONFLICT_EVERY)) -eq 1 ] && conflict_scan
-    [ $((t - ${STALE_AT:-0})) -ge 60 ] && { stale_scan; STALE_AT="$t"; }
+    [ $((t - ${STALE_AT:-0})) -ge 60 ] && { stale_on && detach "$SELF" stale-scan; STALE_AT="$t"; }   # detached: a slow disk never stalls a poll
     [ $((t - BT)) -ge "$BUDGET_CHECK" ] && { budget_watch; BT="$t"; }
     if issues_on && [[ $ISSUES_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((t - IT)) -ge "$ISSUES_EVERY" ]; then IT="$t"; detach "$SELF" issues sync; fi   # gh calls run detached: a slow GitHub never stalls a poll
     signin_tick
@@ -9176,11 +9203,11 @@ gc_precious() { # DIR [WAS]: 0 (and why on stdout) when DIR may hold work: a .gi
   # package in node_modules; and what is in cargo's build/<crate>-<16 hex digits>/out, which only build scripts write (some
   # clone a repository there). [/.] because a renamed DIR is called .cc-parallel-gc.<pid>.<name>.
   local at="${2:-$1}" hit p h='[0-9a-f][0-9a-f][0-9a-f][0-9a-f]'; h="$h$h$h$h"
-  hit="$(cd -- "${1%/*}" && LC_ALL=C find "./${1##*/}" \( -name .git -o \( -name .env -o -name '.env.*' \) ! -type d \
+  hit="$(cd -- "${1%/*}" && LC_ALL=C find "./${1##*/}" \( -name .git -o -name '*.git' -type d -o \( -name .env -o -name '.env.*' \) ! -type d \
          ! -name .env.example ! -name .env.sample ! -name .env.template ! -path '*[/.]node_modules/*/.env*' \) \
          ! -path "*[/.]build/*[-/]$h/out/*" -print -quit 2>/dev/null)" || { printf 'cannot tell whether it holds work: not all of it can be read'; return 0; }
   if [ -n "$hit" ]; then
-    hit="${hit#./}"; p="a git repository"; [ "${hit##*/}" = .git ] || p="an env file"
+    hit="${hit#./}"; p="a git repository"; case "${hit##*/}" in *.git) ;; *) p="an env file" ;; esac
     [ "$hit" = "${1##*/}" ] || hit="${hit#*/}"; printf 'it holds %s: %s' "$p" "${hit//[[:cntrl:]]/?}"; return 0
   fi
   p="${at%/*}"; while [ ! -e "$p/.git" ] && [ ! -L "$p/.git" ]; do [ -n "$p" ] || return 1; p="${p%/*}"; done   # in no repository
