@@ -6,9 +6,10 @@
 set -uo pipefail
 ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
 CCP="$ROOT/bin/cc-parallel"
-WORK="$(cd -P -- "$(mktemp -d "${TMPDIR:-/tmp}/ccp-scale.XXXXXX")" && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ccp-scale.XXXXXX")" && WORK="$(cd -P -- "$WORK" && pwd)" && [ -n "$WORK" ] || { echo "no scratch directory" >&2; exit 1; }
 T="${TMPDIR:-/tmp}"; [ "${#T}" -le 50 ] || T=/tmp   # tmux socket paths are capped at ~100 bytes
-TMUX_TMPDIR="$(mktemp -d "${T%/}/ccpl.XXXX")"; RTMUX="$(mktemp -d "${T%/}/ccpr.XXXX")"
+TMUX_TMPDIR="$(mktemp -d "${T%/}/ccpl.XXXX")" || { echo "no directory for the test's own tmux server" >&2; exit 1; }
+RTMUX="$(mktemp -d "${T%/}/ccpr.XXXX")" || { echo "no directory for the other machine's tmux server" >&2; exit 1; }
 export HOME="$WORK/home" TMUX_TMPDIR
 export XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com

@@ -6,7 +6,7 @@
 #   bash tests/bsd-smoke.sh
 set -uo pipefail
 ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
-SHIM="$(mktemp -d "${TMPDIR:-/tmp}/ccp-bsd.XXXXXX")"
+SHIM="$(mktemp -d "${TMPDIR:-/tmp}/ccp-bsd.XXXXXX")" || { echo "no scratch directory" >&2; exit 1; }
 trap '[ -n "${KEEP:-}" ] && echo "kept $SHIM"' EXIT
 
 # Tools macOS has, linked as they are.

@@ -22,10 +22,9 @@ parts=" ${*:-review plan lane wake} "
 for p in $parts; do case "$p" in review|plan|lane|wake) ;; *) echo "usage: real-claude.sh [review] [plan] [lane] [wake]" >&2; exit 2 ;; esac; done
 "$REAL" auth status >/dev/null 2>&1 || { echo "real-claude: claude is not signed in here (claude auth status)" >&2; exit 2; }
 
-WORK="$(cd -P -- "$(mktemp -d "${TMPDIR:-/tmp}/ccp-real.XXXXXX")" && pwd)"
-[ -n "$WORK" ] || exit 2
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ccp-real.XXXXXX")" && WORK="$(cd -P -- "$WORK" && pwd)" && [ -n "$WORK" ] || { echo "no scratch directory" >&2; exit 2; }
 T="${TMPDIR:-/tmp}"; [ "${#T}" -le 50 ] || T=/tmp
-TMUX_TMPDIR="$(mktemp -d "${T%/}/ccprc.XXXX")" || exit 2
+TMUX_TMPDIR="$(mktemp -d "${T%/}/ccprc.XXXX")" || { echo "no directory for the test's own tmux server" >&2; exit 2; }
 # Nothing of a surrounding lane or Claude Code session may reach the rounds.
 unset TMUX CLAUDECODE CC_PARALLEL_LANE CC_PARALLEL_STATUS CC_PARALLEL_BIN CC_PARALLEL_AGENT CC_PARALLEL_EFFORT
 export TMUX_TMPDIR CC_PARALLEL_CONF="$WORK/conf/config"
