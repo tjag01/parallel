@@ -254,7 +254,7 @@ wakes once: it wakes again only after it has cleared and come back. `CONFLICT_WA
 no event; or name `CONFLICT` in `WAKE_QUIET_NAMES` to let it ride the next batch.
 
 **Batches.** Each event is one line in `wake/pending`. When a pending event is not quiet (`WAKE_QUIET_NAMES`, default
-`LESSON`; `PAUSED` too before 0.2.67), the relay starts a detached batch and goes straight back to its loop. The batch:
+`LESSON`; `PAUSED` too before 0.2.69), the relay starts a detached batch and goes straight back to its loop. The batch:
 
 1. gathers events (see *Adaptive cadence* below; with `WAKE_ADAPTIVE="off"` it just sleeps `WAKE_BATCH_SLEEP`
    seconds), so events that come together make one run;
@@ -291,10 +291,25 @@ in `pending`: the next new event carries them into its run. A run stopped by `WA
 may already have acted (rc 124, 137, or 143 where `timeout` is missing). `WAKE_RETRIES=0` turns retries off. So make `WAKE_CMD` exit non-zero only when the round did
 not happen.
 
-**Restarts and sleep.** The relay's start runs events that are still pending (a batch lost to a reboot, or killed
-during a run, which puts its events back as it goes). When a relay poll comes more than two minutes late (the machine
+**Restarts and sleep.** The relay keeps the last state it saw of each lane in `relay/states`. When it starts again (its
+window was closed, it was killed, an update), it reports what changed while none ran: a lane that turned `idle` or
+`waiting` fires `ON_CHANGE` once, also when it did a whole turn meanwhile (`EVENT` is then `idle->idle`), and the new
+files of every lane that is not on a turn become events. A lane that is still working is looked at when its turn ends, and
+one on a host that cannot be reached when the host answers. `relay/left` keeps the lanes that may still become `ENDED` or
+`QUIET`, so a restart does not lose those either (`QUIET_AFTER` goes on counting). What an earlier relay reported is not reported again, and
+with no `relay/states` yet (a first start, or the first after an upgrade) `ON_CHANGE` does not run for the lanes as they
+stand.
+
+The relay's start also runs events that are still pending. When a relay poll comes more than two minutes late (the machine
 slept) it logs `RESUME`, looks at `WAKE_GLOBAL_GLOBS` for files that came in meanwhile, and starts a batch for any
 pending event. Nothing else polls: lane events still come only from lanes turning idle or waiting.
+
+A batch that is stopped during a run, also by `kill -9` or a power cut, does not lose its events: `wake/run` names the
+run from before they leave `pending` until its end is dealt with. The next relay poll or batch puts them back, as a
+failed run's, so the backoff, `WAKE_RETRIES` and `WAKE_ATTEMPT` apply. Three cases are left alone: a batch that still
+lives, a run that still lives without its batch (nothing else runs until it ends), and a run that finished or reached
+`WAKE_TIMEOUT`, whose events are not repeated. When a kill took away everything that could see how a run ended, it is
+tried again, so a run with `WAKE_ATTEMPT` above 1 should first check what is already done.
 
 Only one batch runs at a time. Events that come in during a run form the next batch, which the same batch starts
 after the run. A run is not a lane: `CC_PARALLEL_LANE` is unset for it, so a Claude Code session it starts writes no

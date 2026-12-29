@@ -99,9 +99,28 @@ check "the next try has the event" wait_for 'grep -q "^- Lane B (TB2) finished" 
 check "and the failure is forgotten" wait_for "[ ! -e '$S/chat/fail' ]"
 kill "$RP"; wait "$RP" 2>/dev/null; RP=""
 
+# What happens while no relay runs, or just before one is killed, is told once by the next.
+told() { cat "$WORK"/msg.* 2>/dev/null | grep -c -- "$1"; }   # PATTERN -> how many lines of all messages
+sleep 1.1; rm -f "${LD:?}/c/drafts/PAUSED.md"
+for l in A B C D; do task "$l" "R$l"; rm -f "${ST:?}/$l.done"; state "$l" working; done
+relay; polls 3; state D idle; wait_for "grep -q '^D QUIET ' '$S/relay/left'"
+kill -9 "$RP"; wait "$RP" 2>/dev/null; rmdir "$S/wake/pending.lock" 2>/dev/null
+check "a lane just idle is not told of before the relay is killed" test "$(told '(RD)')" = 0
+sleep 1.1; mkdir -p "$R/drafts"; echo x >"$R/drafts/STOP.md"; state A idle; state B ended; : >"$LD/c/drafts/PAUSED.md"; state C idle
+relay
+check "a stop while no relay ran is told" wait_for '[ "$(told "Lane A (RA) stopped")" = 1 ]'
+check "so is a session that ended" wait_for '[ "$(told "Lane B (RB) ended mid-task")" = 1 ]'
+check "and a pause, with its reason for ON_CHANGE" bash -c "cat '$WORK'/msg.* | grep -q 'Lane C (RC) paused' && grep -qx 'C paused RC' '$WORK/changes'"
+check "a lane that was idle as the relay was killed still goes quiet" wait_for '[ "$(told "Lane D (RD) went quiet")" = 1 ]'
+polls 3; n="$(count) $(grep -c '' "$WORK/changes")"
+kill -9 "$RP"; wait "$RP" 2>/dev/null; rmdir "$S/wake/pending.lock" 2>/dev/null; relay; sleep 5; polls 4
+check "one more restart repeats nothing" test "$(count) $(grep -c '' "$WORK/changes")" = "$n"
+kill "$RP"; wait "$RP" 2>/dev/null; RP=""
+
 # Off, and a wrong name.
+n="$(count)"
 sed 's/^NOTIFY_CHAT=.*/NOTIFY_CHAT=/' "$C" >"$WORK/off"; sed 's/^NOTIFY_CHAT=.*/NOTIFY_CHAT="x; rm -rf"/' "$C" >"$WORK/bad"
 rm -rf "$S/chat"; sleep 1.1; "$CCP" "done" --lane B TB3 >/dev/null; CC_PARALLEL_CONF="$WORK/off" "$CCP" wake-scan B
 check "off: nothing is kept for a chat" test ! -e "$S/chat/pending"
-check "a NOTIFY_CHAT that is no session id fails in doctor, and posts nothing" bash -c "CC_PARALLEL_CONF='$WORK/bad' '$CCP' doctor 2>&1 | grep -q 'NOTIFY_CHAT is not a session id'; ! CC_PARALLEL_CONF='$WORK/bad' '$CCP' chat test >/dev/null 2>&1 && [ \"\$(cat '$WORK/n')\" = 5 ]"
+check "a NOTIFY_CHAT that is no session id fails in doctor, and posts nothing" bash -c "CC_PARALLEL_CONF='$WORK/bad' '$CCP' doctor 2>&1 | grep -q 'NOTIFY_CHAT is not a session id'; ! CC_PARALLEL_CONF='$WORK/bad' '$CCP' chat test >/dev/null 2>&1 && [ \"\$(cat '$WORK/n')\" = $n ]"
 echo "passed $pass, failed $fail"; [ "$fail" = 0 ]

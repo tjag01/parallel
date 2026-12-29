@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.67 (29 Dec 2026)
+## 0.2.69 (29 Dec 2026)
 
 The Claude chat you supervise from can now be told when a lane finishes, stops, pauses, reaches its cap, ends or goes
 quiet. Before, only a separate background round heard of it. Off by default. See [docs/CHAT.md](docs/CHAT.md).
@@ -14,8 +14,28 @@ quiet. Before, only a separate background round heard of it. Off by default. See
 - **A pause wakes the supervisor.** `PAUSED` is no longer in the default `WAKE_QUIET_NAMES`; add it back to keep pauses quiet.
 - **`ON_CHANGE` gets `WHY` and `TASK`**, so a desktop notice can say "lane F (Q12) stopped", and it also runs when a session
   ends mid-task.
+- These events and the desktop notice survive a relay restart, as the others do since 0.2.68.
 - The relay no longer logs a script error of its own when a lane is parked while it reads that lane's task.
 - Tests: `tests/chat-smoke.sh`, in CI on Linux and macOS.
+
+## 0.2.68 (29 Dec 2026)
+
+A relay restart, a kill or a reboot no longer loses a lane's STOP or a review. No new setting.
+
+- **What a lane did while no relay ran is reported.** The relay keeps each lane's last state in `relay/states`. A STOP, a
+  finish or an ended turn in the gap starts the wake and `ON_CHANGE` once; what was reported before is not repeated. The
+  first STOP of a lane that `SCALE` adds is reported too.
+- **The events of a wake run that was killed come back,** and the next run is told it may be a repeat (`WAKE_ATTEMPT`).
+  A run that finished or reached `WAKE_TIMEOUT` is not repeated, and one that outlived its batch gets no second beside it.
+- **Finished work always reaches its review or the merge queue,** once, also when the relay is killed while it takes the
+  work in.
+- **A review whose runner died goes back in line** (twice at most) instead of staying "running" for ever with its lane's
+  gate shut. A verdict it had already written is used.
+- **A runner killed while it acts on a verdict or a landing** no longer loses the landing or the findings: that step is
+  done again. A note or an event may then come twice; the work lands once.
+- **A review that an older version left half done** ends as an error, with a line in `relay.log`, and its gate opens. It
+  is not run again, because newer work may have replaced it.
+- After a reboot, a pid that now belongs to another process no longer blocks wakes, reviews or the merge queue.
 
 ## 0.2.66 (29 Dec 2026)
 
