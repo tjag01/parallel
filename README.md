@@ -466,6 +466,8 @@ author.
 **Only if you turn it on,** Parallel itself also connects to other places:
 
 - Phone notifications go through the ntfy server you choose. They can include a lane's name and its task's short label.
+- Lane notices to a Claude chat you name (`NOTIFY_CHAT`) go to Anthropic under your own account. They hold lane names,
+  task codes, states, times and file paths, never what a lane wrote. See [docs/CHAT.md](docs/CHAT.md).
 - GitHub issues as tasks: it reads issues in your repository and comments on them.
 - Automatic downloads of updates (`AUTO_UPDATE="pull"`) ask GitHub for new versions.
 - The merge queue can fetch from and push to your own repository's remote.
