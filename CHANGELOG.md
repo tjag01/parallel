@@ -14,6 +14,7 @@ quiet. Before, only a separate background round heard of it. Off by default. See
 - **A pause wakes the supervisor.** `PAUSED` is no longer in the default `WAKE_QUIET_NAMES`; add it back to keep pauses quiet.
 - **`ON_CHANGE` gets `WHY` and `TASK`**, so a desktop notice can say "lane F (Q12) stopped", and it also runs when a session
   ends mid-task.
+- The relay no longer logs a script error of its own when a lane is parked while it reads that lane's task.
 - Tests: `tests/chat-smoke.sh`, in CI on Linux and macOS.
 
 ## 0.2.66 (29 Dec 2026)

@@ -3061,9 +3061,9 @@ stop_after() { # lane epoch -> the newest STOP file's mtime newer than epoch, or
 }
 sprint_open() { # lane -> sets SP_START SP_CODE SP_MODEL SP_MODE SP_TAG; 1 when the lane has no task on record
   SP_START=""; SP_CODE=""; SP_MODEL=""; SP_MODE=""; SP_TAG=""
-  if [ -s "$STATUS/$1.sprint" ]; then read -r SP_START SP_CODE SP_MODEL SP_MODE SP_TAG _ <"$STATUS/$1.sprint"
-  elif [ -f "$STATUS/$1.code" ]; then   # launched before 0.2.15
-    SP_START="$(mtime "$STATUS/$1.code")"; SP_CODE="$(tr -d '[:space:]' <"$STATUS/$1.code")"; SP_MODEL="$(lane_model "$1")"; SP_MODE="-"
+  if [ -s "$STATUS/$1.sprint" ]; then read -r SP_START SP_CODE SP_MODEL SP_MODE SP_TAG _ 2>/dev/null <"$STATUS/$1.sprint"
+  elif [ -f "$STATUS/$1.code" ]; then   # launched before 0.2.15. A lane parked meanwhile takes these files with it: then it has no task
+    SP_START="$(mtime "$STATUS/$1.code" 2>/dev/null)"; SP_CODE="$(tr -d '[:space:]' 2>/dev/null <"$STATUS/$1.code")"; SP_MODEL="$(lane_model "$1")"; SP_MODE="-"
   fi
   [ -n "$SP_START" ] && [ -n "$SP_CODE" ]
 }
