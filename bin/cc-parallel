@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.66"
+VERSION="0.2.67"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -651,6 +651,24 @@ lane_has() { # LANE -> 0 when its session is there to type into (255: its host c
 }
 lane_unmode() { [ "$(lt "$1" display-message -p '#{pane_in_mode}' 2>/dev/null)" = 1 ] && lt "$1" send-keys -X cancel; }  # 0: it left copy mode
 lane_type() { lt "$1" send-keys -l -- "$2" && sleep 0.7 && lt "$1" send-keys Enter; }
+# Is Claude Code in this lane asking something (a permission prompt, a question, a plan to approve)? Enter there would answer
+# it, and the option it stands on is mostly "Yes". Every such dialog of Claude Code 2.1 replaces the input box and ends in
+# "esc to cancel" or the like; most have a numbered list with the cursor on one line. An echoed prompt starts at the edge.
+lane_asks() { # LANE
+  [ "$(lane_agent "$1")" = claude ] || return 1
+  local t; t="$(lt "$1" capture-pane -p 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 20)"
+  grep -Eq '^ +❯ [0-9]+\. ' <<<"$t" && return 0
+  t="$(tail -n 3 <<<"$t" | tr -s '[:space:]' ' ')"   # one line: a narrow pane may break it anywhere
+  grep -Eqi 'esc to (cancel|exit|close|reject|dismiss|discard|go back)' <<<"$t"
+}
+lane_say() { # LANE TEXT: a line for the agent in it. 2: it is asking something, so Enter was not pressed. Asked again
+  # just before Enter: a prompt can open while the line goes in, and then the line stays in the input box as a draft.
+  lane_asks "$1" && return 2
+  lt "$1" send-keys C-u; lt "$1" send-keys -l -- "$2" && sleep 0.7 || return 1
+  lane_asks "$1" && return 2
+  lt "$1" send-keys Enter
+}
+lane_run() { lt "$1" send-keys C-u; lane_type "$1" "$2"; }   # LANE COMMAND: at its shell, over whatever was left on the line
 lane_evdir() { if is_remote "$1"; then printf '%s/lanes/%s' "$REMOTE" "$1"; else lane_dir "$1"; fi; }   # where STOP and wake globs look
 lane_file_exists() { # LANE PATH: on the lane's machine
   if is_remote "$1"; then rsh "$(lane_host "$1")" "test -f $(shq "$2")"; else [ -f "$2" ]; fi
@@ -2449,7 +2467,8 @@ scale_park() { # LANE: end its session and close its window, when nothing on it 
       scr="$(lt "$l" capture-pane -p 2>/dev/null)"
       case "$scr" in *"unsent feedback draft"*) park_keep "$l" "Claude Code asks about a feedback draft in it" ;; esac
       park_blocked "$l" && park_keep "$l" "$PARK_WHY"
-      lane_unmode "$l"; lt "$l" send-keys C-u; lane_type "$l" "$(agent_exit_line "$(lane_agent "$l")")"
+      lane_unmode "$l"; lane_say "$l" "$(agent_exit_line "$(lane_agent "$l")")"
+      [ $? != 2 ] || park_keep "$l" "Claude Code is asking something in it"
       for _ in $(seq 1 40); do
         at_shell "$l" && break; sleep 1
         scr="$(lt "$l" capture-pane -p 2>/dev/null)"
@@ -2653,6 +2672,14 @@ cmd_wall() {
 cmd_launch() {
   local lane="${1:-}" file="${2:-}" model="${3:-auto}" mode="${4:-}"
   is_lane "$lane" || die "launch: usage: cc-parallel launch <lane> <file in $PROMPT_DIR> [model|auto] [task|sprint|ground|resume]"
+  # The relay adds the inbox file the launch comes from. That file starts once: a line typed again after the relay was
+  # stopped half way, or one whose launch was taken back meanwhile, ends here.
+  local from="${5:-}"
+  if [ -n "$from" ]; then
+    [[ $from =~ ^[A-Za-z0-9]+-[0-9]{8}T[0-9]{6}(-[0-9]{2})?-launch\.txt$ ]] || die "launch: $from is not an inbox file"
+    [ -e "$RELAY/inbox/$from" ] || die "launch: $from is no longer in the inbox (started already, or taken back); not started"
+    (set -C; date +%s >"$RELAY/inbox/.started-$from") 2>/dev/null || die "launch: $from has already been started; not started again"
+  fi
   local agent; agent="$(lane_agent "$lane")"
   agent_ok "$agent" || die "launch: lane $lane's agent '$agent' has no adapter (agent_${agent}_launch; see docs/AGENTS.md)"
   is_remote "$lane" && [ "$agent" != claude ] && die "launch: lane $lane is on $(lane_host "$lane"); lanes on other machines run Claude Code only (docs/REMOTE.md)"
@@ -5258,11 +5285,11 @@ cmd_doctor() {
 
   # The inbox.
   local p f st8 old
-  for p in "$RELAY"/inbox/* "$RELAY"/inbox/.new-* "$RELAY"/inbox/.armed-* "$RELAY"/inbox/.exit-sent-*; do
+  for p in "$RELAY"/inbox/* "$RELAY"/inbox/.new-* "$RELAY"/inbox/.armed-* "$RELAY"/inbox/.exit-sent-* "$RELAY"/inbox/.typing-* "$RELAY"/inbox/.started-*; do
     [ -e "$p" ] || continue; f="$(basename -- "$p")"
     case "$f" in
       .new-*) old="$(mtime "$p")"; [ -n "$old" ] && [ $(( now_s - old )) -gt 60 ] && d_warn "inbox: $f was left half made by an interrupted send or queue (safe to remove)" ;;
-      .armed-*|.exit-sent-*) st8="${f#.armed-}"; st8="${st8#.exit-sent-}"
+      .armed-*|.exit-sent-*|.typing-*|.started-*) st8="${f#.armed-}"; st8="${st8#.exit-sent-}"; st8="${st8#.typing-}"; st8="${st8#.started-}"
                                if [ ! -e "$RELAY/inbox/$st8" ]; then
                                  case "$f" in .armed-*) d_warn "inbox: marker $f has no launch file left: it holds lane ${st8%%-*}'s follow-ons until the relay sweeps it (every 12 polls)" ;;
                                    *) d_warn "inbox: marker $f has no launch file left (harmless; the relay sweeps it every 12 polls)" ;; esac
@@ -6168,6 +6195,7 @@ cmd_signin() {
 # the order they were made. The file is written whole under a dot-name and then hard-linked into place: the relay never
 # reads it half written, and ln refuses a name that exists, so two writers at once cannot take the same one. A number
 # already used (by either kind) in inbox/, sent/, rejected/ or withdrawn/ is skipped, so the order holds and no name repeats.
+# With a 4th argument, that function is told the name just before the file appears under it (the shared queue's record).
 inbox_put() {
   local lane="$1" kind="$2" ts n name tmp
   mkdir -p "$RELAY"/{inbox,sent,rejected} || return 1
@@ -6179,6 +6207,7 @@ inbox_put() {
     compgen -G "$RELAY/inbox/$name-*.txt" >/dev/null || compgen -G "$RELAY/sent/$name-*.txt*" >/dev/null \
       || compgen -G "$RELAY/rejected/$name-*.txt*" >/dev/null || compgen -G "$RELAY/withdrawn/$name-*.txt*" >/dev/null && continue
     name="$name-$kind.txt"
+    if [ -n "${4:-}" ]; then "$4" "$name" || break; fi
     if ln -- "$tmp" "$RELAY/inbox/$name" 2>/dev/null; then rm -f -- "$tmp"; printf '%s\n' "$name"; return 0; fi
   done
   rm -f -- "$tmp"; return 1
@@ -6208,6 +6237,7 @@ markers_away() { # INBOX-NAME WHY [rejected|withdrawn]
   if [ -n "$armed" ] && [ -e "$STATUS/$l.done.used" ] && [ ! -e "$STATUS/$l.done" ]; then
     mv -f -- "$STATUS/$l.done.used" "$STATUS/$l.done"; blog "DONE $l: restored, $1 $2 after it was armed"
   fi
+  rm -f -- "${RELAY:?}/inbox/.typing-${1:?}" "${RELAY:?}/inbox/.started-${1:?}"
   return 0; }
 cmd_withdraw() { # LANE|INBOX-FILE [WHY]: take a waiting launch (or relay) back out of the inbox, and log it
   local a="${1:-}" why f="" l p i n=0 list="" d file model mode ex again="" note=""
@@ -6229,6 +6259,7 @@ cmd_withdraw() { # LANE|INBOX-FILE [WHY]: take a waiting launch (or relay) back 
     fi
   fi
   l="${f%%-*}"
+  [ ! -e "$RELAY/inbox/.started-$f" ] || die "withdraw: $f has just started in lane $l; nothing was taken back"
   local line; line="$(inbox_line "$RELAY/inbox/$f")"; [[ $line =~ ^[A-Za-z0-9\ ._-]+$ ]] || line=""
   read -r file model mode _ ex <<<"$line"
   [ -e "$RELAY/inbox/.exit-sent-$f" ] && note="lane $l was already told to exit for it: that session ends, and nothing follows it"
@@ -7294,15 +7325,18 @@ tq_has() { # LANE SHA... -> 0 when the lane's branch has every one of them
   local l="$1" s; shift; [ $# -eq 0 ] && return 0; is_remote "$l" && return 1
   for s in "$@"; do cgit -C "$(lane_dir "$l")" merge-base --is-ancestor "$s" HEAD 2>/dev/null || return 1; done
 }
+tq_requeue() { tq_write "$1" file sha code model mode after lanes prio at let && mv -f -- "$1" "$TQ/queue/${1##*/}"; }   # RECORD (after tq_load)
 tq_give() { # LANE RECORD (after tq_load): the task becomes that lane's launch
   local l="$1" r="$2" id ex="" m; id="${r##*/}"; m="$(tq_model "$l")"
   mv -- "$r" "$TQ/sent/$id" 2>/dev/null || return 1   # cancelled this moment
   lane_runs_agent "$l" && ex=" next"
-  T_inbox="$(inbox_put "$l" launch "$T_file $m $T_mode $T_sha$ex")" || { mv -f -- "$TQ/sent/$id" "$r"; blog "TASK $T_code: could not write to $RELAY/inbox"; return 1; }
+  # The record names the lane and the inbox file before that file is there. A relay killed in between then finds either
+  # no launch (the task goes back in line) or the launch this record is for, never one that nobody knows is out.
   # shellcheck disable=SC2034  # tq_write reads the T_ variables by name
   { T_lane="$l"; T_sent="$(date +%s)"; }
-  # shellcheck disable=SC2086
-  tq_write "$TQ/sent/$id" $TQ_KEYS
+  # shellcheck disable=SC2317,SC2329,SC2086
+  tq_named() { T_inbox="$1"; tq_write "$TQ/sent/$id" $TQ_KEYS; }
+  T_inbox="$(inbox_put "$l" launch "$T_file $m $T_mode $T_sha$ex" tq_named)" || { tq_requeue "$TQ/sent/$id"; blog "TASK $T_code: could not write to $RELAY/inbox"; return 1; }
   blog "TASK $T_code: lane $l takes it ($T_file, $m, $T_mode) after $(age_str $(( T_sent - T_at ))) in the queue"
 }
 tq_follow() { # what became of the launches: started, refused, or not started in time (then the task goes back in line)
@@ -7319,12 +7353,12 @@ tq_follow() { # what became of the launches: started, refused, or not started in
       mv -f -- "$r" "$TQ/cancelled/$id"; blog "TASK $T_code: cancelled, its launch in lane $T_lane was taken back"; continue
     fi
     if [ -n "$T_inbox" ] && [ -e "$RELAY/inbox/$T_inbox" ]; then
-      [ -e "$RELAY/inbox/.armed-$T_inbox" ] || [ -e "$RELAY/inbox/.exit-sent-$T_inbox" ] && continue   # it has begun
+      [ -e "$RELAY/inbox/.armed-$T_inbox" ] || [ -e "$RELAY/inbox/.exit-sent-$T_inbox" ] || [ -e "$RELAY/inbox/.typing-$T_inbox" ] && continue   # it has begun
       if ! lane_paused "$T_lane" && ! budget_capped "$T_lane" && [ $(( $(date +%s) - T_sent )) -lt 300 ]; then continue; fi
       rm -f -- "$RELAY/inbox/$T_inbox"; blog "WITHDRAW $T_inbox: not started in time, back to the shared queue"
     fi
     blog "TASK $T_code: back in the queue; lane ${T_lane:-?} did not start it"
-    tq_write "$r" file sha code model mode after lanes prio at let && mv -f -- "$r" "$TQ/queue/$id"
+    tq_requeue "$r"
   done
   return 0
 }
@@ -7930,8 +7964,8 @@ cmd_relay() {
   # move them on a reject) are swept out now and then, so none lingers to hold or confuse a later launch.
   marker_sweep() {
     local p f
-    for p in "$RELAY"/inbox/.armed-* "$RELAY"/inbox/.exit-sent-*; do
-      [ -e "$p" ] || continue; f="${p##*/}"; f="${f#.armed-}"; f="${f#.exit-sent-}"
+    for p in "$RELAY"/inbox/.armed-* "$RELAY"/inbox/.exit-sent-* "$RELAY"/inbox/.typing-* "$RELAY"/inbox/.started-*; do
+      [ -e "$p" ] || continue; f="${p##*/}"; f="${f#.armed-}"; f="${f#.exit-sent-}"; f="${f#.typing-}"; f="${f#.started-}"
       [ -e "$RELAY/inbox/$f" ] && continue
       log "STALE ${p##*/}: its launch file $f is gone; moved to rejected/"; markers_away "$f" "left the inbox"
     done
@@ -7977,7 +8011,55 @@ cmd_relay() {
   screen_has() { local t; t="$(lt "$1" capture-pane -p -S -15 2>/dev/null)" || return 1; grep -q -- "$2" <<<"$t" && grep -q -- "$3" <<<"$t"; }
   exit_dialog() { [ "$(lane_agent "$1")" = claude ] && screen_has "$1" 'Exit and stop tasks' 'Enter to confirm'; }
   feedback_prompt() { [ "$(lane_agent "$1")" = claude ] && screen_has "$1" 'unsent feedback draft' 'Esc to discard and exit'; }   # Claude Code's exit-time question about an unsent feedback draft
-  type_line() { has_win "$1" || return 1; unmode "$1"; lane_type "$1" "$2"; }
+  # Typing takes most of a second, and the relay can be stopped at any point of it. So a file's delivery leaves a marker,
+  # .typing-<file>: "typing <epoch> <pid> <tries>" before the first key, "typed ..." after Enter, gone once the file is
+  # filed. It runs in a child that a closed window or a kill of the relay does not stop, so what was begun is finished, and
+  # the next relay reads from the marker what happened instead of typing it again (taken_up). TERM and HUP wait for it.
+  local BUSY="" STOP_SIG="" AGAIN=""
+  relay_stop() { [ -z "$BUSY" ] || { STOP_SIG="$1"; return 0; }; log "$1 relay (pid $$)"; [ "$1" = HUP ] && exit 129; exit 143; }
+  unbusy() { BUSY=""; [ -z "$STOP_SIG" ] || relay_stop "$STOP_SIG"; }
+  mark_of() { MK_PH=""; MK_AT=0; MK_PID=""; MK_N=0; [ -f "$RELAY/inbox/.typing-$1" ] && read -r MK_PH MK_AT MK_PID MK_N <"$RELAY/inbox/.typing-$1"
+    [[ $MK_AT =~ ^[0-9]+$ ]] || MK_AT=0; [[ $MK_N =~ ^[0-9]+$ ]] || MK_N=0; [ -n "$MK_PH" ]; }
+  unmark() { rm -f -- "${RELAY:?}/inbox/.typing-${1:?}" "${RELAY:?}/inbox/.started-${1:?}"; }
+  guarded() { # INBOX-FILE|- COMMAND...: run it as described above; its exit code. One that failed leaves no marker
+    local m="$RELAY/inbox/.typing-$1" f="$1" rc MK_PH MK_AT MK_PID MK_N; mark_of "$f"; shift
+    [ "$f" = - ] || printf 'typing %s %s %s\n' "$(date +%s)" "$$" $((MK_N + 1)) >"$m" || return 1
+    ( trap '' HUP TERM INT
+      "$@"; rc=$?
+      if [ "$f" = - ]; then :
+      elif [ "$rc" = 0 ]; then printf 'typed %s %s %s\n' "$(date +%s)" "$$" $((MK_N + 1)) >"$m.new" && mv -f -- "$m.new" "$m"
+      else unmark "$f"; fi
+      exit "$rc" )
+  }
+  deliver() { has_win "$2" || return 1; unmode "$2"; [ -z "$AGAIN" ] || { log "$AGAIN"; AGAIN=""; }; BUSY=1; guarded "$1" "$3" "$2" "$4"; }   # INBOX-FILE|- LANE lane_say|lane_run TEXT
+  asks_why() { printf '%s' "lane $1 is asking something (a permission prompt, a question): not typed, Enter there would answer it. Answer it in the lane"; }
+  fresh_over() { rm -f -- "${STATUS:?}/${1:?}.restored"; }   # LANE: a session `up` resumed has been given work
+  launched() { # INBOX-FILE LANE HOW EPOCH: it is out; file it, with its markers
+    sent "$1" "$3"; LAUNCHED[$2]="$4"; is_remote "$2" || LAST_LAUNCH="$4"
+    local m; for m in exit-sent armed; do [ ! -e "$RELAY/inbox/.$m-$1" ] || mv -f -- "$RELAY/inbox/.$m-$1" "$RELAY/sent/.$m-$1"; done
+    unmark "$1"
+  }
+  # A file whose typing began in an earlier poll, or by a relay that was stopped since: 0 when that settles it for this
+  # poll (filed, or held a little longer), 1 to go on and type it (again; AGAIN is then the line for the log).
+  taken_up() { # INBOX-FILE LANE KIND LINE
+    local MK_PH MK_AT MK_PID MK_N age gap; AGAIN=""; mark_of "$1"
+    if [ "$3" = launch ] && [ -e "$RELAY/inbox/.started-$1" ]; then launched "$1" "$2" "launched $2 $4" "$MK_AT"; return 0; fi
+    [ -n "$MK_PH" ] || return 1
+    age=$(( $(date +%s) - MK_AT ))
+    if [ "$3" = relay ]; then
+      if [ "$MK_PH" = typed ]; then sent "$1" "typed into $2 ($4), just before the relay stopped"; unmark "$1"; fresh_over "$2"; return 0; fi
+      [ "$age" -ge 15 ] || { hold "$1" "a relay was stopped while typing it; looking whether it went out"; return 0; }
+      AGAIN="RETYPE $1: a relay was stopped before its Enter"; return 1
+    fi
+    # The relay types a launch only at a shell, so an agent there now is the one it started (by a cc-parallel too old to
+    # say so, or on another machine). Not one that `up` resumed: then the launch is still to come.
+    if [ "$MK_PH" = typed ] && { is_remote "$2" || { is_cc "$2" && [ ! -f "$STATUS/$2.restored" ]; }; }; then launched "$1" "$2" "launched $2 $4" "$MK_AT"; return 0; fi
+    if [ "$MK_PID" = "$$" ] || is_remote "$2"; then gap=60; else gap=15; fi
+    [ "$MK_N" -lt 2 ] || gap=600
+    [ "$age" -ge "$gap" ] || { hold "$1" "typed into lane $2; waiting for the lane to start it"; return 0; }
+    AGAIN="WARN $1: typed into lane $2 ${age}s ago and it has not started there; typing it again (look at the lane if this repeats)"
+    return 1
+  }
 
   snapshot() {
     local l out
@@ -8039,7 +8121,7 @@ cmd_relay() {
         [ "${AR_DONE[$l]:-}" = "cap$sum" ] || { log "API-RESUME $l: not typed, $API_RESUME_MAX already this hour"; AR_DONE[$l]="cap$sum"; }
         continue
       fi
-      if type_line "$l" "$API_RESUME_TEXT"; then
+      if deliver - "$l" lane_say "$API_RESUME_TEXT"; then
         log "API-RESUME $l: typed the resume line ($(grep -Eo -- "$API_RESUME_RE" <<<"$scr" | tail -n 1))"
         AR_DONE[$l]="$sum"; AR_LOG[$l]="${AR_LOG[$l]:-} $t"
       fi
@@ -8104,6 +8186,7 @@ cmd_relay() {
     [ "$(grep -c '' -- "$path")" -eq 1 ] || { reject "$f" "not exactly one line"; return; }
     line="$(head -n1 -- "$path" | tr -d '\r')"
     [[ "$line" =~ ^[A-Za-z0-9\ ._-]+$ ]] || { reject "$f" "disallowed characters"; return; }
+    taken_up "$f" "$lane" "$kind" "$line" && return
     if is_remote "$lane" && host_is_down "$(lane_host "$lane")"; then hold "$f" "lane $lane's host $(lane_host "$lane") cannot be reached"; return; fi
     lane_paused "$lane" && { hold "$f" "lane $lane is paused (cc-parallel resume $lane)"; return; }   # by hand: nothing new goes to it
     lane_parking "$lane" && { hold "$f" "lane $lane is being parked"; return; }
@@ -8134,8 +8217,11 @@ cmd_relay() {
       local tp="$PROMPT_DIR/$file"
       if is_remote "$lane"; then tp="$(remote_put "$lane" "$file")" || { hold "$f" "could not copy $file to $(lane_host "$lane")"; return; }; fi
       local text="$RELAY_TEXT"; text="${text//\{path\}/$tp}"; text="${text//\{file\}/$file}"; text="${text//\{sha8\}/$s8}"
-      unmode "$lane"; lt "$lane" send-keys C-u
-      type_line "$lane" "$text" && { sent "$f" "typed into $lane ($file $s8)"; rm -f -- "$STATUS/$lane.restored"; }
+      deliver "$f" "$lane" lane_say "$text"
+      case $? in
+        0) sent "$f" "typed into $lane ($file $s8)"; fresh_over "$lane"; unmark "$f" ;;
+        2) hold "$f" "$(asks_why "$lane")" ;;
+      esac
       return
     fi
 
@@ -8196,7 +8282,8 @@ cmd_relay() {
         lt "$lane" send-keys Escape && hold "$f" "answered the feedback-draft prompt in $lane (Esc: discard and exit)"
       elif { [ "$ex" = exit ] || [ "$ex" = next ]; } && [ ! -e "$RELAY/inbox/.exit-sent-$f" ]; then
         local xl; xl="$(agent_exit_line "$(lane_agent "$lane")")"
-        unmode "$lane"; lt "$lane" send-keys C-u; type_line "$lane" "$xl"; : >"$RELAY/inbox/.exit-sent-$f"; log "EXIT sent to $lane for $f"
+        deliver - "$lane" lane_say "$xl"; [ $? != 2 ] || { hold "$f" "$(asks_why "$lane")"; return; }
+        : >"$RELAY/inbox/.exit-sent-$f"; log "EXIT sent to $lane for $f"
       elif [ -e "$RELAY/inbox/.exit-sent-$f" ] && exit_dialog "$lane"; then
         # Claude Code asks before exiting when background work (a shell, a scheduled wake-up) is still running.
         # The lane has run `done` (or was told to exit), so its background work is finished business: choose
@@ -8207,15 +8294,18 @@ cmd_relay() {
     fi
     is_shell "$lane" || { hold "$f" "lane $lane is at '$(pane_cmd "$lane")'"; return; }
     if is_remote "$lane"; then   # the launch runs here and types its script into the lane's session on the host
-      local out; out="$("$SELF" launch "$lane" "$file" "$model" "$mode" 2>&1)" || { hold "$f" "the launch failed: $(tail -n 1 <<<"$out")"; return; }
-      sent "$f" "launched $lane $file $model $mode on $(lane_host "$lane")"; LAUNCHED[$lane]="$(date +%s)"
-      claims_kept && claims_take "$lane" "$file" "$mode"
+      local out; BUSY=1
+      out="$(guarded "$f" "$SELF" launch "$lane" "$file" "$model" "$mode" 2>&1)" || { hold "$f" "the launch failed: $(tail -n 1 <<<"$out")"; return; }
+      launched "$f" "$lane" "launched $lane $file $model $mode on $(lane_host "$lane")" "$(date +%s)"
     else
-      type_line "$lane" "$(printf '%q' "$SELF") launch $lane $file $model $mode" && { sent "$f" "launched $lane $file $model $mode"; LAUNCHED[$lane]="$(date +%s)"; LAST_LAUNCH="${LAUNCHED[$lane]}"
-        claims_kept && claims_take "$lane" "$file" "$mode"; }   # now, not when the lane's launch runs: the next file this poll sees it
+      deliver "$f" "$lane" lane_run "$(printf '%q' "$SELF") launch $lane $file $model $mode $f" || return 0
+      LAUNCHED[$lane]="$(date +%s)"; LAST_LAUNCH="${LAUNCHED[$lane]}"
+      # Out only when the lane says it has started, which takes a moment. If not, the next polls look (taken_up).
+      local i; for ((i = 0; i < 30; i++)); do [ -e "$RELAY/inbox/.started-$f" ] || [ -n "$STOP_SIG" ] && break; sleep 0.1; done
+      [ -e "$RELAY/inbox/.started-$f" ] || { hold "$f" "typed into lane $lane; waiting for the lane to start it"; return 0; }
+      launched "$f" "$lane" "launched $lane $file $model $mode" "${LAUNCHED[$lane]}"
     fi
-    [ -e "$RELAY/inbox/.exit-sent-$f" ] && mv -f -- "$RELAY/inbox/.exit-sent-$f" "$RELAY/sent/.exit-sent-$f"
-    [ -e "$RELAY/inbox/.armed-$f" ] && mv -f -- "$RELAY/inbox/.armed-$f" "$RELAY/sent/.armed-$f"
+    claims_kept && claims_take "$lane" "$file" "$mode"   # now, not when the lane's launch gets there: the next file this poll sees it
     return 0
   }
 
@@ -8286,8 +8376,8 @@ cmd_relay() {
     exec "$SELF" relay ${RELAY_ARGS[@]+"${RELAY_ARGS[@]}"}
   }
   trap 'dash_stop; log "EXIT relay (pid $$)"' EXIT
-  trap 'log "TERM relay (pid $$)"; exit 143' TERM
-  trap 'log "HUP relay (pid $$)"; exit 129' HUP   # its window was closed
+  trap 'relay_stop TERM' TERM
+  trap 'relay_stop HUP' HUP   # its window was closed
   echo "$VERSION" >"$RELAY/log/relay.version"
   log "START relay $VERSION (pid $$) lanes: $LANES${HOLD_FILE:+ hold file: $HOLD_FILE}${WAKE_CMD:+ wake: on}"
   local PRESSURE_SEEN="" LAST_LAUNCH=""
@@ -8319,7 +8409,7 @@ cmd_relay() {
     [ $((n % 6)) -eq 0 ] && snapshot
     watch_panes
     watch_states
-    api_resume
+    api_resume; unbusy
     [ $((n % 12)) -eq 5 ] && lock_watch
     [ $((n % 12)) -eq 7 ] && { marker_sweep; gone_watch; }
     if [ -n "$HOLD_FILE" ] || pressure_on; then   # logged once per change; not passed to ON_CHANGE (that hook is per lane)
@@ -8342,8 +8432,8 @@ cmd_relay() {
     tq_tick   # after the gates are set, before the inbox: a shared task goes out in the poll its lane comes free
     [ $((n % 3)) -eq 1 ] && scale_tick   # after the shared queue has handed out what it can
     if inbox_lock; then   # not while a withdraw is taking a file out; the next poll comes soon enough
-      for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] || continue; handle "$(basename -- "$p")"; done
-      inbox_unlock
+      for p in "$RELAY"/inbox/*.txt; do [ -e "$p" ] || continue; handle "$(basename -- "$p")"; [ -z "$STOP_SIG" ] || break; done
+      inbox_unlock; unbusy
     fi
     [[ $MERGE_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % MERGE_EVERY)) -eq 2 ] && merge_tick
     [ $((n % 6)) -eq 3 ] && plan_watch

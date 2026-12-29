@@ -5,10 +5,10 @@
 set -uo pipefail
 ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
 CCP="$ROOT/bin/cc-parallel"
-WORK="$(cd -P -- "$(mktemp -d "${TMPDIR:-/tmp}/ccp-aw.XXXXXX")" && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ccp-aw.XXXXXX")" && WORK="$(cd -P -- "$WORK" && pwd)" && [ -n "$WORK" ] || { echo "no scratch directory" >&2; exit 1; }
 export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"
 T="${TMPDIR:-/tmp}"; [ "${#T}" -le 50 ] || T=/tmp
-TMUX_TMPDIR="$(mktemp -d "${T%/}/ccpaw.XXXX")"; export TMUX_TMPDIR
+TMUX_TMPDIR="$(mktemp -d "${T%/}/ccpaw.XXXX")" || { echo "no directory for the test's own tmux server" >&2; exit 1; }; export TMUX_TMPDIR
 mkdir -p "$HOME/Downloads" "$WORK/bin" "$WORK/power/AC" "$WORK/power/BAT0" "$WORK/power/mouse" "$WORK/power/usbc" "$WORK/lid"
 unset TMUX
 MAC=""; [ "$(uname -s)" = Darwin ] && MAC=1

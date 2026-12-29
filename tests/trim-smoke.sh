@@ -5,7 +5,7 @@
 set -uo pipefail
 ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
 CCP="$ROOT/bin/cc-parallel"
-WORK="$(cd -P -- "$(mktemp -d "${TMPDIR:-/tmp}/ccp-trim.XXXXXX")" && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ccp-trim.XXXXXX")" && WORK="$(cd -P -- "$WORK" && pwd)" && [ -n "$WORK" ] || { echo "no scratch directory" >&2; exit 1; }
 REAL_HOME="$HOME"
 export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"
 export CARGO_HOME="${CARGO_HOME:-$REAL_HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$REAL_HOME/.rustup}"

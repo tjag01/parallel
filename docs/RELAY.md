@@ -62,7 +62,8 @@ The file itself is never typed and never executed. The agent reads it, so the ag
 fix-login-redirect.md opus task 9b01d4aa exit
 ```
 The fields are the file, the model, the mode and the sha8, plus an optional `exit`.
-- When the lane is at a shell, the relay types `cc-parallel launch <lane> <file> <model> <mode>`.
+- When the lane is at a shell, the relay types `cc-parallel launch <lane> <file> <model> <mode> <inbox file>`. With that
+  last word, one inbox file starts at most once, and not at all after it was taken back.
 - With `exit`, a lane that is still running Claude Code gets `/exit` first, and the launch follows once the shell is
   back.
 - If Claude Code answers the `/exit` with a question, the relay answers only two, each by its exact words: the
@@ -113,7 +114,25 @@ Every check runs before anything is typed. A file that fails one is moved to `re
   "Machine pressure" below.
 
 Before it types, the relay clears the lane's input line (Ctrl-U), so a half-typed draft or a ghost suggestion in the
-prompt never merges with the delivered sentence.
+prompt never merges with the delivered sentence. It does the same at a shell before a launch.
+
+## Never an answer, and never twice
+
+**A lane that is asking something is not typed into.** While Claude Code shows a permission prompt, a question or a plan
+to approve, Enter would pick the option it stands on, mostly "Yes". So a relay line and `/exit` are held
+(`HOLD … lane A is asking something`) until someone answers in the lane. The relay looks before it types and again just
+before Enter; a prompt that opens in the last few hundredths of a second can still get the Enter. It recognises the prompts
+of Claude Code by their numbered list or their "esc to cancel" line. Other agents (`AGENT`) are not checked.
+
+**What was typed is not typed again.** Before the first key the relay writes `inbox/.typing-<file>`, and after Enter it
+marks it as typed. A closed relay window, `kill`, or even `kill -9` lets the line finish. The next relay then files the
+delivery instead of repeating it. Only a line that never got its Enter (a power cut) is typed again, after 15 seconds and
+with a `RETYPE` line in the log.
+
+**A launch is `SENT` once the lane has started it**, which it says with `inbox/.started-<file>`. Until then the launch stays
+in the inbox (`waiting for the lane to start it`). If nothing starts, it is typed again after a minute and then every ten,
+each time with a `WARN` line: look at the lane's window, or take the launch back with `cc-parallel withdraw`. A lane on
+another machine counts as started when the line was typed there.
 
 ## Stopping and starting
 
@@ -235,7 +254,7 @@ wakes once: it wakes again only after it has cleared and come back. `CONFLICT_WA
 no event; or name `CONFLICT` in `WAKE_QUIET_NAMES` to let it ride the next batch.
 
 **Batches.** Each event is one line in `wake/pending`. When a pending event is not quiet (`WAKE_QUIET_NAMES`, default
-`LESSON`; `PAUSED` too before 0.2.66), the relay starts a detached batch and goes straight back to its loop. The batch:
+`LESSON`; `PAUSED` too before 0.2.67), the relay starts a detached batch and goes straight back to its loop. The batch:
 
 1. gathers events (see *Adaptive cadence* below; with `WAKE_ADAPTIVE="off"` it just sleeps `WAKE_BATCH_SLEEP`
    seconds), so events that come together make one run;

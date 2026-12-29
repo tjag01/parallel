@@ -6,10 +6,10 @@
 set -uo pipefail
 ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
 CCP="$ROOT/bin/cc-parallel"
-WORK="$(cd -P -- "$(mktemp -d "${TMPDIR:-/tmp}/ccp-dk.XXXXXX")" && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ccp-dk.XXXXXX")" && WORK="$(cd -P -- "$WORK" && pwd)" && [ -n "$WORK" ] || { echo "no scratch directory" >&2; exit 1; }
 export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"
 T="${TMPDIR:-/tmp}"; [ "${#T}" -le 50 ] || T=/tmp
-TMUX_TMPDIR="$(mktemp -d "${T%/}/ccpdk.XXXX")"; export TMUX_TMPDIR
+TMUX_TMPDIR="$(mktemp -d "${T%/}/ccpdk.XXXX")" || { echo "no directory for the test's own tmux server" >&2; exit 1; }; export TMUX_TMPDIR
 mkdir -p "$HOME/Downloads" "$WORK/bin"
 unset TMUX
 pass=0; fail=0

@@ -6,7 +6,7 @@
 set -uo pipefail
 ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
 CCP="$ROOT/bin/cc-parallel"
-WORK="$(cd -P -- "$(mktemp -d "${TMPDIR:-/tmp}/ccp-ba.XXXXXX")" && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ccp-ba.XXXXXX")" && WORK="$(cd -P -- "$WORK" && pwd)" && [ -n "$WORK" ] || { echo "no scratch directory" >&2; exit 1; }
 export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state" WORK
 export GIT_ALLOW_PROTOCOL=file   # git reaches only repositories on this disk
 cd "$WORK" || exit 1

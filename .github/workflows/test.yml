@@ -21,6 +21,10 @@ jobs:
         run: bash tests/install-smoke.sh
       - name: smoke test (stub claude)
         run: bash tests/smoke.sh
+      - name: test scripts stop without a scratch directory
+        run: bash tests/guard-smoke.sh
+      - name: what the relay types arrives once and answers nothing
+        run: bash tests/delivery-smoke.sh
       - name: the secret file rules
         run: bash tests/secrets-smoke.sh
       - name: lanes on another machine (stand-in ssh)
@@ -90,6 +94,10 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/install-smoke.sh
       - name: smoke test (stub claude)
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/smoke.sh
+      - name: test scripts stop without a scratch directory
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/guard-smoke.sh
+      - name: what the relay types arrives once and answers nothing
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/delivery-smoke.sh
       - name: the secret file rules
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/secrets-smoke.sh
       - name: lanes on another machine (stand-in ssh)

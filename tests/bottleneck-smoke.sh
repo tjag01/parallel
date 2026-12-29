@@ -7,7 +7,7 @@
 set -uo pipefail
 ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
 CCP="$ROOT/bin/cc-parallel"
-WORK="$(cd -P -- "$(mktemp -d "${TMPDIR:-/tmp}/ccp-bn.XXXXXX")" && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ccp-bn.XXXXXX")" && WORK="$(cd -P -- "$WORK" && pwd)" && [ -n "$WORK" ] || { echo "no scratch directory" >&2; exit 1; }
 export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/home/.config" XDG_STATE_HOME="$WORK/home/.local/state"
 mkdir -p "$HOME/Downloads"
 unset TMUX CLAUDE_CONFIG_DIR

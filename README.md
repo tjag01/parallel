@@ -498,6 +498,15 @@ uninstall. It also drives `cc-parallel init` with typed answers and runs its dem
 that `install.sh`'s pin matches `bin/cc-parallel` while their versions agree.
 
 ```
+bash tests/delivery-smoke.sh
+```
+
+This stops the relay at the worst moments (between typing a line and filing it, before its Enter, while the shared queue
+gives a task out) and checks that each note and launch arrives once. It also checks that nothing is typed into a lane that
+shows a permission prompt. `bash tests/guard-smoke.sh` checks that every test script stops when it cannot make its scratch
+directory, because one that went on would stop the default tmux server.
+
+```
 bash tests/review-merge-smoke.sh
 ```
 
@@ -575,6 +584,15 @@ bash tests/remote-smoke.sh
 This checks lanes on another machine with a stand-in `ssh`: the "host" runs each command here, as another home with
 its own tmux server. It covers the launch there, the hooks' state, a relay line, STOP files, reports coming back,
 `done` and a follow-on, the host's hold file, a host that goes away and comes back, and restore after both reboot.
+
+```
+bash tests/real-claude.sh
+```
+
+This one runs the real `claude`, and is the only test that does. It checks what Parallel relies on Claude Code itself
+for: which files and commands a review, planner or closing round's permission rules let through, the hooks, `done`,
+resuming a session, the spend cap's block, a wake round, and the name tmux gives its pane. It needs a signed-in
+`claude` and spends tokens, so it is not in CI; run it before a release ([docs/RELEASING.md](docs/RELEASING.md)).
 
 ## Licence
 

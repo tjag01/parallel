@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.66 (25 Dec 2026)
+## 0.2.67 (29 Dec 2026)
 
 The Claude chat you supervise from can now be told when a lane finishes, stops, pauses, reaches its cap, ends or goes
 quiet. Before, only a separate background round heard of it. Off by default. See [docs/CHAT.md](docs/CHAT.md).
@@ -15,6 +15,24 @@ quiet. Before, only a separate background round heard of it. Off by default. See
 - **`ON_CHANGE` gets `WHY` and `TASK`**, so a desktop notice can say "lane F (Q12) stopped", and it also runs when a session
   ends mid-task.
 - Tests: `tests/chat-smoke.sh`, in CI on Linux and macOS.
+
+## 0.2.66 (29 Dec 2026)
+
+What the relay types arrives once, and never answers a question for you. Five ways to lose or repeat work, found by an
+audit and shown in a scratch copy, are closed. No new setting.
+
+- **A lane that asks something gets no Enter.** A note (or `/exit`) typed while Claude Code showed a permission prompt
+  pressed "1. Yes": the command ran and the note was lost. Both are now held until the prompt is answered, and the relay
+  looks again just before Enter.
+- **A relay stopped while it types** (a closed window, a kill, a crash) no longer sends a note twice, starts a task twice
+  or ends the session it has just started. It finishes the line, and the next relay sees that it went out.
+- **`launched` means started.** The relay logs a launch as sent once the lane has begun it. It clears the shell's line
+  first, and a launch that does not start is typed again after a minute, with a `WARN`.
+- **The shared queue** writes down which lane has a task before the launch is out, so a relay killed in between cannot
+  give it to a second lane.
+- **Test scripts stop** when a scratch directory cannot be made. They went on with an empty path, and the clean-up at
+  their end then stopped the default tmux server: on a full disk, your lanes.
+- Tests: `tests/delivery-smoke.sh` (36 checks) and `tests/guard-smoke.sh`, in CI on Linux and macOS.
 
 ## 0.2.65 (23 Dec 2026)
 
