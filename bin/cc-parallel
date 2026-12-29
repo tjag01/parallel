@@ -6296,7 +6296,9 @@ cmd_queue() {
 # MERGE_TEST, then fast-forwarded. A batch that fails is split, so only the branch that breaks it goes back. It never
 # touches a lane's worktree or branch. While a lane's work waits for its review or its landing, a launch queued for it
 # --after-done waits too (LAND_GATE), so a fix request reaches the session that wrote the code.
-#   $REVIEWS/<lane>-<sha12>/  info, state, diff.patch, log.txt, prompt.txt, verdict.md, round.log
+#   $REVIEWS/<lane>-<sha12>/  info, state, diff.patch, log.txt, prompt.txt, verdict.md, round.log,
+#                             runner and round.pid ("<pid> <start>" of who runs the round, and of the round), restarts
+#   $REVIEWS/.seen-<lane>     the epoch of the lane's last done that was dealt with; .try-<lane>: one being dealt with
 #   $REVIEWS/log              <epoch> <lane> <sha12> <code> <approve|changes|error> <round> <by>
 #   $MERGE/queue              <epoch> <lane> <sha> <code> <review id or ->, oldest first
 #   $MERGE/log                <epoch> <lane> <sha12> <code> <landed|conflict|failed|already> <new sha12 or -> <detail>
@@ -6326,15 +6328,20 @@ done_latest() { # lane -> DN_EPOCH DN_CODE of its newest `done` (.done, or the c
   done
   return 0
 }
-mk_lock() { # DIR: a mkdir lock holding our pid; one whose pid is gone is taken over. 1: someone else holds it
-  local p=""; if mkdir "$1" 2>/dev/null; then echo $$ >"$1/pid"; return 0; fi
-  [ -f "$1/pid" ] && read -r p <"$1/pid"
-  if [[ $p =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null; then return 1; fi
-  [ -z "$p" ] && [ $(( $(date +%s) - $(mtime "$1" || date +%s) )) -lt 10 ] && return 1   # just made, its pid not written yet
+proc_note() { printf '%s %s\n' "$$" "$(TZ=UTC0 slot_born "$$")"; }   # -> "PID BORN" of this process (UTC: a Mac tells BORN in local time, and Macs travel)
+proc_is() { # PID BORN -> 0 while that very process runs. After a reboot another one may have its pid; when BORN is not known, the pid decides
+  local b; pid_alive "$1" || return 1; [ -n "${2:-}" ] || return 0
+  b="$(TZ=UTC0 slot_born "$1")"; [ -z "$b" ] || [ "$b" = "$2" ]
+}
+mk_lock() { # DIR: a mkdir lock holding our pid; one whose process is gone is taken over. 1: someone else holds it
+  if mkdir "$1" 2>/dev/null; then echo $$ >"$1/pid"; return 0; fi
+  lock_held "$1" && return 1
+  [ ! -s "$1/pid" ] && [ $(( $(date +%s) - $(mtime "$1" || date +%s) )) -lt 10 ] && return 1   # just made, its pid not written yet
   rm -rf -- "${1:?}"; mkdir "$1" 2>/dev/null && { echo $$ >"$1/pid"; return 0; }; return 1
 }
-lock_held() { local p=""; [ -f "$1/pid" ] && read -r p <"$1/pid"; [[ $p =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null; }
-q_lock() { local i; for i in $(seq 1 50); do mk_lock "$MERGE/queue.lock" && return 0; sleep 0.1; done; return 1; }
+lock_born() { TZ=UTC0 slot_born "$$" >"$1/born"; return 0; }   # DIR, ours: note our start too, so that no other process with our pid holds it after a reboot
+lock_held() { local p="" b=""; [ -f "$1/pid" ] && read -r p <"$1/pid"; [ -f "$1/born" ] && read -r b <"$1/born"; proc_is "$p" "$b"; }
+q_lock() { local i; for i in $(seq 1 50); do mk_lock "$MERGE/queue.lock" && { lock_born "$MERGE/queue.lock"; return 0; }; sleep 0.1; done; return 1; }
 q_unlock() { rm -rf -- "${MERGE:?}/queue.lock"; }
 detach() { if command -v setsid >/dev/null 2>&1; then setsid -f "$@" </dev/null >/dev/null 2>&1; else nohup "$@" </dev/null >/dev/null 2>&1 & fi; }
 land_event() { # NAME PATH LANE ON_CHANGE-EVENT: a wake event and ON_CHANGE for a review or merge outcome
@@ -6372,26 +6379,45 @@ note_name() { # NAME.md...
   blog "NOTE not written: no free name for $f in $PROMPT_DIR"; return 1; }
 send_back() { inbox_put "$1" relay "$2 $(sha8 "$PROMPT_DIR/$2")" >/dev/null && blog "SEND-BACK $1: $2"; }   # LANE FILE: "read FILE", typed by the relay
 
+put_line() { printf '%s\n' "$2" >"$1.new" && mv -f -- "$1.new" "$1"; }   # FILE TEXT: there whole or not at all
+LANDED_TRIES=5   # how often one done is taken in when the relay is stopped, or something fails, half way
 landed_watch() { # the relay, every poll before the inbox: a lane's new `done` is reviewed, or queued to land
+  # .seen-<lane> is the last done dealt with, written after the work, so a relay stopped half way does it again. Before the
+  # work, .try-<lane> notes "DONE-EPOCH TRIES COMMIT": the commit, as the lane may have moved on by the next try.
   review_on || merge_on || return 0
   mkdir -p "$REVIEWS" "$MERGE" || return 0
-  [ -f "$REVIEWS/.since" ] || date +%s >"$REVIEWS/.since"   # dones from before the feature was turned on are left alone
-  local l seen since; read -r since <"$REVIEWS/.since"
+  local l seen since="" e n head; [ -f "$REVIEWS/.since" ] && read -r since <"$REVIEWS/.since"
+  [[ $since =~ ^[0-9]+$ ]] || { since="$(date +%s)"; put_line "$REVIEWS/.since" "$since" || return 0; }   # dones from before the feature was turned on are left alone
   for l in $LANES; do
     done_latest "$l"; [ "$DN_EPOCH" -gt 0 ] || continue
-    seen="$since"; [ -f "$REVIEWS/.seen-$l" ] && read -r seen <"$REVIEWS/.seen-$l"
-    [ "$DN_EPOCH" -gt "${seen:-0}" ] || continue
-    printf '%s\n' "$DN_EPOCH" >"$REVIEWS/.seen-$l"
-    landed_new "$l" "$DN_CODE"
+    seen=""; [ -f "$REVIEWS/.seen-$l" ] && read -r seen <"$REVIEWS/.seen-$l"
+    [[ $seen =~ ^[0-9]+$ ]] && [ "$seen" -ge "$since" ] || seen="$since"   # not there, or cut short by a power cut
+    [ "$DN_EPOCH" -gt "$seen" ] || continue
+    e=""; n=""; head=""; [ -f "$REVIEWS/.try-$l" ] && read -r e n head <"$REVIEWS/.try-$l"
+    if [ "$e" != "$DN_EPOCH" ] || ! [[ $n =~ ^[0-9]+$ ]]; then
+      n=0; head=""; is_remote "$l" || head="$(cgit -C "$(lane_dir "$l")" rev-parse -q --verify HEAD 2>/dev/null)"
+    fi
+    put_line "$REVIEWS/.try-$l" "$DN_EPOCH $((n + 1)) $head" || continue   # a full disk, say: nothing is lost, it waits
+    if [ "$n" -gt 0 ] && landed_before "$l" "$DN_EPOCH" "$head"; then blog "REVIEW $l: $DN_CODE ${head:0:8} was taken in just before the relay stopped; not done twice"
+    elif [ "$n" -ge "$LANDED_TRIES" ]; then
+      blog "REVIEW $l: $DN_CODE could not be taken in, $n tries; given up. By hand: cc-parallel review $l, or merge add $l"; gate_clear "$l" "its work waits for you"
+    else landed_new "$l" "$DN_CODE" "$head" || { gate_set "$l" "merge $head"; continue; }; fi   # tried again at the next poll; its next task waits
+    put_line "$REVIEWS/.seen-$l" "$DN_EPOCH"
   done
   return 0
 }
-landed_new() { # LANE CODE: the lane's task said done: review its commits, or queue them to land
-  local l="$1" code="$2" d head base n br t
+landed_before() { # LANE DONE-EPOCH SHA: a relay that was stopped had this done's review made, or its commit queued (and maybe landed)
+  local r="$REVIEWS/$1-${3:0:12}" q; [ -n "$3" ] || return 1
+  if review_on; then q="$(kv "$r/info" queued)"; [ -s "$r/state" ] && [ "${q:-0}" -ge "$2" ]
+  else awk -v s="$3" -v e="$2" '($3 == s || $3 == substr(s, 1, 12)) && $1 >= e { f = 1 } END { exit !f }' <(cat -- "$MERGE/queue" "$MERGE/log" 2>/dev/null); fi
+}
+landed_new() { # LANE CODE COMMIT: the lane's task said done: review its commits, or queue them to land; 1 when that failed
+  # Safe to do again after a relay was stopped anywhere in it.
+  local l="$1" code="$2" d head="$3" base n br t
   case "$code" in REVIEW-*) return 0 ;; esac   # a review task's own done: it wrote a verdict, not commits
   gate_clear "$l" "lane $l ran done again"
   if is_remote "$l"; then blog "REVIEW $l: $code ran on $(lane_host "$l"); review and the merge queue cover local lanes only"; return 0; fi
-  d="$(lane_dir "$l")"; head="$(cgit -C "$d" rev-parse -q --verify HEAD 2>/dev/null)" || return 0
+  d="$(lane_dir "$l")"; [ -n "$head" ] || return 0
   base="$(land_base)"; [ -n "$base" ] || { blog "REVIEW $l: no target branch to measure $code against (set MERGE_TARGET)"; return 0; }
   br="$(cgit -C "$d" symbolic-ref -q --short HEAD 2>/dev/null)"; t="$(merge_target 2>/dev/null)"
   if [ -n "$br" ] && [ "$br" = "$t" ] && ! handover_on; then blog "REVIEW $l: $code was committed on $t itself: nothing to review or land"; return 0; fi
@@ -6533,8 +6559,8 @@ review_base() { # DIR SHA -> the target to measure SHA against when review_own k
 }
 review_add() { # LANE SHA CODE [STATE]: a review directory with the commits and the diff; review_tick hands it out
   local l="$1" sha="$2" code="$3" id r d base mb="" round task="" kb own=() h prev="" gaps="" rest i ho=""
-  id="$l-${sha:0:12}"; r="$REVIEWS/$id"; [ -e "$r" ] && return 0
-  mkdir -p "$r" || return 0
+  id="$l-${sha:0:12}"; r="$REVIEWS/$id"; [ -s "$r/state" ] && return 0   # its state is written last: without one it was left half made, and is made again
+  mkdir -p "$r" || return 1
   d="$(lane_dir "$l")"; base="$(review_base "$d" "$sha")"
   local fmt='commit %H%nAuthor: %an <%ae>%nDate:   %ad%n%n    %s%n'
   if handover_on && [ "$(handover_ahead "$d" "$sha")" != 0 ]; then ho=1; [ -n "${4:-}" ] || handover_supersede "$l" "$code" "$id"; fi
@@ -6567,9 +6593,10 @@ review_add() { # LANE SHA CODE [STATE]: a review directory with the commits and 
     [ -z "$ho" ] || echo handover=1
     printf 'branch=%s\nqueued=%s\n' "$(cgit -C "$d" symbolic-ref -q --short HEAD 2>/dev/null || echo detached)" "$(date +%s)"; } >"$r/info"
   [ -z "${4:-}" ] || echo "$REVIEW_RETRIES" >"$r/tries"   # by hand: you see the error, so it is not retried behind your back
-  echo "${4:-queued}" >"$r/state"
-  [ -n "${4:-}" ] || gate_set "$l" "review $id"
+  [ -n "${4:-}" ] || gate_set "$l" "review $id"   # before the state: from then on whoever reviews it opens the gate
+  put_line "$r/state" "${4:-queued}" || return 1
   blog "REVIEW $l: $code ${sha:0:8} queued (round $round, $(grep -c '^commit ' "$r/log.txt") commit(s), by ${4:+hand, }$REVIEW_BY)"
+  return 0
 }
 verdict_of() { # file -> approve | changes | nothing (no verdict line)
   [ -f "$1" ] || return 0
@@ -6619,20 +6646,53 @@ review_tick() { # the relay, every poll: hand queued reviews out, collect lane v
         elif [ $(( $(date +%s) - ${b:-0} )) -ge "$REVIEW_TIMEOUT" ]; then
           rm -f -- "${STATUS:?}/${a:?}.reviewing"; review_finish "$r" "lane $a" "no verdict from lane $a in ${REVIEW_TIMEOUT}s"
         fi ;;
+      running|"") review_gone "$r" "$a" "$b" ;;
     esac
   done
   [ -n "$want_round" ] && ! lock_held "$REVIEWS/run.d" && detach "$SELF" review run
   return 0
 }
-review_round() { # REVIEW-DIR: a headless Claude Code round writes verdict.md (it may read, and write that one file)
+REVIEW_RESTARTS=2   # how often a review whose runner was stopped goes back in line: a round may be what takes the machine down
+review_gone() { # REVIEW-DIR STARTED MODEL: a review in "running" (or with its state cut short) whose runner was killed or did not
+  # survive a reboot: use the verdict its round left, or put it back in line. A live runner, or a round that outlived its
+  # runner, is left alone.
+  local r="$1" at="$2" m="round${3:+ $3}" age rn="" p="" b="" rby="" l say st=""
+  [[ $at =~ ^[0-9]+$ ]] || at="$(mtime "$r/state")"
+  age=$(( $(date +%s) - ${at:-0} )); [ "$age" -ge 0 ] && [ "$age" -lt 5 ] && return 0   # just started: its round has not noted its pid yet
+  if [ -f "$r/runner" ]; then read -r p b rby <"$r/runner"; proc_is "$p" "$b" && return 0
+  elif lock_held "$REVIEWS/run.d" || [ "$age" -lt $((REVIEW_TIMEOUT + 90)) ]; then return 0; fi   # started by an older version, which did not note its runner
+  p=""; b=""; [ -f "$r/round.pid" ] && read -r p b <"$r/round.pid"
+  if proc_is "$p" "$b"; then   # past its time limit nothing else may be left to stop it
+    [ -n "$b" ] && [ "$age" -ge $((REVIEW_TIMEOUT + 90)) ] && kill -9 "$p" 2>/dev/null
+    return 0
+  fi
+  read -r st _ <"$r/state"; case "$st" in running|"") ;; *) return 0 ;; esac   # it finished, and its runner ended, while this looked
+  l="$(kv "$r/info" lane)"; say="REVIEW $l: $(kv "$r/info" code)"
+  if [ -f "$r/superseded" ]; then echo superseded >"$r/state"; blog "$say's runner was stopped; it was handed over again meanwhile, and the newer review decides"; return 0; fi
+  if verdict_whole "$r/verdict.md"; then blog "$say's runner was stopped, but its round had written the verdict: used"; review_finish "$r" "$m"; return 0; fi
+  # By hand: it is not run again behind your back, as with any other error of such a review.
+  [ "$rby" != hand ] || { review_finish "$r" "$m" "it was stopped before it was done" final; return 0; }
+  [ -f "$r/restarts" ] && read -r rn <"$r/restarts"; [[ $rn =~ ^[0-9]+$ ]] || rn=0
+  [ "$rn" -lt "$REVIEW_RESTARTS" ] || { review_finish "$r" "$m" "its runner was stopped before it was done, and that after $rn restarts"; return 0; }
+  put_line "$r/restarts" "$((rn + 1))" || return 0
+  rm -f -- "${r:?}/verdict.md"
+  put_line "$r/state" "round $(date +%s)" && blog "$say's runner was stopped before the review was done; back in line (restart $((rn + 1)) of $REVIEW_RESTARTS)"
+}
+verdict_whole() { # FILE -> 0 when a round that was cut off left all that is needed: an approval, or "changes" with what to change
+  case "$(verdict_of "$1")" in approve) return 0 ;; changes) [ "$(grep -c '[^[:space:]]' "$1")" -gt 1 ] ;; *) return 1 ;; esac
+}
+review_round() { # REVIEW-DIR [hand]: a headless Claude Code round writes verdict.md (it may read, and write that one file)
   local r="$1" m rc d
   m="$(floored "$REVIEW_MODEL")" || { review_finish "$r" round "REVIEW_MODEL $REVIEW_MODEL is below MODEL_FLOOR $MODEL_FLOOR (refuse)" final; return 0; }
   d="$(kv "$r/info" dir)"; review_prompt "$r" "$r/verdict.md" >"$r/prompt.txt"
-  printf 'running %s %s\n' "$(date +%s)" "$m" >"$r/state"
+  rm -f -- "${r:?}/round.pid"; put_line "$r/runner" "$(proc_note)${2:+ $2}"   # whose round it is, for review_gone
+  put_line "$r/state" "running $(date +%s) $m"
   blog "REVIEW $(kv "$r/info" lane): $(kv "$r/info" code) round started ($m)"
   # As plan close: headless, allowed nothing that would ask. The prompt goes on stdin, named inside the command.
   # Edit(path), not Write(path), is what lets the Write tool make this one file (see plan new).
-  ( cd "$d" && run_timeout "$REVIEW_TIMEOUT" bash -c '"$@" <"$0"' "$r/prompt.txt" "$CLAUDE_BIN" -p --model "$m" --settings "{$(secret_settings)}" \
+  # It notes its own pid, which claude keeps (exec): the round can outlive a runner that is killed.
+  ( cd "$d" && run_timeout "$REVIEW_TIMEOUT" bash -c "$(declare -f slot_born)"'
+      printf "%s %s\n" "$$" "$(TZ=UTC0 slot_born "$$")" >"${0%/*}/round.pid"; exec "$@" <"$0"' "$r/prompt.txt" "$CLAUDE_BIN" -p --model "$m" --settings "{$(secret_settings)}" \
       --permission-mode dontAsk --add-dir "$r" --add-dir "$PROMPT_DIR" \
       --allowedTools "Read,Grep,Glob,Bash(git log *),Bash(git show *),Bash(git diff *),Bash(git -C $d log *),Bash(git -C $d show *),Bash(git -C $d diff *),Edit(/$r/verdict.md)" >"$r/round.log" 2>&1 )
   rc=$?
@@ -6684,6 +6744,7 @@ review_finish() { # REVIEW-DIR BY [ERROR [final]]: record the verdict and act on
 }
 cmd_review_run() { # the round runner: one round at a time, oldest first, while the machine is free
   mkdir -p "$REVIEWS"; mk_lock "$REVIEWS/run.d" || return 0
+  lock_born "$REVIEWS/run.d"
   trap 'rm -rf -- "${REVIEWS:?}/run.d"' EXIT
   local r st due pick q best
   while :; do
@@ -6703,9 +6764,9 @@ cmd_review_run() { # the round runner: one round at a time, oldest first, while 
 merge_add() { # LANE SHA CODE REVIEW-ID|-: join the queue (once per commit)
   mkdir -p "$MERGE"; q_lock || { blog "MERGE $1: the queue stayed locked; ${2:0:8} not queued"; return 1; }
   if [ -f "$MERGE/queue" ] && awk -v s="$2" '$3 == s { f = 1 } END { exit !f }' "$MERGE/queue"; then q_unlock; return 0; fi
-  printf '%s %s %s %s %s\n' "$(date +%s)" "$1" "$2" "$3" "${4:--}" >>"$MERGE/queue"
+  gate_set "$1" "merge $2"   # before the entry: from then on the runner may land it and open the gate
+  printf '%s %s %s %s %s\n' "$(date +%s)" "$1" "$2" "$3" "${4:--}" >>"$MERGE/queue" || { q_unlock; return 1; }
   local n; n="$(grep -c '' "$MERGE/queue")"; q_unlock
-  gate_set "$1" "merge $2"
   blog "MERGE $1: $3 ${2:0:8} queued to land on $(merge_target 2>/dev/null || echo '?') (position $n)"
 }
 merge_drop() { # SHA: take its entry out of the queue
@@ -6960,6 +7021,7 @@ cmd_merge_run() { # the runner: the queue's entries in order, up to MERGE_BATCH 
   need_repo; mkdir -p "$MERGE"
   [ -z "${CC_PARALLEL_LANE:-}" ] || unset GIT_CONFIG_COUNT   # typed in a lane: its no-push guard is not for the queue
   mk_lock "$MERGE/run.d" || { echo "merge: a run is going already (pid $(cat "$MERGE/run.d/pid" 2>/dev/null))"; return 0; }
+  lock_born "$MERGE/run.d"
   trap 'rm -rf -- "${MERGE:?}/run.d"' EXIT
   while [ -s "$MERGE/queue" ]; do
     machine_hold && { merge_say "waits: $HOLD_WHY"; break; }
@@ -7013,13 +7075,14 @@ cmd_review() {
          machine_hold && die "review: held: $HOLD_WHY"
          rm -f -- "$REVIEWS/$id/verdict.md"; echo "$REVIEW_RETRIES" >"$REVIEWS/$id/tries"
          echo "review $id: again, a round ($REVIEW_MODEL) in $(lane_dir "$1")"
-         review_round "$REVIEWS/$id"; echo "review $id: $(cut -d' ' -f1 "$REVIEWS/$id/state") · $REVIEWS/$id/verdict.md"; return 0
+         review_round "$REVIEWS/$id" hand; echo "review $id: $(cut -d' ' -f1 "$REVIEWS/$id/state") · $REVIEWS/$id/verdict.md"; return 0
        fi
-       [ -e "$REVIEWS/$id" ] && die "review: $id has a review already ($(cut -d' ' -f1 "$REVIEWS/$id/state")): $REVIEWS/$id"
+       [ -d "$REVIEWS/$id" ] && [ ! -s "$REVIEWS/$id/state" ] && [ $(( $(date +%s) - $(mtime "$REVIEWS/$id") )) -lt 60 ] && die "review: $id is being made right now"
+       [ -s "$REVIEWS/$id/state" ] && die "review: $id has a review already ($(cut -d' ' -f1 "$REVIEWS/$id/state")): $REVIEWS/$id"
        machine_hold && die "review: held: $HOLD_WHY"
        review_add "$1" "$AH_HEAD" "${code:-$1}" manual
        echo "review $id: a round ($REVIEW_MODEL) in $(lane_dir "$1")"
-       review_round "$REVIEWS/$id"; echo "review $id: $(cut -d' ' -f1 "$REVIEWS/$id/state") · $REVIEWS/$id/verdict.md" ;;
+       review_round "$REVIEWS/$id" hand; echo "review $id: $(cut -d' ' -f1 "$REVIEWS/$id/state") · $REVIEWS/$id/verdict.md" ;;
   esac
 }
 cmd_merge() {
