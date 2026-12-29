@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.66"
+VERSION="0.2.68"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -6669,6 +6669,12 @@ review_gone() { # REVIEW-DIR STARTED MODEL: a review in "running" (or with its s
   read -r st _ <"$r/state"; case "$st" in running|"") ;; *) return 0 ;; esac   # it finished, and its runner ended, while this looked
   l="$(kv "$r/info" lane)"; say="REVIEW $l: $(kv "$r/info" code)"
   if [ -f "$r/superseded" ]; then echo superseded >"$r/state"; blog "$say's runner was stopped; it was handed over again meanwhile, and the newer review decides"; return 0; fi
+  if [ "$st" = running ] && [ ! -f "$r/runner" ]; then   # who knows how old: what came after it may have landed, or been taken out again
+    blog "$say was left half done by a version before 0.2.68; not run again, its work may be out of date (to review the lane as it is now: cc-parallel review $l)"
+    put_line "$r/state" "error $(date +%s) $m"
+    [ "$(cat "$STATUS/$l.gate" 2>/dev/null)" = "review $(basename -- "$r")" ] && gate_clear "$l" "its review was left half done"
+    return 0
+  fi
   if verdict_whole "$r/verdict.md"; then blog "$say's runner was stopped, but its round had written the verdict: used"; review_finish "$r" "$m"; return 0; fi
   # By hand: it is not run again behind your back, as with any other error of such a review.
   [ "$rby" != hand ] || { review_finish "$r" "$m" "it was stopped before it was done" final; return 0; }
@@ -6685,7 +6691,7 @@ review_round() { # REVIEW-DIR [hand]: a headless Claude Code round writes verdic
   local r="$1" m rc d
   m="$(floored "$REVIEW_MODEL")" || { review_finish "$r" round "REVIEW_MODEL $REVIEW_MODEL is below MODEL_FLOOR $MODEL_FLOOR (refuse)" final; return 0; }
   d="$(kv "$r/info" dir)"; review_prompt "$r" "$r/verdict.md" >"$r/prompt.txt"
-  rm -f -- "${r:?}/round.pid"; put_line "$r/runner" "$(proc_note)${2:+ $2}"   # whose round it is, for review_gone
+  rm -f -- "${r:?}/round.pid" "${r:?}/finishes"; put_line "$r/runner" "$(proc_note)${2:+ $2}"   # whose round it is, for review_gone
   put_line "$r/state" "running $(date +%s) $m"
   blog "REVIEW $(kv "$r/info" lane): $(kv "$r/info" code) round started ($m)"
   # As plan close: headless, allowed nothing that would ask. The prompt goes on stdin, named inside the command.
@@ -6709,19 +6715,34 @@ review_retry() { # REVIEW-DIR WHY: the review could not run: 0 when it is set to
   printf 'round %s\n' "$(( $(date +%s) + w ))" >"$r/state"
   blog "REVIEW $(kv "$r/info" lane): $(kv "$r/info" code) could not be reviewed: $2; trying again in ${w}s (retry $n of $max)"
 }
-review_finish() { # REVIEW-DIR BY [ERROR [final]]: record the verdict and act on it
-  local r="$1" rby="$2" err="${3:-}" v l code sha round f note
+FINISH_TRIES=5   # how often acting on one verdict is tried
+review_finish() { # REVIEW-DIR BY [ERROR [final]]: act on the verdict, then record it
+  # The state comes last: a runner stopped half way leaves "running" with its verdict, and review_gone does this again. A
+  # wake event or a note may then come twice; the work joins the queue once.
+  local r="$1" rby="$2" err="${3:-}" v l code sha round n=0
   l="$(kv "$r/info" lane)"; code="$(kv "$r/info" code)"; sha="$(kv "$r/info" sha)"; round="$(kv "$r/info" round)"
   v=""; [ -n "$err" ] || v="$(verdict_of "$r/verdict.md")"
   [ -n "$v" ] || { v=error; err="${err:-no VERDICT line in $r/verdict.md$([ -s "$r/round.log" ] && printf '%s' "; what the reviewer said is in $r/round.log")}"; }
   [ "$v" = error ] && [ "${4:-}" != final ] && [ ! -f "$r/superseded" ] && review_retry "$r" "$err" && return 0
-  printf '%s %s %s\n' "$v" "$(date +%s)" "$rby" >"$r/state"
+  [ -f "$r/finishes" ] && read -r n <"$r/finishes"; [[ $n =~ ^[0-9]+$ ]] || n=0
+  put_line "$r/finishes" "$((n + 1))"
+  if [ "$n" -ge "$FINISH_TRIES" ]; then
+    blog "REVIEW $l: $code ${sha:0:8} $v, but acting on it failed or was cut off $n times: given up (by hand: cc-parallel merge add $l)"; gate_clear "$l" "its review could not be acted on"
+  else
+    blog "REVIEW $l: $code ${sha:0:8} $v (round $round, by $rby)${err:+: $err}"
+    if [ -f "$r/superseded" ]; then blog "REVIEW $l: $code ${sha:0:8} was handed over again meanwhile; the newer review decides"
+    else
+      if [ "$v" = error ]; then land_event REVIEW "$r" "$l" review-error; else land_event REVIEW "$r/verdict.md" "$l" "review-$v"; fi
+      review_act "$r" "$rby" "$v" "$l" "$code" "$sha" "$round" || return 0   # still "running": tried again
+    fi
+  fi
   printf '%s %s %s %s %s %s %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$v" "$round" "${rby// /:}" >>"$REVIEWS/log"
-  blog "REVIEW $l: $code ${sha:0:8} $v (round $round, by $rby)${err:+: $err}"
-  if [ -f "$r/superseded" ]; then blog "REVIEW $l: $code ${sha:0:8} was handed over again meanwhile; the newer review decides"; return 0; fi
-  if [ "$v" = error ]; then land_event REVIEW "$r" "$l" review-error; else land_event REVIEW "$r/verdict.md" "$l" "review-$v"; fi
+  put_line "$r/state" "$v $(date +%s) $rby"
+}
+review_act() { # REVIEW-DIR BY VERDICT LANE CODE SHA ROUND: queue the work to land, or send the findings back; 1 when it could not be queued
+  local r="$1" rby="$2" v="$3" l="$4" code="$5" sha="$6" round="$7" f note
   case "$v" in
-    approve) if merge_on; then merge_add "$l" "$sha" "$code" "$(basename -- "$r")"; else gate_clear "$l" "review approved"; fi ;;
+    approve) if merge_on; then merge_add "$l" "$sha" "$code" "$(basename -- "$r")" || return 1; else gate_clear "$l" "review approved"; fi ;;
     changes)
       if on_val "$REVIEW_SEND_BACK" && [ "$round" -lt "$REVIEW_MAX_ROUNDS" ] && lane_still_on "$l" "$code"; then
         f="$(note_name "${code}_REVIEW_${round}.md" "${code}_${l}_${sha:0:8}_REVIEW_${round}.md")" || return 0   # the second: another task of the same code has the first
@@ -6741,6 +6762,7 @@ review_finish() { # REVIEW-DIR BY [ERROR [final]]: record the verdict and act on
          gate_clear "$l" "the review could not run; its work stays unpushed"
        else gate_clear "$l" "the review could not run"; fi ;;
   esac
+  return 0
 }
 cmd_review_run() { # the round runner: one round at a time, oldest first, while the machine is free
   mkdir -p "$REVIEWS"; mk_lock "$REVIEWS/run.d" || return 0
@@ -6978,9 +7000,14 @@ bump_note() { # CODE -> the kickoff's sentence on the version and changelog when
 MERGE_MATES=""   # " LANE:CODE ..." landed together, while merge_batch records them
 batch_mate() { [ -n "$MERGE_MATES" ] && sprint_open "$1" && [[ $MERGE_MATES = *" $1:$SP_CODE "* ]]; }   # LANE: its work just landed in the same batch, on top of or under this one
 merge_result() { # ENTRY OUTCOME NEW12 DETAIL LOG [OLD NEW]: record it, tell the wake and the lanes, take it off the queue
+  # Off the queue last: a runner stopped half way leaves the entry, and the next one deals with it again (landed work is then "already" there).
+  merge_told "$@"
+  local sha; read -r _ _ sha _ <<<"$1"; merge_drop "$sha"
+}
+merge_told() { # as merge_result: all but the queue
   local _e l sha code rid out="$2" detail="$4" lg="$5" f files o ov="" n
   read -r _e l sha code rid <<<"$1"
-  merge_drop "$sha"; rm -f -- "${MERGE:?}/.said"; MERGE_SAID=""
+  rm -f -- "${MERGE:?}/.said"; MERGE_SAID=""
   printf '%s %s %s %s %s %s %s\n' "$(date +%s)" "$l" "${sha:0:12}" "$code" "$out" "$3" "$detail" >>"$MERGE/log"
   echo "== $out: $detail" >>"$lg"
   blog "MERGE $l: $code ${sha:0:8} $out: $detail"
@@ -8595,7 +8622,13 @@ wake_close() { # (under the lock, its batch gone or going) end the run on record
     while read -r p b; do
       if [ "$p" = rc ]; then rc="$b"; elif pid_alive "$p" && [ "$(TZ=UTC0 slot_born "$p")" = "$b" ]; then live=1; fi
     done <"$f"
-    [ -n "$rc" ] || [ -z "$live" ] || return 1
+    if [ -z "$rc" ] && [ -n "$live" ]; then
+      age=$(( $(date +%s) - $(mtime "$f" || date +%s) )); [ "$age" -ge $((WAKE_TIMEOUT + 90)) ] || return 1
+      while read -r p b; do   # long past its time, and nothing else is left to stop it
+        pid_alive "$p" && [ -n "$b" ] && [ "$(TZ=UTC0 slot_born "$p")" = "$b" ] && kill -9 "$p" 2>/dev/null
+      done <"$f"
+      rc=124
+    fi
   else   # its run has not said its pid yet: it may be about to
     age=$(( $(date +%s) - $(mtime "$WAKE/run" || echo 0) )); [ "$age" -lt 0 ] || [ "$age" -ge 10 ] || return 1
   fi

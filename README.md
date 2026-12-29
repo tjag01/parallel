@@ -536,6 +536,15 @@ shows a permission prompt. `bash tests/guard-smoke.sh` checks that every test sc
 directory, because one that went on would stop the default tmux server.
 
 ```
+bash tests/events-smoke.sh
+bash tests/review-restart-smoke.sh
+```
+
+These kill the relay, a wake run, a review's runner and the merge runner at chosen points. The first checks that each
+lane's STOP, finish or ended turn is still reported once. The second checks that finished work still gets its review and
+its landing, once each.
+
+```
 bash tests/review-merge-smoke.sh
 ```
 

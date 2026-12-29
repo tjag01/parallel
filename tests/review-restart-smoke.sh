@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/review-restart-smoke.sh: finished work gets its review and its landing, once each, whatever stops the relay or the
 # review's runner. Stand-ins for git, grep and mv stop the relay at an exact point; a stub claude is the reviewer.
-# Its four parts run side by side, each with a home, a tmux server and a relay of its own: PARTS="2" runs only that one.
+# Its five parts run side by side, each with a home, a tmux server and a relay of its own: PARTS="2" runs only that one.
 # Needs tmux and git. Run from the repo root: bash tests/review-restart-smoke.sh
 set -uo pipefail
 ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
@@ -25,7 +25,7 @@ mkdir -p "$HOME/Downloads" "$W/bin" "$TMUX_TMPDIR" || exit 1; trap finish EXIT
 S="$XDG_STATE_HOME/cc-parallel"; ST="$S/status"; RV="$S/reviews"; LOG="$S/relay/log/relay.log"
 # The reviewer. It notes each round, its pid and its runner's; then does what the lane's mode file says, else approves.
 # wait: approves once $HOME/go-LANE is there. wrote: writes its verdict, then waits. half: a verdict cut short, then
-# waits. crash: takes its runner and itself down, every time.
+# waits. ask: asks for changes, the first time. crash: takes its runner and itself down, every time.
 cat >"$W/bin/claude" <<'STUB'
 #!/usr/bin/env bash
 case " $* " in *" -p "*) ;; *) exit 0 ;; esac
@@ -37,17 +37,20 @@ case "$mode" in
   wait) hold ;;
   wrote) printf 'VERDICT: approve\n' >"$out"; hold ;;
   half) printf 'VERDICT: changes\n' >"$out"; hold ;;
+  ask) printf 'VERDICT: changes\n1. add a test\n' >"$out"; exit 0 ;;
   crash) sleep 0.3; kill -9 "$(cat "$HOME/runner-$l")" $$ ;;
 esac
 printf 'VERDICT: approve\n' >"$out"
 STUB
-# A stand-in kills the relay once when the file stop-TOOL is there and its pattern matches the arguments.
-for x in git grep mv; do
+# A stand-in kills the relay once when the file stop-TOOL is there and its pattern matches the arguments; or the process
+# whose pid is in the file that stop-who names.
+for x in git grep mv seq cat; do
   cat >"$W/bin/$x" <<STUB
 #!/bin/sh
 if [ -s "$W/stop-$x" ]; then
   read -r pat <"$W/stop-$x"
-  case "\$*" in \$pat) rm -f "$W/stop-$x"; kill -9 "\$(cat "$S/relay/log/relay.pid")"; exit 1 ;; esac
+  who="$S/relay/log/relay.pid"; [ -s "$W/stop-who" ] && read -r who <"$W/stop-who"
+  case "\$*" in \$pat) if [ -s "\$who" ]; then read -r p <"\$who"; rm -f "$W/stop-$x"; kill -9 "\$p"; exit 1; fi ;; esac
 fi
 exec "$(command -v "$x")" "\$@"
 STUB
@@ -164,8 +167,29 @@ work E E1 wait; wait_for '[ "$(rounds E)" = 1 ]'; down E; : >"$HOME/mode-E"
 for x in "$RV/run.d/pid" "$(rdir E)/runner"; do [ -f "$x" ] && { read -r _ b <"$x"; echo "$$${b:+ $b}" >"$x"; }; done   # another process, this script, has its pid now
 check "after a reboot that gave the runner's pid to another process, it runs again" wait_for "[ \"\$(logged 'MERGE E: E1 .* landed') \$(rounds E)\" = '1 2' ]"
 }
-for p in ${PARTS:-1 2 3 4}; do ( setup "$p"; "part$p"; [ "$fail" = 0 ] || tail -n 80 "$LOG" ) >"$WORK/out$p" 2>&1 & done; wait
+part5() {
+# 8. A runner killed while it acts on a verdict, or on a landing.
+echo "$RV/run.d/pid" >"$W/stop-who"
+stop_at seq '1 50'; work B B1; wait_for '[ ! -e "$W/stop-seq" ]'
+check "killed between an approval and the merge queue: it still lands, once, and the gate opens" once B B1
+check "... and is on record as approved, once" [ "$(st B) $(grep -c ' B1 approve ' "$RV/log")" = "approve 1" ]
+stop_at cat '-- */verdict.md'; work C C1 ask; wait_for '[ ! -e "$W/stop-cat" ]'
+check "killed before the findings went back to the lane: they still go, once" wait_for '[ "$(logged "SEND-BACK C: C1_") $(st C)" = "1 changes" ]'
+echo "$S/merge/run.d/pid" >"$W/stop-who"
+stop_at mv '*merge/queue.[0-9]* *merge/queue'; work D D1; wait_for '[ ! -e "$W/stop-mv" ]'
+check "a merge runner killed as it takes landed work off the queue: the queue empties and the gate opens" wait_for '[ ! -s "$S/merge/queue" ] && [ ! -e "$ST/D.gate" ] && [ "$(logged "MERGE D: D1 .* landed")" = 1 ]'
+rm -f "$W/stop-who"; work E E1 wait; wait_for '[ "$(rounds E)" = 1 ]'
+mkdir -p "$S/merge/queue.lock"; echo $$ >"$S/merge/queue.lock/pid"; : >"$HOME/go-E"; wait_for "[ \"\$(logged 'MERGE E: the queue stayed locked')\" -ge 1 ]"; rm -rf -- "${S:?}/merge/queue.lock"
+check "approved while the merge queue was locked: it is tried again, and lands" wait_for "[ \"\$(logged 'MERGE E: E1 .* landed')\" = 1 ] && [ ! -e '$ST/E.gate' ]"
+
+# 9. The first start after an update from a version that left a review half done: the lane has moved on since.
+work F F1 wait; wait_for '[ "$(rounds F)" = 1 ]'; old="$(rdir F)"; kill -9 "$(cat "$S/relay/log/relay.pid")"; relay_gone; down F
+rm -f -- "${old:?}/runner" "$old/round.pid"; echo "running $(($(date +%s) - 90000)) opus" >"$old/state"; relay_again
+check "a review an older version left half done is not run again, and says so" wait_for "[ \"\$(cut -d' ' -f1 '$old/state')\" = error ] && [ \"\$(logged 'REVIEW F: F1 was left half done')\" = 1 ]"
+sleep 3; check "... its work does not land by itself, and the gate opens" bash -c "[ ! -e '$ST/F.gate' ] && [ -z \"\$(git -C '$R' log --format=%s --grep=F1 main)\" ]"
+}
+for p in ${PARTS:-1 2 3 4 5}; do ( setup "$p"; "part$p"; [ "$fail" = 0 ] || tail -n 80 "$LOG" ) >"$WORK/out$p" 2>&1 & done; wait
 cat "$WORK"/out?; pass="$(cat "$WORK"/out? | grep -c '^ok ')"; fail="$(cat "$WORK"/out? | grep -c '^FAIL ')"
 [ -z "${KEEP:-}" ] || echo "kept $WORK"
 echo "$pass passed, $fail failed"
-[ "$fail" = 0 ] && { [ -n "${PARTS:-}" ] || [ "$pass" = 34 ]; }   # 34: a part that stopped half way is a failure too
+[ "$fail" = 0 ] && { [ -n "${PARTS:-}" ] || [ "$pass" = 41 ]; }   # 41: a part that stopped half way is a failure too

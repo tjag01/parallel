@@ -120,7 +120,9 @@ check "nor do those of a run that finishes after its batch was told to stop" [ "
 held_run A qk7; tree "$(batch_pid)" | grep -vx "$(cat "$K/pid")" | crash; mkdir "$K/on"; stop B qk7; "$CCP" wake-scan B; polls 2
 check "nor does a run whose every parent was killed" [ "$(runs)" = $((r0 + 1)) ]
 go_on; check "nobody saw how that one ended, so it is tried again" wait_for '[ "$(ran repo/qk7)" = 2 ]' 40
-quiet; echo alone >"$K/end"; stop A qk8; "$CCP" wake-scan A; wait_for '[ "$(ran repo/qk8)" -ge 1 ]'; polls 2; quiet
+quiet; held_run A qk12; tree "$(batch_pid)" | grep -vx "$(cat "$K/pid")" | crash; P="$(cat "$K/pid")"; touch -t 202001010000 "$W"/runs/*.run; polls 2
+check "one that is long past WAKE_TIMEOUT, with nobody left to stop it, is stopped and not repeated" bash -c "case \"\$(ps -o stat= -p $P)\" in ''|Z*) ;; *) false ;; esac && [ ! -e '$W/run' ] && [ $(ran repo/qk12) = 1 ]"
+go_on; quiet; echo alone >"$K/end"; stop A qk8; "$CCP" wake-scan A; wait_for '[ "$(ran repo/qk8)" -ge 1 ]'; polls 2; quiet
 check "a run that finished as its batch was killed is not repeated" [ "$(ran repo/qk8)" = 1 ]
 rm -f "${K:?}/end"; echo WAKE_TIMEOUT=2 >>"$C"; held_run A qk9; kill -9 "$(batch_pid)"; wait_for "! kill -0 $(cat "$K/pid") 2>/dev/null"; rmdir "$K/on"; go_on; polls 2; quiet
 check "nor one that WAKE_TIMEOUT stopped after its batch was killed" [ "$(ran repo/qk9)" = 1 ]
