@@ -1,6 +1,7 @@
 # Making a release
 
-1. **CI is green** on the commit to release. CI runs every test but one, against stand-ins for `claude`.
+1. **CI is green** on the commit to release. CI runs every test against stand-ins for `claude`; for step 2's test that
+   is only a rehearsal, which shows that the test still fits `cc-parallel`.
 2. **`bash tests/real-claude.sh` passes** on that commit, on a machine where `claude` is signed in. Stand-ins only
    refuse what we thought of: from 0.2.39 to 0.2.46 no review could save its verdict, because Claude Code never
    matches a `Write(path)` rule, and CI stayed green. Put its last line and the Claude Code version in the release's
