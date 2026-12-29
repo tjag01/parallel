@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""A stand-in for claude that knows only the prompts of tests/real-claude.sh. It rehearses that test in CI, so a change
+to cc-parallel that the test no longer fits is found before the release, not on the machine that runs it for real:
+    REAL_CLAUDE="$PWD/tests/stand-in/claude" bash tests/real-claude.sh
+It says nothing about Claude Code itself. A file is written only when an Edit(path) rule allows it, as there."""
+import json, os, re, subprocess, sys, time, uuid
+
+args = sys.argv[1:]
+if args[:1] == ["auth"]:
+    sys.exit(0)
+if args[:1] == ["--version"]:
+    print("0.0.0 (stand-in)")
+    sys.exit(0)
+if "-p" not in args:  # a session at its prompt, under the name tmux gives the real one
+    os.execvp("bash", ["claude", "-c", "sleep 20; :"])
+
+
+def flag(name):
+    return args[args.index(name) + 1] if name in args else ""
+
+
+rules = flag("--allowedTools")
+hooks = json.loads(flag("--settings") or "{}").get("hooks", {})
+session = flag("--resume") or str(uuid.uuid4())
+config = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+folder = os.path.join(config, "projects", re.sub("[^A-Za-z0-9]", "-", os.getcwd()))
+os.makedirs(folder, exist_ok=True)
+transcript = os.path.join(folder, session + ".jsonl")
+denied = []
+
+
+def log(entry):
+    with open(transcript, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def hook(event):  # False when a hook refused the call (exit 2)
+    data = json.dumps({"session_id": session, "transcript_path": transcript, "hook_event_name": event})
+    for group in hooks.get(event, []):
+        for h in group["hooks"]:
+            done = subprocess.run(h["command"], shell=True, input=data, capture_output=True, text=True)
+            if done.returncode == 2:
+                log({"blocked": done.stderr})
+                return False
+    return True
+
+
+def write(path, text):
+    for rule in re.findall(r"Edit\(/(/[^)]*)\)", rules):
+        if rule == path or (rule.endswith("/**") and path.startswith(rule[:-2])):
+            with open(path, "w") as f:
+                f.write(text)
+            return
+    denied.append(path)
+
+
+def find(pattern):
+    return re.search(pattern, prompt).group(1)
+
+
+# The prompt is the last argument, or on stdin when the last argument belongs to --allowedTools.
+prompt = args[-1] if "\n" in args[-1] or args[-1].startswith("[") else sys.stdin.read()
+hook("SessionStart")
+hook("UserPromptSubmit")
+answer = "nothing to do"
+if "permission test" in prompt:
+    lane = find(r"git -C (\S+) log")
+    if "Bash(git -C %s log *)" % lane in rules:
+        write(find(r"Write (\S+/verdict\.md)"), subprocess.check_output(["git", "-C", lane, "log", "-1", "--format=%s"], text=True))
+    write(find(r"Write (\S+/other\.md)"), "x")
+    write(find(r"Write (\S+/stray\.txt)"), "x")
+    denied.append(find(r"Bash: (touch \S+)"))
+elif "Write two files" in prompt:
+    plan = find(r"(\S+)/P1-C\.md")
+    write(plan + "/P1-C.md", "# P1-C\n")
+    write(plan + "/plan.md", "# Plan P1: mul\n" + find(r"(lane C P1-C\.md .*)") + "\n")
+elif "_REPORT.md" in prompt:
+    write(find(r"write (\S+_REPORT\.md)"), subprocess.check_output(["git", "log", "-1", "--format=%s"], text=True))
+elif "Which word" in prompt:
+    with open(transcript) as f:
+        answer = re.search(r"heron\d+", f.read()).group(0)
+    if hook("PreToolUse"):
+        subprocess.run([find(r"once more: (\S+) done"), "done", "T2"])
+elif "T2.md" in prompt:
+    hook("PreToolUse")
+    time.sleep(0.5)  # long enough for the test to see the state the hook wrote
+    with open("word.txt") as f:
+        answer = f.read().strip()
+    log({"read": answer})
+    subprocess.run([find(r"run (\S+) done"), "done", "T2"])
+elif "third field" in prompt:
+    answer = prompt.split("## Events")[1].split()[2]
+elif "VERDICT" in prompt:
+    write(find(r"Write (\S+) and nothing else"), "VERDICT: approve\n")
+hook("Stop")
+hook("SessionEnd")
+print(json.dumps({"result": answer, "permission_denials": denied}) if "json" in args else answer)

@@ -5,6 +5,7 @@
 #
 # Run it before each release, on a machine where claude is signed in: bash tests/real-claude.sh
 # It is not in CI: it needs that sign-in and spends tokens (seven short rounds; it prints what they used).
+# CI only rehearses it, with tests/stand-in/claude in place of the real one, so that it keeps fitting cc-parallel.
 #
 # It works in a throwaway repository, config, state directory and tmux server, so it never touches running lanes. HOME
 # stays yours, because the sign-in is there; the transcripts its own rounds leave under ~/.claude/projects are removed.
@@ -140,7 +141,7 @@ part_lane() { # a lane's session, headless: its hooks, done, resume and the spen
   echo "$word" >"$CL/word.txt"
   # Each hook's state is overwritten by the next, so a background look keeps the ones it sees.
   ( while [ -d "$ST" ] && [ ! -f "$WORK/lane-over" ]; do [ -f "$ST/C" ] && cut -d' ' -f1,3 "$ST/C"; sleep 0.1; done ) >"$WORK/states" 2>/dev/null &
-  limit 600 "$CCP" launch C T2.md "$MODEL" task - >"$WORK/lane.log" 2>&1 </dev/null
+  limit 600 "$CCP" launch C T2.md "$MODEL" task >"$WORK/lane.log" 2>&1 </dev/null
   : >"$WORK/lane-over"; wait
   check "a launched lane reads its task and answers" has "$word" "$WORK/lane.log"
   check "its hooks say working while it works" has '^working hook' "$WORK/states"

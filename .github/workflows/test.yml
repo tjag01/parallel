@@ -21,6 +21,8 @@ jobs:
         run: bash tests/install-smoke.sh
       - name: smoke test (stub claude)
         run: bash tests/smoke.sh
+      - name: the pre-release test still fits cc-parallel (rehearsed with a stand-in)
+        run: REAL_CLAUDE="$PWD/tests/stand-in/claude" bash tests/real-claude.sh
       - name: test scripts stop without a scratch directory
         run: bash tests/guard-smoke.sh
       - name: what the relay types arrives once and answers nothing
