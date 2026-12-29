@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.69"
+VERSION="0.2.71"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -52,6 +52,10 @@ else
   mtime() { stat -f %m -- "$1" 2>/dev/null; }             # BSD stat (macOS)
 fi
 fsize() { local n; n="$(wc -c 2>/dev/null <"$1")" || return 1; printf '%d' "$((n))"; }   # BSD wc pads with spaces
+# make_dir DIR: make it, 0 only for the one process that did. Every directory lock is taken with this. The exit status of
+# mkdir does not say it: Rust's coreutils (uutils to 0.10; Ubuntu 25.10 and 26.04) also exit 0 when another process made
+# DIR a moment earlier. What -v prints does, there and with GNU, macOS and busybox: only the maker prints a line.
+make_dir() { [ -n "$(mkdir -v -- "$1" 2>/dev/null)" ]; }
 if command -v sha256sum >/dev/null 2>&1; then sha256() { sha256sum -- "$1"; }
 elif command -v shasum >/dev/null 2>&1; then sha256() { shasum -a 256 -- "$1"; }          # macOS
 else sha256() { openssl dgst -sha256 -r "$1"; }; fi
@@ -1646,7 +1650,7 @@ upd_new_errors() { # OFFSET: the script errors relay.err got after that byte tha
   tail -c "+$(($1 + 1))" "$RELAY/log/relay.err" 2>/dev/null | script_errors | grep -vxF -f "$UPD_DIR/known-errors"; }
 upd_take_back() { # WHY: the checkout goes from the last pulled version to the one before it. 0: it is off that version
   local why="$1" i ok=1 v; why="$(tr -cd 'A-Za-z0-9 .,:;()/+_$-' <<<"$why")"; why="${why:0:160}"
-  for ((i = 0; i < 30; i++)); do mkdir "$UPD_G/lock" 2>/dev/null && break
+  for ((i = 0; i < 30; i++)); do make_dir "$UPD_G/lock" && break
     v="$(mtime "$UPD_G/lock")"; [ -n "$v" ] && [ $(( $(date +%s) - v )) -gt 60 ] && rmdir "$UPD_G/lock" 2>/dev/null; sleep 1; done
   if upd_is_bad "$UP_V1"; then :   # another session was first
   else printf '%s %s %s %s %s\n' "$UP_V1" "$UP_TO" "$(date +%s)" "$SESSION" "$why" >>"$UPD_G/bad"; fi
@@ -1957,7 +1961,7 @@ slot_born() { # PID -> when it started, as this system tells it, so a reused pid
   if [ -r "/proc/$1/stat" ]; then { IFS= read -r s <"/proc/$1/stat"; } 2>/dev/null || return 1; s="${s##*) }"; set -- $s; printf '%s' "${20:-}"
   else LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | tr -s ' \t' '__'; fi; }
 slot_lock() { # the short lock around $SLOTS; one older than a minute was left by a killed holder
-  local m; for _ in $(seq 1 40); do mkdir "$SLOTS/.lock" 2>/dev/null && return 0; sleep 0.05; done
+  local m; for _ in $(seq 1 40); do make_dir "$SLOTS/.lock" && return 0; sleep 0.05; done
   m="$(mtime "$SLOTS/.lock")" && [ $(( $(date +%s) - m )) -gt 60 ] && rmdir "$SLOTS/.lock" 2>/dev/null
   return 1; }
 slot_unlock() { rmdir "$SLOTS/.lock" 2>/dev/null; return 0; }
@@ -3121,7 +3125,7 @@ lesson_clean() { # text -> one line without control characters or comment marks,
 lessons_lock() { # a mkdir lock, as the wake's; one older than a minute was left by a killed holder
   local d i m; d="$(lessons_dir)"; mkdir -p "$d" || return 1
   for i in 1 2; do
-    for _ in $(seq 1 40); do mkdir "$d/.lock" 2>/dev/null && return 0; sleep 0.05; done
+    for _ in $(seq 1 40); do make_dir "$d/.lock" && return 0; sleep 0.05; done
     m="$(mtime "$d/.lock")" || continue; [ $(( $(date +%s) - m )) -gt 60 ] && rmdir "$d/.lock" 2>/dev/null
   done
   return 1
@@ -5764,7 +5768,7 @@ dash_render() { # write the page whole, then move it into place; one render at a
   mkdir -p "$DASH_DIR" || return 1
   local old; old="$(mtime "$DASH_DIR/render.lock" 2>/dev/null)"
   [ -n "$old" ] && [ $(( $(date +%s) - old )) -gt 300 ] && rmdir "$DASH_DIR/render.lock" 2>/dev/null   # left by a killed render
-  mkdir "$DASH_DIR/render.lock" 2>/dev/null || return 0
+  make_dir "$DASH_DIR/render.lock" || return 0
   local tmp="$DASH_DIR/.index.$$.html" rc=0
   if dash_page >"$tmp" 2>/dev/null; then mv -f -- "$tmp" "$DASH_DIR/index.html"; else rc=1; rm -f -- "$tmp"; fi
   rmdir "$DASH_DIR/render.lock" 2>/dev/null; return "$rc"
@@ -6349,10 +6353,10 @@ proc_is() { # PID BORN -> 0 while that very process runs. After a reboot another
   b="$(TZ=UTC0 slot_born "$1")"; [ -z "$b" ] || [ "$b" = "$2" ]
 }
 mk_lock() { # DIR: a mkdir lock holding our pid; one whose process is gone is taken over. 1: someone else holds it
-  if mkdir "$1" 2>/dev/null; then echo $$ >"$1/pid"; return 0; fi
+  if make_dir "$1"; then echo $$ >"$1/pid"; return 0; fi
   lock_held "$1" && return 1
   [ ! -s "$1/pid" ] && [ $(( $(date +%s) - $(mtime "$1" || date +%s) )) -lt 10 ] && return 1   # just made, its pid not written yet
-  rm -rf -- "${1:?}"; mkdir "$1" 2>/dev/null && { echo $$ >"$1/pid"; return 0; }; return 1
+  rm -rf -- "${1:?}"; make_dir "$1" && { echo $$ >"$1/pid"; return 0; }; return 1
 }
 lock_born() { TZ=UTC0 slot_born "$$" >"$1/born"; return 0; }   # DIR, ours: note our start too, so that no other process with our pid holds it after a reboot
 lock_held() { local p="" b=""; [ -f "$1/pid" ] && read -r p <"$1/pid"; [ -f "$1/born" ] && read -r b <"$1/born"; proc_is "$p" "$b"; }
@@ -8578,7 +8582,7 @@ wake_lock() { # a mkdir lock (flock is not on macOS); one that is older than a m
   local i m
   mkdir -p "$WAKE"
   for i in 1 2; do
-    for _ in $(seq 1 "${1:-20}"); do mkdir "$WAKE/pending.lock" 2>/dev/null && return 0; sleep 0.05; done
+    for _ in $(seq 1 "${1:-20}"); do make_dir "$WAKE/pending.lock" && return 0; sleep 0.05; done
     m="$(mtime "$WAKE/pending.lock")" || continue
     [ $(( $(date +%s) - m )) -gt 60 ] && rmdir "$WAKE/pending.lock" 2>/dev/null
   done
@@ -8714,7 +8718,7 @@ wake_settle() { # (under the lock) clear up after a batch that was killed; 1 whi
   wlog "WAKE took over the token of a batch that is gone (pid $(cat "$WAKE/batch.d/pid" 2>/dev/null || echo none))"
   rm -f "${WAKE:?}/batch.d/pid"; rmdir "$WAKE/batch.d" 2>/dev/null; return 0
 }
-wake_claim() { wake_settle && mkdir "$WAKE/batch.d" 2>/dev/null; }   # take $WAKE/batch.d, the one-run-at-a-time token
+wake_claim() { wake_settle && make_dir "$WAKE/batch.d"; }   # take $WAKE/batch.d, the one-run-at-a-time token
 wake_start() { # (under the lock, which it lets go) a batch, when an event is due and none is running
   wake_retry_state
   if [ "$RETRY_N" != gaveup ] && wake_due && wake_claim; then wake_unlock; wake_spawn; else wake_unlock; fi
@@ -8964,7 +8968,7 @@ chat_post() { # reads the message on stdin; 0 when Claude Code says it was sent,
   out="$(tr '\n' ' ' <<<"$out" | tr -cd '[:print:]' | cut -c1-200)"; echo "${out:-no answer} (rc $rc)" >"$CHAT/err"; return 1
 }
 chat_send() { # what waits, as one message. $CHAT/sending is the one-at-a-time token; a failed one goes back to pending
-  mkdir -p "$CHAT"; mkdir "$CHAT/sending" 2>/dev/null || return 0
+  mkdir -p "$CHAT"; make_dir "$CHAT/sending" || return 0
   trap 'rmdir "$CHAT/sending" 2>/dev/null' EXIT
   local f="$CHAT/batch" n=0 w
   wake_lock 100 || return 0
@@ -9239,7 +9243,7 @@ cmd_trim() {
   fi
   mkdir -p "$STATE_DIR"
   if [ "$dry" = 0 ]; then   # one trim at a time; a lock whose holder is gone, or six hours old, is taken over
-    if ! mkdir "$lock" 2>/dev/null; then
+    if ! make_dir "$lock"; then
       s="$(cat "$lock/pid" 2>/dev/null)"
       if [ -z "$s" ]; then s="$(mtime "$lock")"; [ -n "$s" ] && [ $(($(date +%s) - s)) -lt 60 ] && { echo "trim: another trim is starting"; return 0; }
       elif kill -0 "$s" 2>/dev/null && [ -z "$(find "$lock/pid" -mmin +360 2>/dev/null)" ]; then echo "trim: already running (pid $s)"; return 0; fi

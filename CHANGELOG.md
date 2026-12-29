@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.69 (29 Dec 2026)
+## 0.2.71 (29 Dec 2026)
 
 The Claude chat you supervise from can now be told when a lane finishes, stops, pauses, reaches its cap, ends or goes
 quiet. Before, only a separate background round heard of it. Off by default. See [docs/CHAT.md](docs/CHAT.md).
@@ -17,6 +17,18 @@ quiet. Before, only a separate background round heard of it. Off by default. See
 - These events and the desktop notice survive a relay restart, as the others do since 0.2.68.
 - The relay no longer logs a script error of its own when a lane is parked while it reads that lane's task.
 - Tests: `tests/chat-smoke.sh`, in CI on Linux and macOS.
+
+## 0.2.69 (29 Dec 2026)
+
+Parallel's locks hold on Ubuntu 25.10 and 26.04. No new setting.
+
+- **Two processes could take the same lock.** The `mkdir` there (Rust's coreutils, up to 0.10) can
+  tell two processes that ask at the same moment that each of them made the directory. Then two builds could share the
+  last build slot, or two runs of the wake, the reviews or the merge queue could start together. Parallel now goes by
+  what `mkdir -v` prints, which only the maker gets. Fedora, Debian, macOS and Ubuntu 24.04 were not affected.
+- **Locks your agents take** (`LOCKS`): the example in `docs/LOCKS.md` had the same fault. If you copied it, change the
+  `until mkdir ...` line to the new one.
+- Tests: `tests/locks-smoke.sh`, in CI on Linux and macOS.
 
 ## 0.2.68 (29 Dec 2026)
 

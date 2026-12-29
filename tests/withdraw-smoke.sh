@@ -100,7 +100,7 @@ check "what was taken back with withdraw, or sent, is not called gone" bash -c "
 
 # 6. The lock: a withdraw waits for the relay's look at the inbox; a lock left behind does not stop the relay.
 sleep 60 & LP=$!
-until mkdir "$S/relay/inbox.lock" 2>/dev/null; do sleep 0.05; done; echo "$LP" >"$S/relay/inbox.lock/pid"
+until [ -n "$(mkdir -v "$S/relay/inbox.lock" 2>/dev/null)" ]; do sleep 0.05; done; echo "$LP" >"$S/relay/inbox.lock/pid"
 "$CCP" resume A >/dev/null; "$CCP" send A R3.md >/dev/null; N="$(waiting A relay)"
 check "while a withdraw holds the inbox, nothing is sent" bash -c "sleep 3; [ -e '$IN/$N' ]"
 kill "$LP"; wait "$LP" 2>/dev/null

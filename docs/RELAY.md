@@ -254,7 +254,7 @@ wakes once: it wakes again only after it has cleared and come back. `CONFLICT_WA
 no event; or name `CONFLICT` in `WAKE_QUIET_NAMES` to let it ride the next batch.
 
 **Batches.** Each event is one line in `wake/pending`. When a pending event is not quiet (`WAKE_QUIET_NAMES`, default
-`LESSON`; `PAUSED` too before 0.2.69), the relay starts a detached batch and goes straight back to its loop. The batch:
+`LESSON`; `PAUSED` too before 0.2.71), the relay starts a detached batch and goes straight back to its loop. The batch:
 
 1. gathers events (see *Adaptive cadence* below; with `WAKE_ADAPTIVE="off"` it just sleeps `WAKE_BATCH_SLEEP`
    seconds), so events that come together make one run;
