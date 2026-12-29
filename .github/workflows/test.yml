@@ -31,6 +31,12 @@ jobs:
         run: bash tests/events-smoke.sh
       - name: finished work is reviewed and lands once, whatever is killed
         run: bash tests/review-restart-smoke.sh
+      - name: cleanup, landing and lane reuse keep your files
+        run: bash tests/files-smoke.sh
+      - name: a line for another machine arrives once when ssh fails
+        run: bash tests/remote-once-smoke.sh
+      - name: a lane with an old plugin or skill is named
+        run: bash tests/stale-smoke.sh
       - name: the secret file rules
         run: bash tests/secrets-smoke.sh
       - name: lanes on another machine (stand-in ssh)
@@ -84,7 +90,7 @@ jobs:
 
   macos:
     runs-on: macos-latest
-    timeout-minutes: 55
+    timeout-minutes: 65
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
@@ -106,6 +112,12 @@ jobs:
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/events-smoke.sh
       - name: finished work is reviewed and lands once, whatever is killed
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/review-restart-smoke.sh
+      - name: cleanup, landing and lane reuse keep your files
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/files-smoke.sh
+      - name: a line for another machine arrives once when ssh fails
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/remote-once-smoke.sh
+      - name: a lane with an old plugin or skill is named
+        run: PATH="$(brew --prefix)/bin:$PATH" bash tests/stale-smoke.sh
       - name: the secret file rules
         run: PATH="$(brew --prefix)/bin:$PATH" bash tests/secrets-smoke.sh
       - name: lanes on another machine (stand-in ssh)

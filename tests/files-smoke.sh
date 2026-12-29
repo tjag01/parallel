@@ -102,7 +102,7 @@ W="$S/merge/work"
 land() { # LANE CODE: the lane commits a file and the queue lands it
   local d; d="$L/$(tr '[:upper:]' '[:lower:]' <<<"$1")"
   printf '%s %s opus task -\n' "$(date +%s)" "$2" >"$ST/$1.sprint"; printf '%s.md\n' "$2" >"$ST/$1.file"; printf '# %s\n' "$2" >"$HOME/Downloads/$2.md"
-  git -C "$d" reset -q --hard main; echo "$2" >"$d/$2.txt"; git -C "$d" add "$2.txt"; git -C "$d" commit -q -m "$2"
+  git -C "$d" reset -q --hard main; echo "$2" >"$d/$2.txt"; git -C "$d" add "$2.txt"; [ -z "${WITH_ENV:-}" ] || { echo base >"$d/.env"; git -C "$d" add -f .env; }; git -C "$d" commit -q -m "$2"
   "$CCP" merge add "$1" >/dev/null; "$CCP" merge run >/dev/null 2>&1; git -C "$R" cat-file -e "main:$2.txt" 2>/dev/null
 }
 git -C "$L/f" checkout -q --detach; git -C "$L/f" commit -q --allow-empty -m "only here"; F="$(git -C "$L/f" rev-parse HEAD)"
@@ -116,6 +116,10 @@ check "the lane is back, on its commit" test "$(git -C "$L/f" rev-parse HEAD 2>/
 check "... which git still holds" eval 'git -C "$R" worktree list --porcelain | grep -c "^HEAD $F" >/dev/null'
 git -C "$R" worktree lock "$W"; rm -rf "${W:?}"; mkdir "$W"; echo junk >"$W/.git"
 check "broken, and its entry locked as a killed 'worktree add' leaves it: it still lands" land C M3
+echo MY=key >"$R/.env"; git -C "$L/c" reset -q --hard main; WITH_ENV=1 land C M4
+check "landed work that brings a file git ignored in your checkout: yours stays, and the log names it" eval 'grep -qx MY=key "$R/.env" && grep -q "MERGE .*files of yours there are in the way, move them: .env;" "$LOG"'
+rm -f "$R/.env"; "$CCP" merge run >/dev/null 2>&1
+check "... and once you moved it, the work lands" eval 'git -C "$R" cat-file -e main:M4.txt 2>/dev/null && [ -e "$R/M4.txt" ]'
 git init -q -b main "$S"; echo a >"$S/mine"; git -C "$S" add mine; git -C "$S" commit -q -m mine; echo b >"$S/mine"
 rm -rf "${W:?}"; mkdir "$W"
 check "half made, without a .git, inside another repository: it still lands" land C M4

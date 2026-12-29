@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.68"
+VERSION="0.2.70"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -7127,7 +7127,12 @@ merge_land() { # TARGET OLD NEW LOG ENTRY...: move the target from OLD to NEW, w
   fi
   merge_busy "$t" && { merge_say "$BUSY_WHY"; return 2; }
   if [ -z "$HOLDER" ]; then git -C "$REPO" update-ref "refs/heads/$t" "$to" "$old" >>"$lg" 2>&1 || { merge_say "$t moved while ${to:0:8} was tested; tried again"; return 2; }
-  else git -C "$HOLDER" merge -q --ff-only "$to" >>"$lg" 2>&1 || { merge_say "$t in $HOLDER did not fast-forward to ${to:0:8}; tried again"; return 2; }; fi
+  else
+    # git would replace a file it ignores (a .env) without a word. What it says is in the runner's language, but it puts a tab before each name.
+    e="$(git -C "$HOLDER" merge -q --ff-only --no-overwrite-ignore "$to" 2>&1)" && { echo "$e" >>"$lg"; return 0; }
+    echo "$e" >>"$lg"; e="$(sed -n $'s/^\t//p' <<<"$e" | head -n 5 | tr '\n' ' ')"
+    merge_say "$t in $HOLDER did not fast-forward to ${to:0:8}${e:+; files of yours there are in the way, move them: ${e% }}; tried again"; return 2
+  fi
 }
 merge_batch() { # up to MERGE_BATCH branches from the head of the queue, stacked in order on the target, tested once, landed
   # together. -> 0: at least one is dealt with; 2: leave them all for a later run.
