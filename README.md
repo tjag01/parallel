@@ -16,7 +16,8 @@ inbox that lets a supervisor (you, from any device, or another agent) hand each 
  parallel · A B C D E F      click to focus · Ctrl-a z zoom · Ctrl-a d close
 ```
 
-One bash script (`cc-parallel`), tmux and git. No daemon, no account, no network calls of its own.
+One bash script (`cc-parallel`), tmux and git. No daemon, no account, and it collects nothing about
+you ([Privacy](#privacy)).
 
 Lanes run Claude Code by default. A lane can run **OpenAI Codex CLI** or **Google Gemini CLI** instead
 (`AGENT_C="codex"`), and any other terminal coding agent takes a few lines of config. See
@@ -445,6 +446,34 @@ The kickoff templates are in `~/.config/cc-parallel/kickoff/*.txt`, with `{path}
 filled in. The code is the first word of the task file's `# ` title line, so `# T12 · Fix login` gives `T12`.
 After `Sprint`, `Task`, `Grounding` or `Ground` it is the next word, when that has a digit: `# Sprint Q12 login` gives
 `Q12`, `# Task 3` gives `Task-3`.
+
+## Privacy
+
+Parallel collects nothing about you. It has no tracking, no usage reports and no account, and it sends nothing to its
+author.
+
+**What stays on your computer:** Parallel's settings, your task files, its logs, and its counts of tokens and cost.
+
+**What leaves it:**
+
+- **Claude Code** sends your prompts, and the code it reads, to Anthropic under your own account, as it does without
+  Parallel. [Anthropic's page on data use](https://code.claude.com/docs/en/data-usage) says what else it sends. A lane
+  that runs Codex or Gemini sends to that company instead.
+- **GitHub** sees your download when you install or update, like any other. It shows the author totals of visits and
+  clones, not who made them.
+- **Lanes** are ordinary coding agent sessions, so they can use the internet or push code when a task calls for it.
+
+**Only if you turn it on,** Parallel itself also connects to other places:
+
+- Phone notifications go through the ntfy server you choose. They can include a lane's name and its task's short label.
+- GitHub issues as tasks: it reads issues in your repository and comments on them.
+- Automatic downloads of updates (`AUTO_UPDATE="pull"`) ask GitHub for new versions.
+- The merge queue can fetch from and push to your own repository's remote.
+- Lanes on your other machines: it swaps task files, reports and status with them over SSH.
+- The web page of your lanes is only for your own computer unless you open it to your network.
+
+Reviews and plans start extra Claude Code sessions, which send to Anthropic in the same way. With Remote Control on, a
+copy of each lane's conversation is also kept on Anthropic's servers, so your other devices can show it.
 
 ## Permissions: read this
 
