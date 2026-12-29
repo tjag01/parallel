@@ -127,12 +127,14 @@ of Claude Code by their numbered list or their "esc to cancel" line. Other agent
 **What was typed is not typed again.** Before the first key the relay writes `inbox/.typing-<file>`, and after Enter it
 marks it as typed. A closed relay window, `kill`, or even `kill -9` lets the line finish. The next relay then files the
 delivery instead of repeating it. Only a line that never got its Enter (a power cut) is typed again, after 15 seconds and
-with a `RETYPE` line in the log.
+with a `RETYPE` line in the log. For a lane on another machine the relay asks that machine whether the Enter went in, also
+when only ssh's answer was lost ([REMOTE.md](REMOTE.md)).
 
 **A launch is `SENT` once the lane has started it**, which it says with `inbox/.started-<file>`. Until then the launch stays
 in the inbox (`waiting for the lane to start it`). If nothing starts, it is typed again after a minute and then every ten,
 each time with a `WARN` line: look at the lane's window, or take the launch back with `cc-parallel withdraw`. A lane on
-another machine counts as started when the line was typed there.
+another machine counts as started when the line was typed there; if that machine says it was not, it is typed again on the
+next poll.
 
 ## Stopping and starting
 
