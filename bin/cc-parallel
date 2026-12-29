@@ -388,6 +388,7 @@ PACE_HIGH=100                      # every launch waits from this % (empty: neve
 PRIORITY_TAGS=""                   # tag=high|normal|low pairs, e.g. "docs=low security=high", for a task file without a
                                    # "**Priority:** high|normal|low" line; neither: normal
 PACE_DIR=""                        # where the readings are kept; empty: a directory all this user's sessions share
+STALE_CHECK="on"                   # say when a running lane still has an old plugin or skill (docs/PLUGINS.md); off: never look
 DASH="off"                         # on: the relay keeps a read-only web page of the wall and serves it (python3; cc-parallel dash)
 DASH_BIND="127.0.0.1"              # where the page listens: loopback by default. 0.0.0.0 (or a LAN address) opens it to your
                                    # network and then needs the token in DASH_TOKEN_FILE (made for you; cc-parallel dash url)
@@ -1484,6 +1485,7 @@ cmd_bar() {
     "$look_col" "$INK" "$l" "$BAR_BG" "$look_col" "$bold" "$look_mark" "$look_word" "$BAR_FG" "$sep" "$look_lab" "$BAR_DIM" "$look_time"
   [ -n "$ov" ] && printf '#[fg=colour214,bold]%s %s#[nobold] ' "$arrow" "$ov"
   lane_paused "$l" && printf '#[fg=colour214,bold]paused#[nobold] '
+  [ -f "$STATUS/$l.stale" ] && grep -q '^plugin' "$STATUS/$l.stale" && printf '#[fg=%s]old plugin ' "$BAR_DIM"
   printf '#[default]'
 }
 # wall_look SOCKET-ARGS... LANES: style one wall's tmux server (cmd_wall and cmd_statusbar run it).
@@ -2752,6 +2754,7 @@ cmd_launch() {
   [ "$agent" != claude ] || pace_export "$lane" "$dir"
   CC_PARALLEL_EFFORT="$(launch_effort "$mode")"; export CC_PARALLEL_EFFORT
   handover_guard "$dir"
+  stale_record "$lane" "$dir" "$agent"
   "agent_${agent}_launch" "$model" "$prompt"
   die "launch: agent_${agent}_launch returned instead of starting $(agent_label "$agent")"
 }
@@ -2868,6 +2871,7 @@ cmd_restore() {
   export CC_PARALLEL_LANE="$lane" CC_PARALLEL_STATUS="$STATUS" CC_PARALLEL_BIN="$SELF" CC_PARALLEL_AGENT="$agent"
   [ "$agent" != claude ] || pace_export "$lane" "$dir"
   handover_guard "$dir"
+  stale_record "$lane" "$dir" "$agent"
   "agent_${agent}_resume" "$id" "$model"
   die "restore: agent_${agent}_resume returned instead of resuming $(agent_label "$agent")"
 }
@@ -4974,6 +4978,206 @@ claude_versions() { # status: the Claude Code each running local lane has, when 
   done
   echo " which get the new one at their next launch"
 }
+# ---------------------------------------------------------------------------------------------------------------
+# Old plugins and skills (docs/PLUGINS.md). A running Claude Code keeps the plugins it started with until
+# /reload-plugins or a restart. A launch and a resume note what the session starts with in $STATUS/<lane>.loaded: plugin
+# and skill names, versions and hashes, never a file's text. status and doctor compare that with what is there now; the
+# relay does so once a minute into $STATUS/<lane>.stale, which the bars and the dash read. Claude Code lanes on this
+# machine only; it needs python3. What cannot be read, or has a form not known here, is left out: silence, not a guess.
+# ---------------------------------------------------------------------------------------------------------------
+stale_on() { on_val "$STALE_CHECK" && command -v python3 >/dev/null 2>&1; }
+stale_py() { # record STATUS LANE DIR | check STATUS LANE... | scan STATUS LANE...: the last two print LANE<TAB>KIND<TAB>TEXT;
+  # scan also takes what a reloaded lane has now as its new start
+  python3 -I -c '
+import calendar, glob, hashlib, json, os, re, sys, time
+SKIP = {".git", "node_modules", "__pycache__", ".in_use", ".orphaned_at", ".DS_Store"}
+PARTS = (".claude-plugin", ".mcp.json", "agents", "hooks", "output-styles")   # what a plugin in the skills folder loads only at a start or reload
+SYNC = 120   # a session fetches from claude.ai as it starts: a copy that lands within this time is its own
+HOW = "until you type /reload-plugins in the lane or it restarts (its next launch does that)"
+
+def load(path, missing=None):
+    try:
+        with open(path, encoding="utf-8") as f: d = json.load(f)
+    except FileNotFoundError: return missing
+    except (OSError, ValueError): return None
+    return d if isinstance(d, dict) else None
+def sub(d, k): v = d.get(k) if isinstance(d, dict) else None; return v if isinstance(v, dict) else {}
+def text(v): return v if isinstance(v, str) else ""
+def epoch(s):
+    try: return calendar.timegm(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")) + float("0" + (re.match(r"\.\d+", s[19:]) or [""])[0])
+    except (ValueError, TypeError): return 0
+def mtime(p):
+    try: return os.stat(p).st_mtime
+    except OSError: return 0
+def files(root, parts):   # its files with size and time, or None when there are too many to look at
+    out = []
+    for top in ([os.path.join(root, p) for p in parts] if parts else [root]):
+        for at, dirs, names in ([(os.path.dirname(top), [], [os.path.basename(top)])] if os.path.isfile(top) else os.walk(top)):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP)
+            for n in sorted(names):
+                if n in SKIP: continue
+                p = os.path.join(at, n)
+                try: s = os.stat(p)
+                except OSError: continue
+                out.append((p, s.st_size, s.st_mtime))
+            if len(out) > 2000: return None
+    return None if sum(f[1] for f in out) > 20000000 else out
+def digest(root, fs):
+    h = hashlib.sha256()
+    for p, _, _ in fs:
+        try:
+            with open(p, "rb") as f: h.update(os.path.relpath(p, root).encode("utf-8", "replace") + b"\0" + hashlib.sha256(f.read()).digest())
+        except OSError: return None
+    return h.hexdigest()[:16]
+def tree(root, parts, old):   # sizes and times first: the files are read only when those moved
+    fs = files(root, parts)
+    if fs is None: return {}
+    sig = [len(fs), sum(f[1] for f in fs), max([f[2] for f in fs] or [0])]
+    return {"sig": sig, "at": sig[2], "hash": old["hash"] if old.get("sig") == sig and old.get("hash") else digest(root, fs)}
+def manifest(d): return text((load(os.path.join(d, ".claude-plugin", "plugin.json")) or {}).get("version"))
+
+def snap(cfg, root, d, old):   # what a session started in d now would load
+    out = {"plugins": None, "skills": {}, "off": 0, "inst": os.path.exists(os.path.join(root, "installed_plugins.json"))}
+    oldp = old.get("plugins") or {}
+    for p in glob.glob(os.path.join(glob.escape(cfg), "skills", "synced", "[!.]*", "[!.]*", "SKILL.md")):
+        try:
+            with open(p, "rb") as f: out["skills"]["/".join(p.split(os.sep)[-3:-1])] = [hashlib.sha256(f.read()).hexdigest()[:16], os.stat(p).st_mtime]
+        except OSError: pass
+    on = {}; sets = [os.path.join(cfg, "settings.json"), os.path.join(d, ".claude", "settings.json"), os.path.join(d, ".claude", "settings.local.json")]
+    for s in sets:
+        j = load(s, {})
+        if j is None: return out
+        on.update(sub(j, "enabledPlugins")); out["off"] = max(out["off"], mtime(s))
+    inst = load(os.path.join(root, "installed_plugins.json"), None if old.get("inst") else {"plugins": {}}); got = {}
+    known = load(os.path.join(root, "known_marketplaces.json"), {})
+    if inst is not None and isinstance(inst.get("plugins"), dict) and known is not None:
+        here = {os.path.realpath(d)}   # a worktree counts as its main checkout, as it does for Claude Code
+        try:
+            with open(os.path.join(d, ".git"), encoding="utf-8") as f: g = f.read(4096).strip()
+            if g.startswith("gitdir: ") and os.sep + ".git" + os.sep + "worktrees" + os.sep in g: here.add(os.path.realpath(g[8:].rsplit(os.sep + ".git" + os.sep, 1)[0]))
+        except (OSError, ValueError): pass
+        shops = {}
+        for i, v in on.items():
+            if not v: continue
+            name, _, shop = i.rpartition("@")
+            recs = [r for r in inst["plugins"].get(i) or [] if isinstance(r, dict) and (text(r.get("scope")) in ("user", "managed") or (r.get("projectPath") and os.path.realpath(text(r["projectPath"])) in here))]
+            k = sub(known, shop); base = text(k.get("installLocation"))
+            if sub(k, "source").get("source") == "directory" and base:   # your own folder: its plugins load from there, not from a copy
+                if shop not in shops: shops[shop] = (load(os.path.join(base, ".claude-plugin", "marketplace.json")) or {}).get("plugins")
+                src = [text(e.get("source")) for e in shops[shop] or [] if isinstance(e, dict) and e.get("name") == name]
+                p = os.path.join(base, src[0]) if src and src[0] else ""
+                if p and os.path.isdir(p): got[i] = dict(tree(p, None, oldp.get(i) or {}), ver=manifest(p)); continue
+            if recs and all(text(r.get("version")) for r in recs):
+                got[i] = {"ver": " and ".join(sorted({r["version"] for r in recs})), "at": max(epoch(text(r.get("lastUpdated"))) for r in recs)}
+            elif recs or inst["plugins"].get(i): got[i] = None   # there, but not readable, or not for this lane: not compared
+        for p in glob.glob(os.path.join(glob.escape(cfg), "skills", "*", ".claude-plugin", "plugin.json")):
+            p = os.path.dirname(os.path.dirname(p)); i = os.path.basename(p) + "@skills-dir"
+            if on.get(i, True): got[i] = dict(tree(p, PARTS, oldp.get(i) or {}), ver=manifest(p))
+        for p in glob.glob(os.path.join(glob.escape(cfg), "plugins", "synced", "[!.]*", "[!.]*", ".claude-plugin", "plugin.json")):
+            p = os.path.dirname(os.path.dirname(p)); i = text((load(os.path.join(p, ".claude-plugin", "plugin.json")) or {}).get("name")) + "@synced"
+            if i != "@synced" and on.get(i, True): got[i] = dict(tree(p, None, oldp.get(i) or {}), ver=manifest(p))
+        out["plugins"] = got; out["off"] = max(out["off"], mtime(os.path.join(root, "installed_plugins.json")))
+    return out
+
+def reloaded(status, lane, since):   # when Claude Code last said, in the lane, that it reloaded its plugins
+    last = 0
+    try:
+        with open(os.path.join(status, lane + ".sessions"), encoding="utf-8") as f: ts = [l.rstrip("\n").partition(" ")[2] for l in f]
+    except (OSError, ValueError): return 0
+    for t in ts:
+        try:
+            if os.stat(t).st_mtime < since: continue
+            with open(t, "rb") as f:
+                f.seek(max(0, os.path.getsize(t) - 64000000))
+                for l in f:
+                    if b">Reloaded: " not in l and b" installed and active." not in l: continue
+                    try: j = json.loads(l)
+                    except ValueError: continue
+                    c = text(j.get("content")) if isinstance(j, dict) and j.get("type") == "system" else ""
+                    if c.startswith("<local-command-stdout>Reloaded: ") or (c.startswith("Plugins: ") and c.endswith(" installed and active.")): last = max(last, epoch(text(j.get("timestamp"))))
+        except OSError: continue
+    return last if last > since else 0
+
+def compare(status, lane, scan):
+    f = os.path.join(status, lane + ".loaded"); born = mtime(f); old = load(f)
+    if not old or old.get("form") != 1: return []
+    new = snap(old["cfg"], old["root"], old["dir"], old); start = old["start"]; found = []; soft = []
+    clean = lambda s: "".join(c for c in s if c.isprintable())[:60]
+    if old["plugins"] is not None and new["plugins"] is not None:
+        a = old["plugins"]; b = new["plugins"]
+        for i in sorted(set(a) | set(b)):
+            n = clean(i.rpartition("@")[0]); x = a.get(i); y = b.get(i)
+            if (i in a and not x) or (i in b and not y): continue
+            if y and i.endswith("@synced") and y.get("at", 0) <= start + SYNC: continue
+            if not x: found.append((y.get("at", 0), "plugin %s was added since the start: the lane may not have it %s" % (n, HOW)))
+            elif not y: found.append((new["off"], "plugin %s was turned off or removed since the start: the lane still has it %s" % (n, HOW)))
+            elif x.get("ver") != y.get("ver") and x.get("ver") and y.get("ver"):
+                found.append((y.get("at", 0), "plugin %s changed since the start (old %s, now %s): the lane uses the old one %s" % (n, clean(x["ver"]), clean(y["ver"]), HOW)))
+            elif x.get("hash") and y.get("hash") and x["hash"] != y["hash"]:
+                found.append((y["at"], "plugin %s changed since the start (its files; the version is the same): the lane may use the old one %s" % (n, HOW)))
+    if found:
+        r = reloaded(status, lane, start); left = [t for at, t in found if at > r]
+        if scan and r and not left and mtime(f) == born:   # reloaded, and all of it came before that: compare from there on
+            new.update(form=1, cfg=old["cfg"], root=old["root"], dir=old["dir"], start=start, skills=old["skills"]); save(f, new)
+        found = left
+    for i, (h, at) in sorted(new["skills"].items()):
+        if i in old["skills"] and old["skills"][i][0] != h and at > start + SYNC:
+            soft.append("claude.ai skill %s changed on this machine since the start: if the lane has used it already, it goes by the old text until it uses the skill again or restarts" % clean(i.split("/")[1]))
+    return [(k, t) for k, ts in (("plugin", found), ("skill", soft)) for t in (ts if len(ts) <= 4 else ts[:3] + ["%d more %ss changed since the start, in the same way" % (len(ts) - 3, k)])]
+
+def save(f, d):
+    t = os.path.join(os.path.dirname(f), ".%s.%d" % (os.path.basename(f), os.getpid()))
+    with open(t, "w", encoding="utf-8") as o: json.dump(d, o)
+    os.replace(t, f)
+
+mode, status = sys.argv[1:3]
+if mode == "record":
+    lane, d = sys.argv[3:5]; cfg = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    root = os.environ.get("CLAUDE_CODE_PLUGIN_CACHE_DIR") or os.path.join(cfg, "plugins")
+    new = snap(cfg, root, d, {}); new.update(form=1, cfg=cfg, root=root, dir=d, start=time.time()); save(os.path.join(status, lane + ".loaded"), new)
+else:
+    for lane in sys.argv[3:]:
+        try:
+            for k, t in compare(status, lane, mode == "scan"): print("%s\t%s\t%s" % (lane, k, t))
+        except Exception: pass   # a form of these files not known here: say nothing
+' "$@" 2>/dev/null; return 0
+}
+stale_record() { # LANE DIR AGENT: note what the session about to start in DIR loads
+  rm -f -- "${STATUS:?}/${1:?}.loaded" "${STATUS:?}/${1:?}.stale"
+  [ "$3" = claude ] && stale_on && stale_py record "$STATUS" "$1" "$2"; return 0
+}
+stale_list() { # [scan]: LANE<TAB>plugin|skill|project<TAB>TEXT, for the lanes at work here that run on something old
+  stale_on || return 0
+  local l k t d f b="" ls=() out="" up=" "
+  for l in $LANES; do   # a lane that ran done, or was exited, starts a new session with its next task
+    [ -f "$STATUS/$l.loaded" ] && [ ! -e "$STATUS/$l.done" ] && [ ! -e "$STATUS/$l.exited" ] && ! is_remote "$l" && [ "$(launched_agent "$l")" = claude ] && ls+=("$l")
+  done
+  [ "${#ls[@]}" -gt 0 ] || return 0
+  out="$(stale_py "${1:-check}" "$STATUS" "${ls[@]}")"; [ -z "$REPO" ] || b="$(land_base)"
+  # The project's own skills: a lane has its branch's copy. Those that changed on the target since, and differ here.
+  [ -z "$b" ] || for l in "${ls[@]}"; do
+    d="$(lane_dir "$l")"; t=""
+    while IFS= read -r f; do
+      [ -n "$f" ] && ! cgit -C "$d" diff --quiet HEAD "$b" -- "$f" 2>/dev/null || continue
+      f="${f#.claude/skills/}"; f="${f%%/*}"; case ", $t, " in *", $f, "*) ;; *) t="$t${t:+, }$f" ;; esac
+    done < <(cgit -C "$d" diff --name-only --relative "HEAD...$b" -- .claude/skills 2>/dev/null | head -n 50)
+    [ -z "$t" ] || out+="${out:+$'\n'}$l"$'\t'project$'\t'"project skill(s) $t changed on $b: the lane has its own branch's copy until that branch is updated from $b"
+  done
+  [ -n "$out" ] || return 0
+  while IFS=$'\t' read -r l k t; do
+    case "$up" in *" $l=1 "*) ;; *" $l=0 "*) continue ;; *) if lane_runs_agent "$l"; then up+="$l=1 "; else up+="$l=0 "; continue; fi ;; esac
+    printf '%s\t%s\t%s\n' "$l" "$k" "$t"
+  done <<<"$out"
+}
+stale_group() { awk -F'\t' '!($3 in l) { o[++n] = $3; k[$3] = $2 } { l[$3] = l[$3] (l[$3] == "" ? "" : ", ") $1; c[$3]++ }
+  END { for (i = 1; i <= n; i++) printf "%s\tlane%s %s: %s\n", k[o[i]], (c[o[i]] > 1 ? "s" : ""), l[o[i]], o[i] }'; }   # one line for all the lanes it is true of
+stale_scan() { # the relay, once a minute: $STATUS/<lane>.stale, for the bars and the dash
+  local l all; all="$(stale_list scan)"
+  for l in $LANES; do
+    if [ -n "$all" ] && awk -F'\t' -v l="$l" '$1 == l { print $2 "\t" $3; f = 1 } END { exit !f }' <<<"$all" >"$STATUS/.$l.stale.$$"; then mv -f -- "$STATUS/.$l.stale.$$" "$STATUS/$l.stale"
+    else rm -f -- "${STATUS:?}/.$l.stale.$$" "${STATUS:?}/$l.stale"; fi
+  done
+}
 cmd_status() {
   local l st ts age cmd note now_s; now_s="$(date +%s)"
   printf '%-6s %-14s %-6s %-10s %-34s %s\n' LANE STATE FOR PANE TASK DIRECTORY
@@ -4992,6 +5196,7 @@ cmd_status() {
   local others=""; for l in $LANES; do [ "$(lane_agent "$l")" = claude ] || others="$others $l $(lane_agent "$l"),"; done
   [ -z "$others" ] || echo "agents: Claude Code, except${others%,}"
   claude_versions
+  stale_list | stale_group | cut -f 2-
   echo
   status_metrics "$now_s"
   status_budget
@@ -5246,6 +5451,10 @@ cmd_doctor() {
   [ "$hooked" -gt 0 ] && d_ok "$hooked lane(s) run Claude Code with cc-parallel's hooks"
   [ -z "$unruled" ] || d_warn "running without some of the secret file rules (started before them):$unruled. Each gets them at its next launch"
 
+  while IFS=$'\t' read -r st args; do   # what the lanes still have of plugins and skills that changed since (docs/PLUGINS.md)
+    case "$st" in plugin) d_warn "$args" ;; ?*) d_ok "$args" ;; esac
+  done < <(stale_list | stale_group)
+
   # Remote lanes (docs/REMOTE.md): each host and each lane's directory there. Read-only: nothing is installed.
   local rh out rr rsha lsha sshe; sshe="$(mktemp "${TMPDIR:-/tmp}/ccp-doctor-ssh.XXXXXX")"
   while read -r rh; do
@@ -5490,6 +5699,7 @@ dash_card() { # lane now -> one lane's card in $card (and lane_look's look_* for
   local mark; case "$look_key" in done) mark="✓" ;; stop) mark="■" ;; ended) mark="○" ;; *) mark="●" ;; esac
   lane_paused "$l" && tags+="<p class=\"flag\">paused $(h "$(paused_why "$l")"): sent nothing new</p>"
   budget_capped "$l" && tags+="<p class=\"flag\">capped: $(h "$(capped_why "$l")")</p>"
+  [ -f "$STATUS/$l.stale" ] && while IFS=$'\t' read -r _ st; do tags+="<p class=\"dim\">$(h "$st")</p>"; done <"$STATUS/$l.stale"
   if dash_ctl_on; then
     if lane_paused "$l"; then ctl+="$(dash_btn resume "$l" Resume)"; else ctl+="$(dash_btn pause "$l" Pause)"; fi
     budget_capped "$l" && case "$(capped_scope "$l")" in plan:*) ;; *) ctl+="$(dash_btn lift "$l" "Lift caps" warn)" ;; esac
@@ -8517,6 +8727,7 @@ cmd_relay() {
     [ $((n % 6)) -eq 3 ] && plan_watch
     [ $((n % 3)) -eq 2 ] && lessons_harvest
     [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % CONFLICT_EVERY)) -eq 1 ] && conflict_scan
+    [ $((t - ${STALE_AT:-0})) -ge 60 ] && { stale_scan; STALE_AT="$t"; }
     [ $((t - BT)) -ge "$BUDGET_CHECK" ] && { budget_watch; BT="$t"; }
     if issues_on && [[ $ISSUES_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((t - IT)) -ge "$ISSUES_EVERY" ]; then IT="$t"; detach "$SELF" issues sync; fi   # gh calls run detached: a slow GitHub never stalls a poll
     signin_tick
@@ -9624,6 +9835,7 @@ case "$sub" in
   plan) cmd_plan "$@" ;;
   conflicts) cmd_conflicts "$@" ;;
   claims) cmd_claims "$@" ;;
+  stale-scan) stale_scan ;;   # internal: what the relay runs once a minute
   conflict-scan) conflict_scan ;;   # internal: what the relay runs every CONFLICT_EVERY polls
   review) cmd_review "$@" ;;
   merge) cmd_merge "$@" ;;
