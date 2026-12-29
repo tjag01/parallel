@@ -19,6 +19,18 @@ plugin or skill is named. One new setting: `STALE_CHECK` (on).
 - **Old plugins and skills are named** in `cc-parallel status`, `doctor`, the lane's status bar (`old plugin`) and the dash,
   with what to do: [docs/PLUGINS.md](docs/PLUGINS.md).
 
+## 0.2.69 (29 Dec 2026)
+
+Parallel's locks hold on Ubuntu 25.10 and 26.04. No new setting.
+
+- **Two processes could take the same lock.** The `mkdir` there (Rust's coreutils, up to 0.10) can
+  tell two processes that ask at the same moment that each of them made the directory. Then two builds could share the
+  last build slot, or two runs of the wake, the reviews or the merge queue could start together. Parallel now goes by
+  what `mkdir -v` prints, which only the maker gets. Fedora, Debian, macOS and Ubuntu 24.04 were not affected.
+- **Locks your agents take** (`LOCKS`): the example in `docs/LOCKS.md` had the same fault. If you copied it, change the
+  `until mkdir ...` line to the new one.
+- Tests: `tests/locks-smoke.sh`, in CI on Linux and macOS.
+
 ## 0.2.68 (29 Dec 2026)
 
 A relay restart, a kill or a reboot no longer loses a lane's STOP or a review. No new setting.
