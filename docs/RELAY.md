@@ -127,12 +127,14 @@ of Claude Code by their numbered list or their "esc to cancel" line. Other agent
 **What was typed is not typed again.** Before the first key the relay writes `inbox/.typing-<file>`, and after Enter it
 marks it as typed. A closed relay window, `kill`, or even `kill -9` lets the line finish. The next relay then files the
 delivery instead of repeating it. Only a line that never got its Enter (a power cut) is typed again, after 15 seconds and
-with a `RETYPE` line in the log.
+with a `RETYPE` line in the log. For a lane on another machine the relay asks that machine whether the Enter went in, also
+when only ssh's answer was lost ([REMOTE.md](REMOTE.md)).
 
 **A launch is `SENT` once the lane has started it**, which it says with `inbox/.started-<file>`. Until then the launch stays
 in the inbox (`waiting for the lane to start it`). If nothing starts, it is typed again after a minute and then every ten,
 each time with a `WARN` line: look at the lane's window, or take the launch back with `cc-parallel withdraw`. A lane on
-another machine counts as started when the line was typed there.
+another machine counts as started when the line was typed there; if that machine says it was not, it is typed again on the
+next poll.
 
 ## Stopping and starting
 
@@ -190,6 +192,19 @@ lane busy it may free too little. Two things then happen before the disk is full
 - **A pause, if you set one.** Under `HOLD_MIN_FREE_GB` new launches wait, as under any machine pressure; running
   sessions go on. When there is room again they start by themselves. Keep it well under `GC_MIN_FREE_GB`, so that
   cleanup and the warning come first (`doctor` warns when it is not).
+
+**What cleanup never removes**, however broad `GC_GLOBS` is: a directory that holds, at any depth, a `.git` (a nested
+repository, a submodule or a worktree) or a folder named `*.git` (a bare one), a `.env` or `.env.*` file, or a file that git tracks. `gc` keeps the whole
+directory and says why (`gc: keep <dir> (it holds a git repository: clone/.git)`), also with `--dry-run`, and it keeps
+it when find or git cannot tell. Tools leave such names in real caches too, so these do not count:
+
+- `.env.example`, `.env.sample` and `.env.template`;
+- env files inside a package in `node_modules` (one directly in `node_modules` does count, and so does any `.git`);
+- anything in cargo's `build/<crate>-<hash>/out`, which only build scripts write.
+
+Other tools that clone into their build folder (CMake's `_deps`, for one) keep it from being collected: name the folders
+beside the clone in `GC_GLOBS`, or delete it yourself. A `.cc-parallel-gc.*` folder that `gc` keeps is what an earlier
+version began to delete: take what you need from it, then remove it.
 
 Without `GC_GLOBS`, the warning uses `HOLD_MIN_FREE_GB` as its limit; with neither set, the disk is not watched. The
 sizes are of whole lane directories, read by `du` in the background, and refreshed hourly while the disk is low. The

@@ -43,7 +43,9 @@ a git worktree on a branch of its own (`parallel/x1`) at the newest main, and a 
 An extra lane is parked after `SCALE_IDLE_MIN` idle minutes with no waiting task for it (after two minutes when its
 machine is short of memory). Parking ends its session with `/exit` and closes its window. **The worktree, its branch
 and its build cache stay**, and the next lane reuses them; when it does, commits the branch moves away from keep a ref
-under `refs/cc-parallel/parked/`. Parallel never removes a worktree: `cc-parallel scale` lists the parked ones, and
+under `refs/cc-parallel/parked/`. A worktree is passed over, with the reason in the relay log, when it holds changes, or
+a file git ignores or does not track (a `.env`) where the newest main has a file of its own: nothing in it is touched,
+and the next free name is used. Parallel never removes a worktree: `cc-parallel scale` lists the parked ones, and
 `git worktree remove DIR` is yours to run.
 
 A lane stays, and `cc-parallel scale` says why, while any of these holds:
@@ -95,7 +97,8 @@ goes to another machine only when you bound it there; read-only (`ground`) tasks
 thresholds of this machine hold only launches on this machine: when it is full is when another one helps.
 
 **Disk.** With `GC_GLOBS` set, the relay also collects old build caches of the extra lanes on other machines, every 30
-minutes, under the same rules as here (never of a working lane, nor one a process uses). By hand:
+minutes, under the same rules as here (never of a working lane, nor one a process uses, nor one that may hold work:
+[RELAY.md](RELAY.md#low-disk)). By hand:
 `cc-parallel scale gc [--dry-run]`.
 
 ## Limits

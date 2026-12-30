@@ -30,7 +30,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 set -uo pipefail
 
-VERSION="0.2.69"
+VERSION="0.2.70"
 OS="$(uname -s 2>/dev/null || echo unknown)"
 IS_WSL=0; case "$(uname -r 2>/dev/null)" in *[Mm]icrosoft*|*WSL*) IS_WSL=1 ;; esac
 
@@ -392,6 +392,7 @@ PACE_HIGH=100                      # every launch waits from this % (empty: neve
 PRIORITY_TAGS=""                   # tag=high|normal|low pairs, e.g. "docs=low security=high", for a task file without a
                                    # "**Priority:** high|normal|low" line; neither: normal
 PACE_DIR=""                        # where the readings are kept; empty: a directory all this user's sessions share
+STALE_CHECK="on"                   # say when a running lane still has an old plugin or skill (docs/PLUGINS.md); off: never look
 DASH="off"                         # on: the relay keeps a read-only web page of the wall and serves it (python3; cc-parallel dash)
 DASH_BIND="127.0.0.1"              # where the page listens: loopback by default. 0.0.0.0 (or a LAN address) opens it to your
                                    # network and then needs the token in DASH_TOKEN_FILE (made for you; cc-parallel dash url)
@@ -649,15 +650,52 @@ lane_type() { lt "$1" send-keys -l -- "$2" && sleep 0.7 && lt "$1" send-keys Ent
 # Is Claude Code in this lane asking something (a permission prompt, a question, a plan to approve)? Enter there would answer
 # it, and the option it stands on is mostly "Yes". Every such dialog of Claude Code 2.1 replaces the input box and ends in
 # "esc to cancel" or the like; most have a numbered list with the cursor on one line. An echoed prompt starts at the edge.
-lane_asks() { # LANE
+ASKS_LIST='^ +❯ [0-9]+\. '
+ASKS_END='esc to (cancel|exit|close|reject|dismiss|discard|go back)'
+lane_asks() { # LANE (one on this machine; for one on another, remote_line looks)
   [ "$(lane_agent "$1")" = claude ] || return 1
   local t; t="$(lt "$1" capture-pane -p 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 20)"
-  grep -Eq '^ +❯ [0-9]+\. ' <<<"$t" && return 0
+  grep -Eq "$ASKS_LIST" <<<"$t" && return 0
   t="$(tail -n 3 <<<"$t" | tr -s '[:space:]' ' ')"   # one line: a narrow pane may break it anywhere
-  grep -Eqi 'esc to (cancel|exit|close|reject|dismiss|discard|go back)' <<<"$t"
+  grep -Eqi "$ASKS_END" <<<"$t"
 }
-lane_say() { # LANE TEXT: a line for the agent in it. 2: it is asking something, so Enter was not pressed. Asked again
+# A line for a lane on another machine goes in one ssh call: this script types it there. ssh can fail after the Enter, so
+# with the Enter, in one step of the tmux server there, the line's KEY goes into the session's option @cc_said (its last
+# 40). A KEY found there is not typed again. The keys end with the session they were typed into, so nothing is to clean up.
+# Plain sh, for any host; HUP is ignored so that a lost connection does not cut a line in half.
+# shellcheck disable=SC2016  # expanded on the host
+REMOTE_SAID='said() { case " $(tmux show-options -qv -t "$T" @cc_said 2>/dev/null) " in *" $K "*) [ -n "$K" ] ;; *) return 1 ;; esac; }
+'
+# shellcheck disable=SC2016
+REMOTE_LINE="$REMOTE_SAID"'trap "" HUP TERM
+asks() {
+  [ -n "$A" ] || return 1
+  S="$(tmux capture-pane -p -t "$T" 2>/dev/null | LC_ALL=C grep -v "^[[:space:]]*\$" | tail -n 20)"
+  printf "%s\n" "$S" | LC_ALL=C grep -Eq "$A" && return 0
+  printf "%s\n" "$S" | tail -n 3 | LC_ALL=C tr -s "[:space:]" " " | LC_ALL=C grep -Eqi "$B"
+}
+said && exit 0
+asks && exit 2
+tmux send-keys -t "$T" C-u
+tmux send-keys -t "$T" -l -- "$X" && { sleep 0.7 || sleep 1; } || exit 1
+said && { tmux send-keys -t "$T" C-u; exit 0; }
+asks && exit 2
+set -- $(tmux show-options -qv -t "$T" @cc_said 2>/dev/null) $K
+while [ $# -gt 40 ]; do shift; done
+tmux send-keys -t "$T" Enter \; set-option -t "$T" @cc_said "$*"'
+remote_line() { # LANE say|run TEXT [KEY]: type it there, or do nothing when KEY was typed before. 2: it is asking something
+  # (say only). Any other failure: it may have arrived or not; the same KEY again is safe, and lane_said tells.
+  local a=""; [ "$2" = run ] || a="$ASKS_LIST"
+  rsh "$(lane_host "$1")" "T=$(shq "=$(rsess "$1"):") K=$(shq "${4:-}") A=$(shq "$a") B=$(shq "$ASKS_END") X=$(shq "$3")
+$REMOTE_LINE"
+}
+lane_said() { # LANE KEY: has remote_line pressed Enter for it? 0 yes, 3 no; anything else: the host did not say
+  rsh "$(lane_host "$1")" "T=$(shq "=$(rsess "$1"):") K=$(shq "$2")
+${REMOTE_SAID}said || exit 3"; }
+line_key() { printf '%s-%s' "$1" "$(mtime "$RELAY/inbox/$1")"; }   # INBOX-FILE -> its KEY; the time, as a name may be used again
+lane_say() { # LANE TEXT [KEY]: a line for the agent in it. 2: it is asking something, so Enter was not pressed. Asked again
   # just before Enter: a prompt can open while the line goes in, and then the line stays in the input box as a draft.
+  if is_remote "$1"; then remote_line "$1" say "$2" "${3:-}"; return; fi
   lane_asks "$1" && return 2
   lt "$1" send-keys C-u; lt "$1" send-keys -l -- "$2" && sleep 0.7 || return 1
   lane_asks "$1" && return 2
@@ -710,7 +748,7 @@ remote_at_shell() { # LANE [TRIES]: a session just made is not at its shell for 
   local n="${2:-1}"
   while :; do case "$(lane_cmd "$1")" in bash|zsh|sh|fish|dash|ksh) return 0 ;; esac; n=$((n - 1)); [ "$n" -gt 0 ] || return 1; sleep 0.5; done
 }
-remote_run() { lt "$1" send-keys C-u && lane_type "$1" "bash $(shq "$2")"; }   # LANE SCRIPT: type it at the remote shell
+remote_run() { remote_line "$1" run "bash $(shq "$2")" "${3:-}"; }   # LANE SCRIPT [KEY]: type it at the remote shell
 lane_tokens() { # LANE TRANSCRIPT...: tokens_of, counted on the lane's host for a remote lane ("0 0 0 0" when it cannot)
   local l="$1"; shift
   if ! is_remote "$l"; then tokens_of "$@"; return; fi
@@ -1488,6 +1526,7 @@ cmd_bar() {
     "$look_col" "$INK" "$l" "$BAR_BG" "$look_col" "$bold" "$look_mark" "$look_word" "$BAR_FG" "$sep" "$look_lab" "$BAR_DIM" "$look_time"
   [ -n "$ov" ] && printf '#[fg=colour214,bold]%s %s#[nobold] ' "$arrow" "$ov"
   lane_paused "$l" && printf '#[fg=colour214,bold]paused#[nobold] '
+  [ -f "$STATUS/$l.stale" ] && grep -q '^plugin' "$STATUS/$l.stale" && printf '#[fg=%s]old plugin ' "$BAR_DIM"
   printf '#[default]'
 }
 # wall_look SOCKET-ARGS... LANES: style one wall's tmux server (cmd_wall and cmd_statusbar run it).
@@ -2329,7 +2368,10 @@ tree_prepare() { # REPO DIR BRANCH [BASE]: a worktree at DIR on BRANCH, at the b
     [ -z "$x" ] || cgit -C "$r" merge-base --is-ancestor "$x" "$b" 2>/dev/null \
       || git -C "$r" update-ref "refs/cc-parallel/parked/${br##*/}-${x:0:12}" "$x" || { echo "could not keep a ref to ${x:0:12}"; return 1; }
   done
-  if [ -e "$d" ]; then why="$(git -C "$d" checkout -q --no-track -B "$br" "$b" 2>&1)" && return 0
+  if [ -e "$d" ]; then   # git status does not list an ignored file (.env), and a plain checkout writes over it when the base tracks that path
+    why="$(git -C "$d" checkout -q --no-overwrite-ignore --no-track -B "$br" "$b" 2>&1)" && return 0
+    x="$(awk '/^\t/ { if (n++ < 5) printf "%s%s", (n > 1 ? ", " : ""), substr($0, 2) } END { if (n > 5) printf " and %d more", n - 5 }' <<<"$why")"
+    [ -z "$x" ] || { echo "$d: moving it to $b would overwrite or remove file(s) git does not track: $x"; return 1; }
   else mkdir -p "$(dirname -- "$d")"; why="$(git -C "$r" worktree add --no-track -B "$br" "$d" "$b" 2>&1)" && return 0; fi
   echo "git: $(tail -n 1 <<<"$why")"; return 1
 }
@@ -2668,12 +2710,12 @@ cmd_launch() {
   local lane="${1:-}" file="${2:-}" model="${3:-auto}" mode="${4:-}"
   is_lane "$lane" || die "launch: usage: cc-parallel launch <lane> <file in $PROMPT_DIR> [model|auto] [task|sprint|ground|resume]"
   # The relay adds the inbox file the launch comes from. That file starts once: a line typed again after the relay was
-  # stopped half way, or one whose launch was taken back meanwhile, ends here.
+  # stopped half way, or one whose launch was taken back meanwhile, ends here. On another machine remote_line sees to it.
   local from="${5:-}"
   if [ -n "$from" ]; then
     [[ $from =~ ^[A-Za-z0-9]+-[0-9]{8}T[0-9]{6}(-[0-9]{2})?-launch\.txt$ ]] || die "launch: $from is not an inbox file"
     [ -e "$RELAY/inbox/$from" ] || die "launch: $from is no longer in the inbox (started already, or taken back); not started"
-    (set -C; date +%s >"$RELAY/inbox/.started-$from") 2>/dev/null || die "launch: $from has already been started; not started again"
+    is_remote "$lane" || (set -C; date +%s >"$RELAY/inbox/.started-$from") 2>/dev/null || die "launch: $from has already been started; not started again"
   fi
   local agent; agent="$(lane_agent "$lane")"
   agent_ok "$agent" || die "launch: lane $lane's agent '$agent' has no adapter (agent_${agent}_launch; see docs/AGENTS.md)"
@@ -2741,8 +2783,8 @@ cmd_launch() {
     # shellcheck disable=SC2086  # CLAUDE_FLAGS is a list of words
     if remote_control_on && ! has_rc_flag $CLAUDE_FLAGS; then rc=(--remote-control "$SESSION-$lane"); fi
     # shellcheck disable=SC2086
-    sc="$(remote_script "$lane" launch "$REMOTE_CLAUDE_BIN" --model "$model" ${ref[@]+"${ref[@]}"} --settings "$(launch_settings "$bin")" ${rc[@]+"${rc[@]}"} $CLAUDE_FLAGS "$prompt")" \
-      && remote_run "$lane" "$sc" || die "launch: could not start lane $lane on $h"
+    sc="$(remote_script "$lane" launch "$REMOTE_CLAUDE_BIN" --model "$model" ${ref[@]+"${ref[@]}"} --settings "$(launch_settings "$bin")" ${rc[@]+"${rc[@]}"} $CLAUDE_FLAGS "$prompt")" || die "launch: could not start lane $lane on $h"
+    remote_run "$lane" "$sc" "${from:+$(line_key "$from")}" || { echo "cc-parallel: launch: no word from $h whether lane $lane has started" >&2; exit 255; }   # 255: ask it (taken_up)
     echo "lane $lane · $h:$dir · $code · $model ($why) · $mode${rc:+ · Remote Control as ${rc[1]}}"
     return 0
   fi
@@ -2756,6 +2798,7 @@ cmd_launch() {
   [ "$agent" != claude ] || pace_export "$lane" "$dir"
   CC_PARALLEL_EFFORT="$(launch_effort "$mode")"; export CC_PARALLEL_EFFORT
   handover_guard "$dir"
+  stale_record "$lane" "$dir" "$agent"
   "agent_${agent}_launch" "$model" "$prompt"
   die "launch: agent_${agent}_launch returned instead of starting $(agent_label "$agent")"
 }
@@ -2872,6 +2915,7 @@ cmd_restore() {
   export CC_PARALLEL_LANE="$lane" CC_PARALLEL_STATUS="$STATUS" CC_PARALLEL_BIN="$SELF" CC_PARALLEL_AGENT="$agent"
   [ "$agent" != claude ] || pace_export "$lane" "$dir"
   handover_guard "$dir"
+  stale_record "$lane" "$dir" "$agent"
   "agent_${agent}_resume" "$id" "$model"
   die "restore: agent_${agent}_resume returned instead of resuming $(agent_label "$agent")"
 }
@@ -4978,6 +5022,216 @@ claude_versions() { # status: the Claude Code each running local lane has, when 
   done
   echo " which get the new one at their next launch"
 }
+# ---------------------------------------------------------------------------------------------------------------
+# Old plugins and skills (docs/PLUGINS.md). A running Claude Code keeps the plugins it started with until
+# /reload-plugins or a restart. A launch and a resume note what the session starts with in $STATUS/<lane>.loaded: plugin
+# and skill names, versions and hashes, never a file's text. status and doctor compare that with what is there now; the
+# relay does so once a minute into $STATUS/<lane>.stale, which the bars and the dash read. Claude Code lanes on this
+# machine only; it needs python3. What cannot be read, or has a form not known here, is left out: silence, not a guess.
+# ---------------------------------------------------------------------------------------------------------------
+stale_on() { on_val "$STALE_CHECK" && command -v python3 >/dev/null 2>&1; }
+stale_py() { # record STATUS LANE DIR | check STATUS LANE... | scan STATUS LANE...: the last two print LANE<TAB>KIND<TAB>TEXT;
+  # scan also takes what a reloaded lane has now as its new start
+  python3 -I -c '
+import builtins, calendar, glob, hashlib, json, os, re, signal, stat, sys, time
+signal.alarm(15)   # a disk that does not answer ends this, not the launch or the status that waits for it
+SKIP = {".git", "node_modules", "__pycache__", ".in_use", ".orphaned_at", ".DS_Store", "logs", "target"}
+PARTS = (".claude-plugin", ".mcp.json", "agents", "hooks", "output-styles")   # what a plugin in the skills folder loads only at a start or reload
+SYNC = 120   # a session fetches from claude.ai as it starts: a copy that lands within this time is its own
+HOW = "until you type /reload-plugins in the lane or it restarts (its next launch does that)"
+
+def open(p, mode="r", **k):   # to read: plain files only, as a named pipe or a device would never end
+    if "w" not in mode and not stat.S_ISREG(os.stat(p).st_mode): raise OSError("not a file")
+    return builtins.open(p, mode, **k)
+def load(path, missing=None):
+    try:
+        with open(path, encoding="utf-8") as f: d = json.load(f)
+    except FileNotFoundError: return missing
+    except (OSError, ValueError): return None
+    return d if isinstance(d, dict) else None
+def sub(d, k): v = d.get(k) if isinstance(d, dict) else None; return v if isinstance(v, dict) else {}
+def text(v): return v if isinstance(v, str) else ""
+def epoch(s):
+    try: return calendar.timegm(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")) + float("0" + (re.match(r"\.\d+", s[19:]) or [""])[0])
+    except (ValueError, TypeError): return 0
+def mtime(p):
+    try: return os.stat(p).st_mtime
+    except OSError: return 0
+def files(root, parts):   # its files with size and time, or None when there are too many to look at
+    out = []
+    for top in ([os.path.join(root, p) for p in parts] if parts else [root]):
+        for at, dirs, names in ([(os.path.dirname(top), [], [os.path.basename(top)])] if os.path.isfile(top) else os.walk(top)):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP)
+            for n in sorted(names):
+                if n in SKIP or n.endswith(".log"): continue   # what a plugin writes itself is no change
+                p = os.path.join(at, n)
+                try: s = os.stat(p)
+                except OSError: continue
+                if not stat.S_ISREG(s.st_mode): continue
+                out.append((p, s.st_size, s.st_mtime))
+            if len(out) > 2000: return None
+    return None if sum(f[1] for f in out) > 20000000 else out
+DONE = {}   # one reading serves all the lanes
+def digest(root, fs):
+    k = (root, tuple(fs))
+    if k not in DONE: DONE[k] = read_all(root, fs)
+    return DONE[k]
+def read_all(root, fs):
+    h = hashlib.sha256()
+    for p, _, _ in fs:
+        try:
+            with open(p, "rb") as f: h.update(os.path.relpath(p, root).encode("utf-8", "replace") + b"\0" + hashlib.sha256(f.read()).digest())
+        except OSError: return None
+    return h.hexdigest()[:16]
+def tree(root, parts, old):   # sizes and times first: the files are read only when those moved
+    fs = files(root, parts)
+    if fs is None: return {}
+    sig = [len(fs), sum(f[1] for f in fs), max([f[2] for f in fs] or [0])]
+    return {"sig": sig, "at": sig[2], "hash": old["hash"] if old.get("sig") == sig and old.get("hash") else digest(root, fs)}
+def manifest(d): return text((load(os.path.join(d, ".claude-plugin", "plugin.json")) or {}).get("version"))
+
+def snap(cfg, root, d, old):   # what a session started in d now would load
+    out = {"plugins": None, "skills": {}, "off": 0, "inst": os.path.exists(os.path.join(root, "installed_plugins.json"))}
+    oldp = old.get("plugins") or {}
+    for p in glob.glob(os.path.join(glob.escape(cfg), "skills", "synced", "[!.]*", "[!.]*", "SKILL.md")):
+        try:
+            with open(p, "rb") as f: out["skills"]["/".join(p.split(os.sep)[-3:-1])] = [hashlib.sha256(f.read()).hexdigest()[:16], os.stat(p).st_mtime]
+        except OSError: pass
+    on = {}; sets = [os.path.join(cfg, "settings.json"), os.path.join(d, ".claude", "settings.json"), os.path.join(d, ".claude", "settings.local.json")]
+    for s in sets:
+        j = load(s, {})
+        if j is None: return out
+        on.update(sub(j, "enabledPlugins")); out["off"] = max(out["off"], mtime(s))
+    inst = load(os.path.join(root, "installed_plugins.json"), None if old.get("inst") else {"plugins": {}}); got = {}
+    known = load(os.path.join(root, "known_marketplaces.json"), {})
+    if inst is not None and isinstance(inst.get("plugins"), dict) and known is not None:
+        here = {os.path.realpath(d)}   # a worktree counts as its main checkout, as it does for Claude Code
+        try:
+            with open(os.path.join(d, ".git"), encoding="utf-8") as f: g = f.read(4096).strip()
+            if g.startswith("gitdir: ") and os.sep + ".git" + os.sep + "worktrees" + os.sep in g: here.add(os.path.realpath(g[8:].rsplit(os.sep + ".git" + os.sep, 1)[0]))
+        except (OSError, ValueError): pass
+        shops = {}
+        for i, v in on.items():
+            if not v: continue
+            name, _, shop = i.rpartition("@")
+            recs = [r for r in inst["plugins"].get(i) or [] if isinstance(r, dict) and (text(r.get("scope")) in ("user", "managed") or (r.get("projectPath") and os.path.realpath(text(r["projectPath"])) in here))]
+            k = sub(known, shop); base = text(k.get("installLocation"))
+            if sub(k, "source").get("source") == "directory" and base:   # your own folder: its plugins load from there, not from a copy
+                if shop not in shops: shops[shop] = (load(os.path.join(base, ".claude-plugin", "marketplace.json")) or {}).get("plugins")
+                src = [text(e.get("source")) for e in shops[shop] or [] if isinstance(e, dict) and e.get("name") == name]
+                p = os.path.join(base, src[0]) if src and src[0] else ""
+                if p and os.path.isdir(p): got[i] = dict(tree(p, None, oldp.get(i) or {}), ver=manifest(p)); continue
+            if recs and all(text(r.get("version")) for r in recs):
+                got[i] = {"ver": " and ".join(sorted({r["version"] for r in recs})), "at": max(epoch(text(r.get("lastUpdated"))) for r in recs)}
+            elif recs or inst["plugins"].get(i): got[i] = None   # there, but not readable, or not for this lane: not compared
+        for p in glob.glob(os.path.join(glob.escape(cfg), "skills", "*", ".claude-plugin", "plugin.json")):
+            p = os.path.dirname(os.path.dirname(p)); i = os.path.basename(p) + "@skills-dir"
+            if on.get(i, True): got[i] = dict(tree(p, PARTS, oldp.get(i) or {}), ver=manifest(p))
+        for p in glob.glob(os.path.join(glob.escape(cfg), "plugins", "synced", "[!.]*", "[!.]*", ".claude-plugin", "plugin.json")):
+            p = os.path.dirname(os.path.dirname(p)); i = text((load(os.path.join(p, ".claude-plugin", "plugin.json")) or {}).get("name")) + "@synced"
+            if i != "@synced" and on.get(i, True): got[i] = dict(tree(p, None, oldp.get(i) or {}), ver=manifest(p))
+        out["plugins"] = got; out["off"] = max(out["off"], mtime(os.path.join(root, "installed_plugins.json")))
+    return out
+
+def reloaded(status, lane, since):   # when Claude Code last said, in the lane, that it reloaded its plugins
+    last = 0
+    try:
+        with open(os.path.join(status, lane + ".sessions"), encoding="utf-8") as f: ts = [l.rstrip("\n").partition(" ")[2] for l in f]
+    except (OSError, ValueError): return 0
+    for t in ts:
+        try:
+            if os.stat(t).st_mtime < since: continue
+            with open(t, "rb") as f:
+                f.seek(max(0, os.path.getsize(t) - 64000000))
+                for l in f:
+                    if b">Reloaded: " not in l and b" installed and active." not in l: continue
+                    try: j = json.loads(l)
+                    except ValueError: continue
+                    c = text(j.get("content")) if isinstance(j, dict) and j.get("type") == "system" else ""
+                    if c.startswith("<local-command-stdout>Reloaded: ") or (c.startswith("Plugins: ") and c.endswith(" installed and active.")): last = max(last, epoch(text(j.get("timestamp"))))
+        except OSError: continue
+    return last if last > since else 0
+
+def compare(status, lane, scan):
+    f = os.path.join(status, lane + ".loaded"); born = mtime(f); old = load(f)
+    if not old or old.get("form") != 1: return []
+    new = snap(old["cfg"], old["root"], old["dir"], old); start = old["start"]; found = []; soft = []
+    clean = lambda s: "".join(c for c in s if c.isprintable())[:60]
+    if old["plugins"] is not None and new["plugins"] is not None:
+        a = old["plugins"]; b = new["plugins"]
+        for i in sorted(set(a) | set(b)):
+            n = clean(i.rpartition("@")[0]); x = a.get(i); y = b.get(i)
+            if (i in a and not x) or (i in b and not y): continue
+            if y and i.endswith("@synced") and y.get("at", 0) <= start + SYNC: continue
+            if not x: found.append((y.get("at", 0), "plugin %s was added since the start: the lane may not have it %s" % (n, HOW)))
+            elif not y: found.append((new["off"], "plugin %s was turned off or removed since the start: the lane still has it %s" % (n, HOW)))
+            elif x.get("ver") != y.get("ver") and x.get("ver") and y.get("ver"):
+                found.append((y.get("at", 0), "plugin %s changed since the start (old %s, now %s): the lane uses the old one %s" % (n, clean(x["ver"]), clean(y["ver"]), HOW)))
+            elif x.get("hash") and y.get("hash") and x["hash"] != y["hash"]:
+                found.append((y["at"], "plugin %s changed since the start (its files; the version is the same): the lane may use the old one %s" % (n, HOW)))
+    if found:
+        r = reloaded(status, lane, start); left = [t for at, t in found if at > r]
+        if scan and r and not left and mtime(f) == born:   # reloaded, and all of it came before that: compare from there on
+            new.update(form=1, cfg=old["cfg"], root=old["root"], dir=old["dir"], start=start, skills=old["skills"]); save(f, new)
+        found = left
+    for i, (h, at) in sorted(new["skills"].items()):
+        if i in old["skills"] and old["skills"][i][0] != h and at > start + SYNC:
+            soft.append("claude.ai skill %s changed on this machine since the start: if the lane has used it already, it goes by the old text until it uses the skill again or restarts" % clean(i.split("/")[1]))
+    return [(k, t) for k, ts in (("plugin", found), ("skill", soft)) for t in (ts if len(ts) <= 4 else ts[:3] + ["%d more %ss changed since the start, in the same way" % (len(ts) - 3, k)])]
+
+def save(f, d):
+    t = os.path.join(os.path.dirname(f), ".%s.%d" % (os.path.basename(f), os.getpid()))
+    with open(t, "w", encoding="utf-8") as o: json.dump(d, o)
+    os.replace(t, f)
+
+mode, status = sys.argv[1:3]
+if mode == "record":
+    lane, d = sys.argv[3:5]; cfg = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    root = os.environ.get("CLAUDE_CODE_PLUGIN_CACHE_DIR") or os.path.join(cfg, "plugins")
+    new = snap(cfg, root, d, {}); new.update(form=1, cfg=cfg, root=root, dir=d, start=time.time()); save(os.path.join(status, lane + ".loaded"), new)
+else:
+    for lane in sys.argv[3:]:
+        try:
+            for k, t in compare(status, lane, mode == "scan"): print("%s\t%s\t%s" % (lane, k, t))
+        except Exception: pass   # a form of these files not known here: say nothing
+' "$@" 2>/dev/null; return 0
+}
+stale_record() { # LANE DIR AGENT: note what the session about to start in DIR loads
+  rm -f -- "${STATUS:?}/${1:?}.loaded" "${STATUS:?}/${1:?}.stale"
+  [ "$3" = claude ] && stale_on && stale_py record "$STATUS" "$1" "$2"; return 0
+}
+stale_list() { # [scan]: LANE<TAB>plugin|skill|project<TAB>TEXT, for the lanes at work here that run on something old
+  stale_on || return 0
+  local l k t d f b="" ls=() out="" up=" "
+  for l in $LANES; do   # a lane that ran done, or was exited, starts a new session with its next task
+    [ -f "$STATUS/$l.loaded" ] && [ ! -e "$STATUS/$l.done" ] && [ ! -e "$STATUS/$l.exited" ] && ! is_remote "$l" && [ "$(launched_agent "$l")" = claude ] && ls+=("$l")
+  done
+  [ "${#ls[@]}" -gt 0 ] || return 0
+  out="$(stale_py "${1:-check}" "$STATUS" "${ls[@]}")"; [ -z "$REPO" ] || b="$(land_base)"
+  # The project's own skills: a lane has its branch's copy. Those that changed on the target since, and differ here.
+  [ -z "$b" ] || for l in "${ls[@]}"; do
+    d="$(lane_dir "$l")"; t=""
+    while IFS= read -r f; do
+      [ -n "$f" ] && ! cgit -C "$d" diff --quiet HEAD "$b" -- "$f" 2>/dev/null || continue
+      f="${f#.claude/skills/}"; f="${f%%/*}"; case ", $t, " in *", $f, "*) ;; *) t="$t${t:+, }$f" ;; esac
+    done < <(cgit -C "$d" diff --name-only --relative "HEAD...$b" -- .claude/skills 2>/dev/null | head -n 50)
+    [ -z "$t" ] || out+="${out:+$'\n'}$l"$'\t'project$'\t'"project skill(s) $t changed on $b: the lane has its own branch's copy until that branch is updated from $b"
+  done
+  [ -n "$out" ] || return 0
+  while IFS=$'\t' read -r l k t; do
+    case "$up" in *" $l=1 "*) ;; *" $l=0 "*) continue ;; *) if lane_runs_agent "$l"; then up+="$l=1 "; else up+="$l=0 "; continue; fi ;; esac
+    printf '%s\t%s\t%s\n' "$l" "$k" "$t"
+  done <<<"$out"
+}
+stale_group() { awk -F'\t' '!($3 in l) { o[++n] = $3; k[$3] = $2 } { l[$3] = l[$3] (l[$3] == "" ? "" : ", ") $1; c[$3]++ }
+  END { for (i = 1; i <= n; i++) printf "%s\tlane%s %s: %s\n", k[o[i]], (c[o[i]] > 1 ? "s" : ""), l[o[i]], o[i] }'; }   # one line for all the lanes it is true of
+stale_scan() { # the relay, once a minute: $STATUS/<lane>.stale, for the bars and the dash
+  local l all; all="$(stale_list scan)"
+  for l in $LANES; do
+    if [ -n "$all" ] && awk -F'\t' -v l="$l" '$1 == l { print $2 "\t" $3; f = 1 } END { exit !f }' <<<"$all" >"$STATUS/.$l.stale.$$"; then mv -f -- "$STATUS/.$l.stale.$$" "$STATUS/$l.stale"
+    else rm -f -- "${STATUS:?}/.$l.stale.$$" "${STATUS:?}/$l.stale"; fi
+  done
+}
 cmd_status() {
   local l st ts age cmd note now_s; now_s="$(date +%s)"
   printf '%-6s %-14s %-6s %-10s %-34s %s\n' LANE STATE FOR PANE TASK DIRECTORY
@@ -4996,6 +5250,7 @@ cmd_status() {
   local others=""; for l in $LANES; do [ "$(lane_agent "$l")" = claude ] || others="$others $l $(lane_agent "$l"),"; done
   [ -z "$others" ] || echo "agents: Claude Code, except${others%,}"
   claude_versions
+  stale_list | stale_group | cut -f 2-
   echo
   status_metrics "$now_s"
   status_budget
@@ -5250,6 +5505,10 @@ cmd_doctor() {
   [ "$hooked" -gt 0 ] && d_ok "$hooked lane(s) run Claude Code with cc-parallel's hooks"
   [ -z "$unruled" ] || d_warn "running without some of the secret file rules (started before them):$unruled. Each gets them at its next launch"
 
+  while IFS=$'\t' read -r st args; do   # what the lanes still have of plugins and skills that changed since (docs/PLUGINS.md)
+    case "$st" in plugin) d_warn "$args" ;; ?*) d_ok "$args" ;; esac
+  done < <(stale_list | stale_group)
+
   # Remote lanes (docs/REMOTE.md): each host and each lane's directory there. Read-only: nothing is installed.
   local rh out rr rsha lsha sshe; sshe="$(mktemp "${TMPDIR:-/tmp}/ccp-doctor-ssh.XXXXXX")"
   while read -r rh; do
@@ -5494,6 +5753,7 @@ dash_card() { # lane now -> one lane's card in $card (and lane_look's look_* for
   local mark; case "$look_key" in done) mark="✓" ;; stop) mark="■" ;; ended) mark="○" ;; *) mark="●" ;; esac
   lane_paused "$l" && tags+="<p class=\"flag\">paused $(h "$(paused_why "$l")"): sent nothing new</p>"
   budget_capped "$l" && tags+="<p class=\"flag\">capped: $(h "$(capped_why "$l")")</p>"
+  [ -f "$STATUS/$l.stale" ] && while IFS=$'\t' read -r _ st; do tags+="<p class=\"dim\">$(h "$st")</p>"; done <"$STATUS/$l.stale"
   if dash_ctl_on; then
     if lane_paused "$l"; then ctl+="$(dash_btn resume "$l" Resume)"; else ctl+="$(dash_btn pause "$l" Pause)"; fi
     budget_capped "$l" && case "$(capped_scope "$l")" in plan:*) ;; *) ctl+="$(dash_btn lift "$l" "Lift caps" warn)" ;; esac
@@ -6252,6 +6512,7 @@ cmd_withdraw() { # LANE|INBOX-FILE [WHY]: take a waiting launch (or relay) back 
   local line; line="$(inbox_line "$RELAY/inbox/$f")"; [[ $line =~ ^[A-Za-z0-9\ ._-]+$ ]] || line=""
   read -r file model mode _ ex <<<"$line"
   [ -e "$RELAY/inbox/.exit-sent-$f" ] && note="lane $l was already told to exit for it: that session ends, and nothing follows it"
+  is_remote "$l" && [ -e "$RELAY/inbox/.typing-$f" ] && note="it may have reached lane $l all the same: $(lane_host "$l") has not said. Look there before you queue it again"
   mv -n -- "$RELAY/inbox/$f" "$RELAY/withdrawn/$f" 2>/dev/null; [ ! -e "$RELAY/inbox/$f" ] || die "withdraw: could not move $f to $RELAY/withdrawn"
   blog "WITHDRAW $f: taken back by hand${file:+, $file}${why:+: $why}"
   markers_away "$f" "was withdrawn" withdrawn
@@ -6857,9 +7118,18 @@ merge_busy() { # TARGET -> 0, with BUSY_WHY, while it is checked out somewhere i
   [ -n "$(cgit -C "$HOLDER" status --porcelain --untracked-files=no 2>/dev/null)" ] || [ "$st" = working ] || [ "$st" = starting ] || return 1
   BUSY_WHY="$1 is checked out in $HOLDER${hl:+ (lane $hl, ${st:-?})} with work going on; the queue lands once it is clean and not working"
 }
+merge_blocked() { # TARGET SHA: 0, with BUSY_WHY, while the last landing on SHA was refused for files of yours, and one is still there
+  local at="" shas="" f any="" names=""; BUSY_WHY=""
+  [ -f "$MERGE/.blocked" ] && [ "$MERGE_LAND" != push ] || return 1
+  HOLDER="$(merge_holder "$1")"
+  { read -r at; read -r shas; while IFS= read -r f; do names="$names${names:+, }$f"; [ -n "$HOLDER" ] && [ -e "$HOLDER/$f" ] && any=1; done; } <"$MERGE/.blocked"
+  [ "$at" = "$2" ] && [ -n "$any" ] || return 1
+  for f in $shas; do merge_queued "$f" || return 1; done
+  BUSY_WHY="files of yours in $HOLDER are in the way of the landing; move them and it goes on: $names"
+}
 merge_land() { # TARGET OLD NEW LOG ENTRY...: move the target from OLD to NEW, which holds the entries
   # 0: landed; 1: given up on an entry whose push keeps failing; 2: nothing moved, try again later
-  local t="$1" old="$2" to="$3" lg="$4" e l sha code tries gave=2; shift 4
+  local t="$1" old="$2" to="$3" lg="$4" e l sha code tries gave=2 x; shift 4
   for e in "$@"; do   # taken off the queue (merge remove) while the tests ran
     read -r _ l sha code _ <<<"$e"
     merge_queued "$sha" || { merge_say "$l: $code ${sha:0:8} left the queue while it was tested; the rest is tried again without it"; return 2; }
@@ -6881,7 +7151,16 @@ merge_land() { # TARGET OLD NEW LOG ENTRY...: move the target from OLD to NEW, w
   fi
   merge_busy "$t" && { merge_say "$BUSY_WHY"; return 2; }
   if [ -z "$HOLDER" ]; then git -C "$REPO" update-ref "refs/heads/$t" "$to" "$old" >>"$lg" 2>&1 || { merge_say "$t moved while ${to:0:8} was tested; tried again"; return 2; }
-  else git -C "$HOLDER" merge -q --ff-only "$to" >>"$lg" 2>&1 || { merge_say "$t in $HOLDER did not fast-forward to ${to:0:8}; tried again"; return 2; }; fi
+  else
+    # git would replace a file it ignores (a .env) without a word. What it says is in the runner's language, but it puts a tab before each name.
+    e="$(git -C "$HOLDER" merge -q --ff-only --no-overwrite-ignore "$to" 2>&1)" && { echo "$e" >>"$lg"; return 0; }
+    echo "$e" >>"$lg"; e="$(sed -n $'s/^\t//p' <<<"$e" | head -n 5)"
+    if [ -n "$e" ]; then   # nothing changes until they are moved: note it, so the tests are not run again before that
+      { printf '%s\n' "$old"; for x in "$@"; do read -r _ _ sha _ <<<"$x"; printf '%s ' "$sha"; done; printf '\n%s\n' "$e"; } >"$MERGE/.blocked"
+      merge_blocked "$t" "$old" && { merge_say "$BUSY_WHY"; return 2; }
+    fi
+    merge_say "$t in $HOLDER did not fast-forward to ${to:0:8} (see $lg); tried again"; return 2
+  fi
 }
 merge_batch() { # up to MERGE_BATCH branches from the head of the queue, stacked in order on the target, tested once, landed
   # together. -> 0: at least one is dealt with; 2: leave them all for a later run.
@@ -6901,9 +7180,14 @@ merge_batch() { # up to MERGE_BATCH branches from the head of the queue, stacked
     tsha="$(cgit -C "$REPO" rev-parse -q --verify "FETCH_HEAD^{commit}" 2>/dev/null)"
   else tsha="$(cgit -C "$REPO" rev-parse -q --verify "refs/heads/$t^{commit}" 2>/dev/null)"; fi
   [ -n "$tsha" ] || { merge_result "$e" failed - "target $t does not resolve" "$lg"; return 0; }
-  if ! git -C "$w" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-    rm -rf -- "${MERGE:?}/work"; git -C "$REPO" worktree prune 2>/dev/null
-    git -C "$REPO" worktree add -q --detach "$w" "$tsha" >>"$lg" 2>&1 || { merge_say "cannot make the merge worktree $w (see $lg)"; return 2; }
+  merge_blocked "$t" "$tsha" && { merge_say "$BUSY_WHY"; return 2; }
+  rm -f -- "${MERGE:?}/.blocked"
+  # Its own .git, of this repository: without one, git would work in whatever repository lies around $w. Never git worktree
+  # prune: that forgets every lane whose directory is away just now, and its commits. add -f -f replaces the entry of this
+  # path alone, also one that a killed add left locked.
+  if ! { [ -e "$w/.git" ] && [ "$(git_common "$w")" = "$(git_common "$REPO")" ] && git -C "$w" rev-parse -q --verify HEAD >/dev/null 2>&1; }; then
+    rm -rf -- "${MERGE:?}/work"
+    git -C "$REPO" worktree add -q -f -f --detach "$w" "$tsha" >>"$lg" 2>&1 || { merge_say "cannot make the merge worktree $w (see $lg)"; return 2; }
   fi
 
   tip="$tsha"
@@ -7075,12 +7359,13 @@ review_status() { # status's review line (read-only)
 }
 merge_status() { # status's merge queue line (read-only)
   merge_on || return 0
-  local n=0 w="" e l s c o last
+  local n=0 w="" e l s c o last t
   [ -f "$MERGE/queue" ] && while read -r e l s c _; do [ -n "$s" ] || continue; n=$((n + 1)); w="$w, $l $c"; done <"$MERGE/queue"
   last="$([ -f "$MERGE/log" ] && grep -v ' push-fail ' "$MERGE/log" | tail -n 1)"
   printf 'merge queue: on, to %s (%s, %s): %s waiting%s' "$(merge_target 2>/dev/null || echo '?')" "$MERGE_LAND" "$([ -n "$MERGE_TEST" ] && echo tested || echo untested)" "$n" "${w:+ (${w#, })}"
   [ "$(merge_batch_max)" = 1 ] || printf ', up to %s at a time' "$(merge_batch_max)"
   lock_held "$MERGE/run.d" && printf ', landing now'
+  t="$(merge_target 2>/dev/null)" && merge_blocked "$t" "$(cgit -C "$REPO" rev-parse -q --verify "refs/heads/$t^{commit}" 2>/dev/null)" && printf ', WAITS: %s' "$BUSY_WHY"
   [ -n "$last" ] && { read -r e l s c o _ <<<"$last"; printf '; last: %s %s %s, %s ago' "$l" "$c" "$o" "$(ago_of "$e")"; }
   echo
 }
@@ -8100,6 +8385,7 @@ cmd_relay() {
   mark_of() { MK_PH=""; MK_AT=0; MK_PID=""; MK_N=0; [ -f "$RELAY/inbox/.typing-$1" ] && read -r MK_PH MK_AT MK_PID MK_N <"$RELAY/inbox/.typing-$1"
     [[ $MK_AT =~ ^[0-9]+$ ]] || MK_AT=0; [[ $MK_N =~ ^[0-9]+$ ]] || MK_N=0; [ -n "$MK_PH" ]; }
   unmark() { rm -f -- "${RELAY:?}/inbox/.typing-${1:?}" "${RELAY:?}/inbox/.started-${1:?}"; }
+  # On another machine a failure other than 2 (not typed) may be a lost answer: that marker stays, and its host is asked.
   guarded() { # INBOX-FILE|- COMMAND...: run it as described above; its exit code. One that failed leaves no marker
     local m="$RELAY/inbox/.typing-$1" f="$1" rc MK_PH MK_AT MK_PID MK_N; mark_of "$f"; shift
     [ "$f" = - ] || printf 'typing %s %s %s\n' "$(date +%s)" "$$" $((MK_N + 1)) >"$m" || return 1
@@ -8107,10 +8393,12 @@ cmd_relay() {
       "$@"; rc=$?
       if [ "$f" = - ]; then :
       elif [ "$rc" = 0 ]; then printf 'typed %s %s %s\n' "$(date +%s)" "$$" $((MK_N + 1)) >"$m.new" && mv -f -- "$m.new" "$m"
-      else unmark "$f"; fi
+      elif [ "$rc" = 2 ] || ! is_remote "${f%%-*}"; then unmark "$f"; fi
       exit "$rc" )
   }
-  deliver() { has_win "$2" || return 1; unmode "$2"; [ -z "$AGAIN" ] || { log "$AGAIN"; AGAIN=""; }; BUSY=1; guarded "$1" "$3" "$2" "$4"; }   # INBOX-FILE|- LANE lane_say|lane_run TEXT
+  deliver() { has_win "$2" || return 1; unmode "$2"; [ -z "$AGAIN" ] || { log "$AGAIN"; AGAIN=""; }; BUSY=1; guarded "$1" "$3" "$2" "$4" "${5:-$(line_key "$1")}"; }   # INBOX-FILE|- LANE lane_say|lane_run TEXT [KEY]
+  unsure() { # INBOX-FILE LANE RC: ssh failed on it (or, with 1, tmux there). Nothing else goes to that host in this poll, so nothing overtakes it
+    local h; h="$(lane_host "$2")"; [ "${3:-}" = 1 ] || HOST_DOWN[$h]=1; hold "$1" "ssh to $h failed while typing into lane $2; $h is asked whether the line went in before it is typed again"; }
   asks_why() { printf '%s' "lane $1 is asking something (a permission prompt, a question): not typed, Enter there would answer it. Answer it in the lane"; }
   fresh_over() { rm -f -- "${STATUS:?}/${1:?}.restored"; }   # LANE: a session `up` resumed has been given work
   launched() { # INBOX-FILE LANE HOW EPOCH: it is out; file it, with its markers
@@ -8121,12 +8409,22 @@ cmd_relay() {
   # A file whose typing began in an earlier poll, or by a relay that was stopped since: 0 when that settles it for this
   # poll (filed, or held a little longer), 1 to go on and type it (again; AGAIN is then the line for the log).
   taken_up() { # INBOX-FILE LANE KIND LINE
-    local MK_PH MK_AT MK_PID MK_N age gap; AGAIN=""; mark_of "$1"
+    local MK_PH MK_AT MK_PID MK_N age gap how="just before the relay stopped"; AGAIN=""; mark_of "$1"
     if [ "$3" = launch ] && [ -e "$RELAY/inbox/.started-$1" ]; then launched "$1" "$2" "launched $2 $4" "$MK_AT"; return 0; fi
     [ -n "$MK_PH" ] || return 1
     age=$(( $(date +%s) - MK_AT ))
+    if is_remote "$2" && [ "$MK_PH" = typing ]; then   # the answer was lost, or a relay was stopped: its host knows
+      lane_said "$2" "$(line_key "$1")"
+      case $? in
+        0) MK_PH=typed; how="as $(lane_host "$2") says; its answer had not come back" ;;
+        3) gap=15; [ "$3" = relay ] || gap=60   # a relay that was killed leaves a child that may still be typing
+           [ "$MK_PID" = "$$" ] || [ "$age" -ge "$gap" ] || { hold "$1" "a relay was stopped while typing it; looking whether it went out"; return 0; }
+           log "RETYPE $1: $(lane_host "$2") says it did not go in"; unmark "$1"; return 1 ;;
+        *) hold "$1" "lane $2's host $(lane_host "$2") cannot be reached"; return 0 ;;
+      esac
+    fi
     if [ "$3" = relay ]; then
-      if [ "$MK_PH" = typed ]; then sent "$1" "typed into $2 ($4), just before the relay stopped"; unmark "$1"; fresh_over "$2"; return 0; fi
+      if [ "$MK_PH" = typed ]; then sent "$1" "typed into $2 ($4), $how"; unmark "$1"; fresh_over "$2"; return 0; fi
       [ "$age" -ge 15 ] || { hold "$1" "a relay was stopped while typing it; looking whether it went out"; return 0; }
       AGAIN="RETYPE $1: a relay was stopped before its Enter"; return 1
     fi
@@ -8200,7 +8498,7 @@ cmd_relay() {
         [ "${AR_DONE[$l]:-}" = "cap$sum" ] || { log "API-RESUME $l: not typed, $API_RESUME_MAX already this hour"; AR_DONE[$l]="cap$sum"; }
         continue
       fi
-      if deliver - "$l" lane_say "$API_RESUME_TEXT"; then
+      if deliver - "$l" lane_say "$API_RESUME_TEXT" "resume-${AR_AT[$l]}"; then
         log "API-RESUME $l: typed the resume line ($(grep -Eo -- "$API_RESUME_RE" <<<"$scr" | tail -n 1))"
         AR_DONE[$l]="$sum"; AR_LOG[$l]="${AR_LOG[$l]:-} $t"
       fi
@@ -8269,7 +8567,7 @@ cmd_relay() {
     line="$(head -n1 -- "$path" | tr -d '\r')"
     [[ "$line" =~ ^[A-Za-z0-9\ ._-]+$ ]] || { reject "$f" "disallowed characters"; return; }
     taken_up "$f" "$lane" "$kind" "$line" && return
-    if is_remote "$lane" && host_is_down "$(lane_host "$lane")"; then hold "$f" "lane $lane's host $(lane_host "$lane") cannot be reached"; return; fi
+    if is_remote "$lane" && { host_is_down "$(lane_host "$lane")" || [ -n "${HOST_DOWN[$(lane_host "$lane")]:-}" ]; }; then hold "$f" "lane $lane's host $(lane_host "$lane") cannot be reached"; return; fi
     lane_paused "$lane" && { hold "$f" "lane $lane is paused (cc-parallel resume $lane)"; return; }   # by hand: nothing new goes to it
     lane_parking "$lane" && { hold "$f" "lane $lane is being parked"; return; }
     has_win "$lane" || { hold "$f" "no window $lane"; return; }
@@ -8303,6 +8601,7 @@ cmd_relay() {
       case $? in
         0) sent "$f" "typed into $lane ($file $s8)"; fresh_over "$lane"; unmark "$f" ;;
         2) hold "$f" "$(asks_why "$lane")" ;;
+        *) local rc=$?; ! is_remote "$lane" || unsure "$f" "$lane" "$rc" ;;
       esac
       return
     fi
@@ -8364,7 +8663,8 @@ cmd_relay() {
         lt "$lane" send-keys Escape && hold "$f" "answered the feedback-draft prompt in $lane (Esc: discard and exit)"
       elif { [ "$ex" = exit ] || [ "$ex" = next ]; } && [ ! -e "$RELAY/inbox/.exit-sent-$f" ]; then
         local xl; xl="$(agent_exit_line "$(lane_agent "$lane")")"
-        deliver - "$lane" lane_say "$xl"; [ $? != 2 ] || { hold "$f" "$(asks_why "$lane")"; return; }
+        deliver - "$lane" lane_say "$xl" "exit-$(line_key "$f")"
+        case $? in 0) ;; 2) hold "$f" "$(asks_why "$lane")"; return ;; *) local rc=$?; ! is_remote "$lane" || { unsure "$f" "$lane" "$rc"; return; } ;; esac
         : >"$RELAY/inbox/.exit-sent-$f"; log "EXIT sent to $lane for $f"
       elif [ -e "$RELAY/inbox/.exit-sent-$f" ] && exit_dialog "$lane"; then
         # Claude Code asks before exiting when background work (a shell, a scheduled wake-up) is still running.
@@ -8377,7 +8677,9 @@ cmd_relay() {
     is_shell "$lane" || { hold "$f" "lane $lane is at '$(pane_cmd "$lane")'"; return; }
     if is_remote "$lane"; then   # the launch runs here and types its script into the lane's session on the host
       local out; BUSY=1
-      out="$(guarded "$f" "$SELF" launch "$lane" "$file" "$model" "$mode" 2>&1)" || { hold "$f" "the launch failed: $(tail -n 1 <<<"$out")"; return; }
+      out="$(guarded "$f" "$SELF" launch "$lane" "$file" "$model" "$mode" "$f" 2>&1)" || {
+        [ $? != 255 ] || { unsure "$f" "$lane"; return; }
+        hold "$f" "the launch failed: $(tail -n 1 <<<"$out")"; return; }
       launched "$f" "$lane" "launched $lane $file $model $mode on $(lane_host "$lane")" "$(date +%s)"
     else
       deliver "$f" "$lane" lane_run "$(printf '%q' "$SELF") launch $lane $file $model $mode $f" || return 0
@@ -8521,6 +8823,7 @@ cmd_relay() {
     [ $((n % 6)) -eq 3 ] && plan_watch
     [ $((n % 3)) -eq 2 ] && lessons_harvest
     [[ $CONFLICT_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((n % CONFLICT_EVERY)) -eq 1 ] && conflict_scan
+    [ $((t - ${STALE_AT:-0})) -ge 60 ] && { stale_on && detach "$SELF" stale-scan; STALE_AT="$t"; }   # detached: a slow disk never stalls a poll
     [ $((t - BT)) -ge "$BUDGET_CHECK" ] && { budget_watch; BT="$t"; }
     if issues_on && [[ $ISSUES_EVERY =~ ^[1-9][0-9]*$ ]] && [ $((t - IT)) -ge "$ISSUES_EVERY" ]; then IT="$t"; detach "$SELF" issues sync; fi   # gh calls run detached: a slow GitHub never stalls a poll
     signin_tick
@@ -8861,8 +9164,9 @@ cmd_wake_test() { # one TEST event and one batch now, in the foreground
 # status/<lane>.code appears nowhere in the path), whose lane is not working, that no file anywhere inside was changed
 # in for GC_MIN_AGE_MIN minutes, and that no process holds (a working directory, an open file, a running program or a
 # mapped library inside it). Everything else is left, and when gc cannot tell whether a process holds a cache it keeps
-# it. A cache is renamed away before it is removed, so a build started meanwhile begins afresh beside it instead of
-# losing files mid-run. Each removal is logged with its size. --dry-run lists, removes nothing.
+# it. Nor does a directory go that may hold work, however broad the glob (gc_precious). A cache is renamed away before it
+# is removed, so a build started meanwhile begins afresh beside it instead of losing files mid-run. Each removal is
+# logged with its size. --dry-run lists, removes nothing.
 # (0.2.46: lane J's 111 GB target/debug went while its tests ran from it; the old check read only two levels of
 # mtimes, and a test run reads its binaries without changing a file.)
 # ---------------------------------------------------------------------------------------------------------------
@@ -8897,10 +9201,28 @@ gc_held() { # DIR -> 0 (and why on stdout) when a process holds something under 
   fi
   printf 'cannot tell whether a process uses it (no /proc, no lsof)'; return 0
 }
+gc_precious() { # DIR [WAS]: 0 (and why on stdout) when DIR may hold work: a .git, an env file, a file git tracks, or when
+  # that cannot be told. WAS: its path before gc renamed it away. Stops at the first hit.
+  # Not counted, or a build cache would never go: .env.example, .env.sample and .env.template; env files that came inside a
+  # package in node_modules; and what is in cargo's build/<crate>-<16 hex digits>/out, which only build scripts write (some
+  # clone a repository there). [/.] because a renamed DIR is called .cc-parallel-gc.<pid>.<name>.
+  local at="${2:-$1}" hit p h='[0-9a-f][0-9a-f][0-9a-f][0-9a-f]'; h="$h$h$h$h"
+  hit="$(cd -- "${1%/*}" && LC_ALL=C find "./${1##*/}" \( -name .git -o -name '*.git' -type d -o \( -name .env -o -name '.env.*' \) ! -type d \
+         ! -name .env.example ! -name .env.sample ! -name .env.template ! -path '*[/.]node_modules/*/.env*' \) \
+         ! -path "*[/.]build/*[-/]$h/out/*" -print -quit 2>/dev/null)" || { printf 'cannot tell whether it holds work: not all of it can be read'; return 0; }
+  if [ -n "$hit" ]; then
+    hit="${hit#./}"; p="a git repository"; case "${hit##*/}" in *.git) ;; *) p="an env file" ;; esac
+    [ "$hit" = "${1##*/}" ] || hit="${hit#*/}"; printf 'it holds %s: %s' "$p" "${hit//[[:cntrl:]]/?}"; return 0
+  fi
+  p="${at%/*}"; while [ ! -e "$p/.git" ] && [ ! -L "$p/.git" ]; do [ -n "$p" ] || return 1; p="${p%/*}"; done   # in no repository
+  hit="$(cd -- "${at%/*}" && cgit --literal-pathspecs ls-files -- "${at##*/}" 2>/dev/null)" || { printf 'cannot tell whether git tracks files in it: git fails there'; return 0; }
+  [ -n "$hit" ] || return 1
+  hit="${hit%%$'\n'*}"; printf 'git tracks files in it: %s' "${hit#"${at##*/}"/}"
+}
 cmd_gc() {
   local dry=0; [ "${1:-}" = --dry-run ] && dry=1
   [ -n "$GC_GLOBS" ] || { echo "gc: GC_GLOBS is empty; nothing is collected (set it in $CONF)"; return 0; }
-  local l d g p real code sz why gone n=0 freed=0 parked="" x
+  local l d g p real code sz why gone n=0 freed=0 parked="" x left=$'\n'
   while read -r l _ x d; do
     [ "$x" = - ] && ! is_lane "$l" && { parked="$parked $l"; printf -v "LANE_DIR_$l" '%s' "$d"; printf -v "LANE_HOST_$l" '%s' ""; }
   done < <(cat "$SCALE_D/parked" 2>/dev/null)
@@ -8915,24 +9237,29 @@ cmd_gc() {
         real="$(abs_dir "$p")" || continue
         case "$real" in "$d"/*) ;; *) echo "gc: skip $p (outside lane $l)"; continue ;; esac
         [ "$real" = "$d/target" ] && { echo "gc: skip $p (the lane's own target)"; continue; }
-        if [ "$dry" = 0 ]; then   # a cache an earlier gc renamed away but could not finish removing (relay restarted mid-rm)
-          for gone in "$(dirname -- "$real")"/.cc-parallel-gc.*; do
-            [ -d "$gone" ] && [ ! -L "$gone" ] || continue
-            rm -rf -- "$gone" && echo "gc: finished removing $gone (left by an earlier gc)"
-          done
-        fi
+        for gone in "$(dirname -- "$real")"/.cc-parallel-gc.*; do   # a cache an earlier gc renamed away but could not finish removing (relay restarted mid-rm)
+          [ -d "$gone" ] && [ ! -L "$gone" ] && [[ $left != *$'\n'"$gone"$'\n'* ]] || continue
+          x="${gone##*/.cc-parallel-gc.}"   # an older gc took directories that hold work too
+          if why="$(gc_precious "$gone" "${gone%/*}/${x#*.}")"; then echo "gc: keep $gone (left by an earlier gc; $why)"; left+="$gone"$'\n'; continue; fi
+          [ "$dry" = 1 ] || { rm -rf -- "$gone" && echo "gc: finished removing $gone (left by an earlier gc)"; }
+        done
         if [ -n "$code" ] && is_task_path "${real#"$d"/}" "$code"; then echo "gc: keep $p (lane $l's current task $code)"; continue; fi
         if why="$(gc_lane_busy "$l")"; then echo "gc: keep $p (lane $l is $why)"; continue; fi
         # Any file at any depth: a build writes deep (target/debug/deps, incremental/...), not at the top.
         if [ -n "$(find "$real" -mmin "-$GC_MIN_AGE_MIN" -print -quit 2>/dev/null)" ]; then echo "gc: keep $p (used in the last $GC_MIN_AGE_MIN min)"; continue; fi
         if why="$(gc_held "$real")"; then echo "gc: keep $p (in use: $why)"; continue; fi
+        if why="$(gc_precious "$real")"; then echo "gc: keep $p ($why)"; continue; fi
         sz="$(du -sk -- "$real" 2>/dev/null | cut -f1)"; sz="${sz:-0}"
         if [ "$dry" = 1 ]; then echo "gc: would remove $p ($((sz / 1048576)) GB)"; n=$((n + 1)); freed=$((freed + sz)); continue; fi
         # du can take a while on a big cache: look again, then rename it away in one step before the slow rm.
         if why="$(gc_lane_busy "$l")"; then echo "gc: keep $p (lane $l is $why)"; continue; fi
         if why="$(gc_held "$real")"; then echo "gc: keep $p (in use: $why)"; continue; fi
-        gone="$(dirname -- "$real")/.cc-parallel-gc.$$.$(basename -- "$real")"
+        x="$$"; while gone="$(dirname -- "$real")/.cc-parallel-gc.$x.$(basename -- "$real")"; [ -e "$gone" ]; do x="$x-"; done   # one that was kept: mv would put this inside it
         mv -- "$real" "$gone" 2>/dev/null || { echo "gc: keep $p (could not rename it away)"; continue; }
+        if why="$(gc_precious "$gone" "$real")"; then   # again, now that nothing reaches it by its name: back it goes
+          if [ ! -e "$real" ] && mv -- "$gone" "$real" 2>/dev/null; then echo "gc: keep $p ($why)"; else echo "gc: keep $gone (could not rename it back to $p; $why)"; fi
+          continue
+        fi
         if rm -rf -- "$gone"; then echo "gc: removed $p ($((sz / 1048576)) GB)"; n=$((n + 1)); freed=$((freed + sz))
         else echo "gc: could not remove all of $gone"; fi
       done
@@ -9628,6 +9955,7 @@ case "$sub" in
   plan) cmd_plan "$@" ;;
   conflicts) cmd_conflicts "$@" ;;
   claims) cmd_claims "$@" ;;
+  stale-scan) stale_scan ;;   # internal: what the relay runs once a minute
   conflict-scan) conflict_scan ;;   # internal: what the relay runs every CONFLICT_EVERY polls
   review) cmd_review "$@" ;;
   merge) cmd_merge "$@" ;;

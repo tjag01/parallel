@@ -98,7 +98,8 @@ check "the relay logs the change once" bash -c "[ \$(grep -c ' PACE ' '$LOG') -e
 "$CCP" queue A H1.md opus task --after-done >/dev/null
 check "a high launch behind a low one on its lane lets the low one go" wait_for "log_has 'launched A L1.md'"
 check "doctor passes" bash -c "'$CCP' doctor | grep -q '^ok    pacing: 5-hour 81%'"
-set_use 96 $(( $(date +%s) + 8 )) 20 "$W"
+# Not set_use: it empties the folder first, and a poll in that moment sees no limit and lets the launch go.
+printf '96 %s %s\n' $(( $(date +%s) + 8 )) "$(date +%s)" >"$U/.new" && mv -f "$U/.new" "$U/five_hour"
 sleep 1; check "still held before the reset" bash -c "! grep -q 'launched C D1.md' '$LOG'"
 check "the held launch goes by itself after the reset" wait_for "log_has 'launched C D1.md'"
 
