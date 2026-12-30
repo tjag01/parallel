@@ -182,6 +182,7 @@ LE="$WORK/repo-lanes/e"; mkdir -p "$LE/target/q1-scratch/drafts"; : >"$LE/target
 { printf 'WAKE_CMD=%q\n' "$WORK/wake-stub"
   printf 'WAKE_LANE_GLOBS="STOP=target/q*-scratch/drafts/STOP_QUESTIONS.md PAUSED=target/q*-scratch/drafts/PAUSED.md"\n'
   printf 'WAKE_GLOBAL_GLOBS="REPORT=%s/Downloads/REPORT_*.md"\n' "$HOME"
+  printf 'WAKE_QUIET_NAMES="PAUSED LESSON"\n'
   printf 'WAKE_BATCH_SLEEP=2\nWAKE_MIN_GAP=0\nWAKE_TIMEOUT=30\nWAKE_RETRIES=0\n'; } >>"$XDG_CONFIG_HOME/cc-parallel/config"   # retries: T12 on
 kill "$(cat "$XDG_STATE_HOME/cc-parallel/relay/log/relay.pid")" 2>/dev/null; sleep 1
 "$CCP" up >/dev/null

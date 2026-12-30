@@ -2,6 +2,22 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
+## 0.2.71 (30 Dec 2026)
+
+The Claude chat you supervise from can now be told when a lane finishes, stops, pauses, reaches its cap, ends or goes
+quiet. Before, only a separate background round heard of it. Off by default. See [docs/CHAT.md](docs/CHAT.md).
+
+- **`NOTIFY_CHAT`** names a chat that runs in the cloud. Events that come close together make one message, at most one
+  every `NOTIFY_CHAT_GAP` (600) seconds; one that fails is tried again. `cc-parallel chat` shows it, `chat test` tries it.
+- **`ENDED` and `QUIET` events:** a session that closes mid-task, and a lane that goes quiet without a done or a stop file,
+  used to wake nobody. `QUIET_AFTER` (300) is how long a lane is quiet first.
+- **A pause wakes the supervisor.** `PAUSED` is no longer in the default `WAKE_QUIET_NAMES`; add it back to keep pauses quiet.
+- **`ON_CHANGE` gets `WHY` and `TASK`**, so a desktop notice can say "lane F (Q12) stopped", and it also runs when a session
+  ends mid-task.
+- These events and the desktop notice survive a relay restart, as the others do since 0.2.68.
+- The relay no longer logs a script error of its own when a lane is parked while it reads that lane's task.
+- Tests: `tests/chat-smoke.sh`, in CI on Linux and macOS.
+
 ## 0.2.70 (29 Dec 2026)
 
 Cleanup and the merge queue never remove or overwrite your files, a remote note arrives once, and a lane that runs an old
