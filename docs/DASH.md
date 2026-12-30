@@ -7,6 +7,7 @@ top, **Needs you** lists every lane that is stopped, waiting for you, capped, pa
 on launches, each with its button when the controls are on. On a phone the header stays in view, lanes are one
 column, buttons are thumb-sized and the page keeps clear of the notch. To have your phone told when something needs
 you, with buttons in the notification, see [PHONE.md](PHONE.md).
+A lane that still runs an old plugin or skill says so on its card ([PLUGINS.md](PLUGINS.md)).
 Bottom-left it carries the status bar's `PARALLEL v<version>` badge: the running relay's version, red with
 `installed vX: restart relay` when that is not the installed one.
 

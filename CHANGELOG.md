@@ -2,7 +2,7 @@
 
 Earlier versions are described in their commit messages (`git log`).
 
-## 0.2.71 (29 Dec 2026)
+## 0.2.71 (30 Dec 2026)
 
 The Claude chat you supervise from can now be told when a lane finishes, stops, pauses, reaches its cap, ends or goes
 quiet. Before, only a separate background round heard of it. Off by default. See [docs/CHAT.md](docs/CHAT.md).
@@ -17,6 +17,23 @@ quiet. Before, only a separate background round heard of it. Off by default. See
 - These events and the desktop notice survive a relay restart, as the others do since 0.2.68.
 - The relay no longer logs a script error of its own when a lane is parked while it reads that lane's task.
 - Tests: `tests/chat-smoke.sh`, in CI on Linux and macOS.
+
+## 0.2.70 (29 Dec 2026)
+
+Cleanup and the merge queue never remove or overwrite your files, a remote note arrives once, and a lane that runs an old
+plugin or skill is named. One new setting: `STALE_CHECK` (on).
+
+- **`gc` keeps a directory that may hold work,** however broad `GC_GLOBS` is: one with a git repository, a `.env` or a file
+  git tracks in it. It says why. Real caches (`target/`, `node_modules`) still go.
+- **The merge queue touches only its own worktree.** It made git forget a lane whose folder was away at that moment. With its
+  own folder broken, inside another repository, it could reset that repository.
+- **Landed work no longer replaces a file git ignores** (a `.env`) in your checkout. The queue waits and
+  `cc-parallel status` names the file.
+- **Reusing a parked lane** is refused when that would overwrite such a file; the next free lane is used.
+- **A line for a lane on another machine arrives once,** also when only ssh's answer was lost: the relay asks that machine
+  whether the line went in. An `/exit` that never got there is typed again instead of holding the launch for good.
+- **Old plugins and skills are named** in `cc-parallel status`, `doctor`, the lane's status bar (`old plugin`) and the dash,
+  with what to do: [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## 0.2.69 (29 Dec 2026)
 

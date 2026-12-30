@@ -404,6 +404,7 @@ change:
 | `BUDGET_ACTION` | `hold` | `block`: a capped lane's hooks also refuse its tool calls, so its turn winds down. |
 | `PACE`, `PACE_LOW`, `PACE_NORMAL`, `PACE_HIGH` | `off`, `75`, `90`, `100` | `on`: near the 5-hour or weekly Claude limit the relay holds low, then normal, then all launches (percent used), and starts them again when there is room. `PACE_<lane>` sets one lane's. See [docs/PACING.md](docs/PACING.md). |
 | `PRIORITY_TAGS` | empty | `tag=high\|normal\|low` pairs that give a task its priority when it has no `**Priority:**` line. |
+| `STALE_CHECK` | `on` | Say in `status`, `doctor`, the lane's status bar and the dash when a lane runs an old plugin or skill. See [docs/PLUGINS.md](docs/PLUGINS.md). |
 | `DASH`, `DASH_BIND`, `DASH_PORT` | `off`, `127.0.0.1`, `8765` | `on`: the relay keeps a read-only web page of the wall and serves it (needs `python3`). Loopback by default; `DASH_BIND=0.0.0.0` opens it to your network behind a token (`cc-parallel dash url`). See [docs/DASH.md](docs/DASH.md). |
 | `NTFY_URL`, `NTFY_TOKEN_FILE`, `NTFY_EVENTS` | empty, empty, `stop waiting capped held hold review merge rollback signin reviews offline disk memory` | Notifications to your phone through ntfy, with one-use buttons when `DASH_CONTROLS=on` (needs `curl`). See [docs/PHONE.md](docs/PHONE.md). |
 | `RESTORE_SESSIONS` | `on` | `on`: a lane window `up` recreates resumes the lane's last Claude Code session. `off`: it opens at a shell. A launch queued for a resumed session nobody has given work to replaces it with a fresh session. |
@@ -420,7 +421,7 @@ change:
 | `SCALE`, `SCALE_MAX`, `SCALE_LANE_MB`, `SCALE_KEEP_MB`, `MACHINES` | `off`, `2`, `6144`, `4096`, empty | Extra lanes that follow free memory: added when a queued task has no lane and a machine has room (this one, or any in `MACHINES` over SSH), parked when idle and landed. `watch`: only log what it would do. Parking never removes a worktree. See [docs/CAPACITY.md](docs/CAPACITY.md). |
 | `LANE_HOST_<X>` | — | Run lane X on another machine over SSH (`user@host`); its `LANE_DIR_<X>` is then a path on that host, where you keep a clone. One relay, one wall and one inbox stay here. Off unless set. See [docs/REMOTE.md](docs/REMOTE.md). |
 | `SSH_OPTS`, `SSH_CONTROL`, `REMOTE_PROMPT_DIR`, `REMOTE_CLAUDE_BIN`, `REMOTE_HOLD_FILE`, `REMOTE_PULL_GLOBS` | empty, `on`, empty, `claude`, empty, `*.md` | For lanes on other machines: extra ssh options, one shared connection per host, the host's prompt dir (default: `PROMPT_DIR`'s place under the home there), Claude Code's command there, a hold file read on each host (HOLD/FREE, fail-closed), and which new files in the host's prompt dir come back to `PROMPT_DIR`. See [docs/REMOTE.md](docs/REMOTE.md). |
-| `GC_GLOBS` | empty | Build caches the relay may remove, as globs under each lane, e.g. `target/*-scratch/clone/target`. It runs after a lane says done, and whenever free disk falls below `GC_MIN_FREE_GB` (100). It never touches a lane's current task, a cache of a lane that is working, a cache with any file (at any depth) changed in the last `GC_MIN_AGE_MIN` (60) minutes, a cache any process holds (working directory, open file, running program; read from `/proc` on Linux, `lsof` elsewhere, kept when neither can tell), or a lane's own `target/`. `cc-parallel gc --dry-run` shows what it would remove. When the disk is still under `GC_MIN_FREE_GB` afterwards, you are warned, with the lanes that hold the most ([docs/RELAY.md](docs/RELAY.md#low-disk)). `GC_EVERY` (30) is the polls between two looks at the free space. |
+| `GC_GLOBS` | empty | Build caches the relay may remove, as globs under each lane, e.g. `target/*-scratch/clone/target`. It runs after a lane says done, and whenever free disk falls below `GC_MIN_FREE_GB` (100). It never touches a lane's current task, a cache of a lane that is working, a cache with any file (at any depth) changed in the last `GC_MIN_AGE_MIN` (60) minutes, a cache any process holds (working directory, open file, running program; read from `/proc` on Linux, `lsof` elsewhere, kept when neither can tell), a lane's own `target/`, or a directory that holds a git repository, a `.env` or a file git tracks ([what counts](docs/RELAY.md#low-disk)). `cc-parallel gc --dry-run` shows what it would remove. When the disk is still under `GC_MIN_FREE_GB` afterwards, you are warned, with the lanes that hold the most ([docs/RELAY.md](docs/RELAY.md#low-disk)). `GC_EVERY` (30) is the polls between two looks at the free space. |
 | `GC_TRIM`, `GC_TRIM_EVERY`, `GC_TRIM_HOURS`, `GC_TRIM_SKIP` | `off`, `3600`, `24`, `target/*-scratch` | `on`: the relay regularly removes only the leftovers in the lanes' cargo incremental folders, also while a lane works, and does so before gc removes whole caches when the disk is low. `cc-parallel trim --dry-run` shows what it would free. See [docs/DISK.md](docs/DISK.md). |
 | `HOLD_FILE` | empty | A file that another program owns, whose first line says `HOLD` or `FREE`. While it says anything but `FREE` (or is missing or empty), the relay starts no launch, `ground` included, and sends no `/exit` for one: launch records wait in the inbox and go on the first poll after it says `FREE`. **Every launch held during a hold then goes in that one poll, so lanes start together.** Relay lines still go, so a pause note reaches a lane during a hold. The relay reads it every poll, never writes it, and logs `MACHINE HOLD` / `MACHINE FREE` at each change (logged only, never passed to `ON_CHANGE`). A hand-typed `cc-parallel launch` is not held. Empty: no gate. Restart the relay after setting it. |
 | `KEEP_AWAKE` | `off` | `work`: the machine does not sleep, lid closed or not, while it is plugged in and lanes have work; `on`: whenever it is plugged in ([docs/AWAKE.md](docs/AWAKE.md)). |
@@ -545,6 +546,16 @@ bash tests/review-restart-smoke.sh
 These kill the relay, a wake run, a review's runner and the merge runner at chosen points. The first checks that each
 lane's STOP, finish or ended turn is still reported once. The second checks that finished work still gets its review and
 its landing, once each.
+
+```
+bash tests/files-smoke.sh
+bash tests/remote-once-smoke.sh
+bash tests/stale-smoke.sh
+```
+
+The first checks that cleanup, the merge queue and the reuse of a lane never remove or overwrite your work. The second
+checks that a line for a lane on another machine arrives once when ssh's answer is lost. The third checks that a lane with
+an old plugin or skill is named, and that nothing is said when there is nothing to say.
 
 ```
 bash tests/review-merge-smoke.sh

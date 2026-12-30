@@ -24,7 +24,7 @@ relay copies its own script there.
 | Worktree | `git worktree` of `REPO` | a clone on the host at `LANE_DIR_<lane>`, made by you; it pushes its branch as any lane does |
 | The session | a window in tmux session `SESSION` | tmux session `<SESSION>-lane-<lane>` **on the host**, so Claude Code keeps running when SSH drops |
 | The wall | the window | the local window runs `cc-parallel remote-attach <lane>`: `ssh -t host tmux new-session -A` to that session, reconnecting every 10 s while the host cannot be reached. `wall` shows it as any lane |
-| Typing (relay, `send`, `/exit`, dialogs) | `tmux send-keys` into the window | `ssh host tmux send-keys` into the remote session, never through the viewer |
+| Typing (relay, `send`, `/exit`, dialogs) | `tmux send-keys` into the window | one `ssh` call per line, whose script runs `tmux send-keys` in the remote session, never through the viewer |
 | What the pane runs | `pane_current_command` (and its foreground group) | `pane_current_command` of the remote pane, over SSH |
 | Launch | the relay types `cc-parallel launch` | the relay runs `cc-parallel launch` itself: it copies the task file to the host's prompt dir, writes a launch script on the host and types `bash <script>` into the remote session |
 | Hooks and `done` | `cc-parallel hook` / `done` write `status/` | the same script, copied to the host (`~/.local/state/cc-parallel-remote/<SESSION>/bin/cc-parallel`), writes the host's `status/`; the relay pulls it every poll |
@@ -62,6 +62,24 @@ host's file is missing, unreadable, not FREE, or the host cannot be reached.
 - Claude Code itself keeps running on the host inside its tmux session; when SSH comes back, the wall reattaches and
   the relay pulls whatever happened meanwhile (a `done`, a STOP) and acts on it then.
 
+## A line arrives once, also when ssh fails
+
+ssh can fail before it did anything, or after the line went in, when only the answer is lost. From here both look the same,
+so the relay asks the host. A relay line, `/exit`, a launch and the API resume line each have a name (the inbox file and its
+time). The host's tmux records that name, in the option `@cc_said` of the lane's session, in the same step as the Enter.
+
+- When ssh fails while the relay types, the file stays in the inbox (`ssh to box failed while typing into lane E`), and
+  nothing else goes to that host in that poll. On the next poll the relay asks for the name. It is there: the file is
+  `SENT` (`as box says; its answer had not come back`). It is not: `RETYPE`, and the line is typed again.
+- While the host does not answer, nothing is typed and nothing is given up. A relay killed in the middle is handled the
+  same way by the next one. A line of which only the text went in, without its Enter, is cleared and typed again.
+- Two notes with the same text are two inbox files, so both arrive.
+- The option holds the last 40 names and goes when the session goes. There is nothing to clean up on the host.
+
+What is left: if the host's tmux server dies (a reboot) after the Enter and before the relay has heard of it, the name is gone
+too, and the line is typed again into the lane's next session. It errs towards twice, never towards lost. A line typed by
+hand, or by `cc-parallel launch` or `restore` run by hand, has no name.
+
 ## Limits (this first version)
 
 - The remote lane's clocks must agree (NTP): STOP files and markers are compared by mtime.
@@ -69,6 +87,7 @@ host's file is missing, unreadable, not FREE, or the host cannot be reached.
   pushed commits and copied-back report.
 - The "replace a resumed session nobody used" rule (0.2.21) applies to local lanes only.
 - The conflict radar compares local lanes only.
+- Old plugins and skills are not checked for remote lanes ([PLUGINS.md](PLUGINS.md)).
 - A remote lane runs Claude Code only (no `AGENT_<lane>` adapters there yet).
 - The machine-pressure holds (RAM, load, temperature) read this machine, and hold launches on this machine's lanes only.
 - To have lanes added on other machines as work and memory allow, see [CAPACITY.md](CAPACITY.md).
