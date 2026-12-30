@@ -21,8 +21,8 @@ set -eu
 
 # The release this installer installs, and the SHA-256 of that release's bin/cc-parallel. tests/pin-installer.sh
 # rewrites these two lines when a release is cut; tests/install-smoke.sh checks them.
-PIN_VERSION="0.2.66"
-PIN_SHA256="ce5e18b6ade7e4ac13477d3d50f2043ec784b6a1d045007b2548713daf600e23"
+PIN_VERSION="0.2.71"
+PIN_SHA256="85f46e3a0dc60706230a7c5fb1d08a179ab709f23e2749054038418e774f52df"
 
 BASE_URL="${PARALLEL_BASE_URL:-https://raw.githubusercontent.com/tjag01/parallel}"
 version="${PARALLEL_VERSION:-}"
